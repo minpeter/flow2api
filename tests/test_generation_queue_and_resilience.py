@@ -929,6 +929,52 @@ class AdminQueueStatusEndpointTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(recycle_calls, [(expected_reason, True)])
 
+    async def test_refresh_token_credentials_snapshot_picks_up_mid_upload_rotation(self):
+        from types import SimpleNamespace
+        handler = GenerationHandler.__new__(GenerationHandler)
+        stale = SimpleNamespace(
+            id=3,
+            is_active=True,
+            google_cookies="old-1psidts-cookie",
+            at="old-at",
+            at_expires="2026-12-18 22:00:00",
+        )
+        fresh = SimpleNamespace(
+            id=3,
+            is_active=True,
+            google_cookies="new-1psidts-cookie",
+            at="new-at",
+            at_expires="2026-12-18 22:38:18",
+        )
+
+        async def get_token(token_id):
+            self.assertEqual(token_id, 3)
+            return fresh
+
+        handler.token_manager = SimpleNamespace(get_token=get_token)
+        updated = await handler._refresh_token_credentials_snapshot(stale)
+        self.assertTrue(updated)
+        self.assertEqual(stale.google_cookies, "new-1psidts-cookie")
+        self.assertEqual(stale.at, "new-at")
+        self.assertEqual(stale.at_expires, "2026-12-18 22:38:18")
+
+        # Inactive/quarantined token in DB must not overwrite in-flight snapshot
+        quarantined = SimpleNamespace(
+            id=3,
+            is_active=False,
+            google_cookies="bad-cookie",
+            at="bad-at",
+            at_expires=None,
+        )
+
+        async def get_quarantined(_token_id):
+            return quarantined
+
+        handler.token_manager = SimpleNamespace(get_token=get_quarantined)
+        updated_q = await handler._refresh_token_credentials_snapshot(stale)
+        self.assertFalse(updated_q)
+        self.assertEqual(stale.google_cookies, "new-1psidts-cookie")
+
 
 if __name__ == "__main__":
     unittest.main()
