@@ -589,26 +589,39 @@ class _FlowClientBase(FlowFrontendMixin):
 
         try:
             async with AsyncSession(trust_env=False) as session:
-                if method.upper() == "GET":
-                    response = await session.get(
-                        url,
-                        headers=headers,
-                        proxy=proxy_url,
-                        timeout=request_timeout,
-                        impersonate=impersonate,
-                    )
-                else:
-                    request_kwargs = {
-                        "headers": headers,
-                        "proxy": proxy_url,
-                        "timeout": request_timeout,
-                        "impersonate": impersonate,
-                    }
-                    if raw_body is not None:
-                        request_kwargs["data"] = raw_body
-                    else:
-                        request_kwargs["json"] = json_data
-                    response = await session.post(url, **request_kwargs)
+                response = None
+                for _proxy_attempt in range(3):
+                    try:
+                        if method.upper() == "GET":
+                            response = await session.get(
+                                url,
+                                headers=headers,
+                                proxy=proxy_url,
+                                timeout=request_timeout,
+                                impersonate=impersonate,
+                            )
+                        else:
+                            request_kwargs = {
+                                "headers": headers,
+                                "proxy": proxy_url,
+                                "timeout": request_timeout,
+                                "impersonate": impersonate,
+                            }
+                            if raw_body is not None:
+                                request_kwargs["data"] = raw_body
+                            else:
+                                request_kwargs["json"] = json_data
+                            response = await session.post(url, **request_kwargs)
+                        break
+                    except Exception as _req_exc:
+                        if (
+                            proxy_url
+                            and _proxy_attempt < 2
+                            and "CONNECT tunnel failed, response 503" in str(_req_exc)
+                        ):
+                            await asyncio.sleep(0.8 * (_proxy_attempt + 1))
+                            continue
+                        raise
 
                 duration_ms = (time.time() - start_time) * 1000
 
@@ -1995,8 +2008,11 @@ class _FlowClientBase(FlowFrontendMixin):
                         project_id=project_id,
                         cookie_storage=frontend_cookie_storage,
                     )
-                    result = self._normalize_frontend_image_generation_response(
-                        frontend_payload
+                    result = await self._resolve_frontend_image_generation_response(
+                        frontend_payload,
+                        google_cookies=frontend_cookie_storage,
+                        token_id=token_id,
+                        project_id=project_id,
                     )
                 else:
                     result = await self._make_image_generation_request(
