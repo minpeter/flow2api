@@ -396,7 +396,7 @@ class FlowClientNewRpcsTests(unittest.IsolatedAsyncioTestCase):
     async def test_segment_layers_and_svg_rpcs(self):
         proj = "22222222-2222-2222-2222-222222222222"
         self.client._current_rpc.side_effect = [
-            [[[[10, 20, 300, 400], "fox", 1]]],
+            [[[[None, 20, 300, 400], "fox", 1]]],
             [[["Background", None, "33333333-3333-3333-3333-333333333333"]]],
             ["<svg><rect/></svg>", [["Layer 1", "image/svg+xml", None, "layer-id-1"]], None, None, None, None, None, "44444444-4444-4444-4444-444444444444"],
             ["44444444-4444-4444-4444-444444444444", None, "<svg><circle/></svg>", [["Layer A", "image/svg+xml", None, "layer-a"]]],
@@ -405,6 +405,7 @@ class FlowClientNewRpcsTests(unittest.IsolatedAsyncioTestCase):
         seg = await self.client.segment_image("at", proj, "media-1")
         self.assertEqual(seg["frontendRpc"], "CsdYNb")
         self.assertEqual(seg["segments"][0]["label"], "fox")
+        self.assertEqual(seg["segments"][0]["box"], [0, 20, 300, 400])
 
         layers = await self.client.decompose_image_layers("at", proj, "media-1", prompt="split fg/bg")
         self.assertEqual(layers["frontendRpc"], "b7qELb")

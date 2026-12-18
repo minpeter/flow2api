@@ -763,7 +763,12 @@ class FlowFrontendMixin:
                 priority = entry[2] if len(entry) > 2 else None
                 segments.append(
                     {
-                        "box": [int(coord) for coord in box[:4]] if len(box) >= 4 else box,
+                        "box": [
+                            int(coord) if isinstance(coord, (int, float)) else 0
+                            for coord in box[:4]
+                        ]
+                        if len(box) >= 4
+                        else box,
                         "label": label,
                         "priority": int(priority) if isinstance(priority, (int, float)) else priority,
                     }

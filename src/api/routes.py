@@ -1315,6 +1315,33 @@ async def _prepare_flow_image_tool_context(
     return handler, token, project_id, resolved_media_id
 
 
+def _raise_flow_image_tool_error(exc: Exception) -> None:
+    """Translate structured Google Flow RPC rejections into clean HTTP responses."""
+    msg = str(exc)
+    upper = msg.upper()
+    if "FLOW_SDK_REQUIRED" in upper:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Google Flow rejected this RPC with FLOW_SDK_REQUIRED "
+                "(account/project is not entitled to the Flow SVG SDK endpoint)."
+            ),
+        ) from exc
+    if "MODEL_REQUIREMENT_MISMATCH" in upper:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Google Flow rejected this upsample request with MODEL_REQUIREMENT_MISMATCH "
+                "(SPrCad upsampling requires a Flow-generated mediaId compatible with the requested resolution)."
+            ),
+        ) from exc
+    if "INVALID_ARGUMENT" in upper or "CODE=[3," in upper:
+        raise HTTPException(status_code=400, detail=msg) from exc
+    if "PERMISSION_DENIED" in upper or "CODE=[7," in upper:
+        raise HTTPException(status_code=403, detail=msg) from exc
+    raise HTTPException(status_code=502, detail=msg) from exc
+
+
 @router.post("/v1/flow/images/segments")
 async def flow_segment_image(
     request: FlowMediaToolRequest,
@@ -1328,13 +1355,18 @@ async def flow_segment_image(
         aspect_ratio=request.aspectRatio,
         require_media=True,
     )
-    result = await handler.flow_client.segment_image(
-        token.at,
-        project_id,
-        resolved_media_id,
-        token_id=token.id,
-        google_cookies=getattr(token, "google_cookies", None),
-    )
+    try:
+        result = await handler.flow_client.segment_image(
+            token.at,
+            project_id,
+            resolved_media_id,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
     return {"mediaId": resolved_media_id, **result}
 
 
@@ -1351,14 +1383,19 @@ async def flow_decompose_image_layers(
         aspect_ratio=request.aspectRatio,
         require_media=True,
     )
-    result = await handler.flow_client.decompose_image_layers(
-        token.at,
-        project_id,
-        resolved_media_id,
-        prompt=request.prompt,
-        token_id=token.id,
-        google_cookies=getattr(token, "google_cookies", None),
-    )
+    try:
+        result = await handler.flow_client.decompose_image_layers(
+            token.at,
+            project_id,
+            resolved_media_id,
+            prompt=request.prompt,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
     return {"mediaId": resolved_media_id, **result}
 
 
@@ -1377,16 +1414,21 @@ async def flow_generate_svg(
         aspect_ratio=request.aspectRatio,
         require_media=False,
     )
-    return await handler.flow_client.generate_svg_layers(
-        token.at,
-        project_id,
-        request.prompt,
-        aspect_ratio=_normalize_tool_aspect_ratio(request.aspectRatio),
-        source_media_id=source_media_id,
-        reference_media_ids=request.referenceMediaIds,
-        token_id=token.id,
-        google_cookies=getattr(token, "google_cookies", None),
-    )
+    try:
+        return await handler.flow_client.generate_svg_layers(
+            token.at,
+            project_id,
+            request.prompt,
+            aspect_ratio=_normalize_tool_aspect_ratio(request.aspectRatio),
+            source_media_id=source_media_id,
+            reference_media_ids=request.referenceMediaIds,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
 
 
 @router.get("/v1/flow/images/svg/{media_id}")
@@ -1400,13 +1442,18 @@ async def flow_get_svg(
         media_id=media_id,
         require_media=True,
     )
-    return await handler.flow_client.get_svg_layers(
-        token.at,
-        project_id,
-        media_id,
-        token_id=token.id,
-        google_cookies=getattr(token, "google_cookies", None),
-    )
+    try:
+        return await handler.flow_client.get_svg_layers(
+            token.at,
+            project_id,
+            media_id,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
 
 
 @router.post("/v1/flow/images/upsample")
@@ -1433,15 +1480,20 @@ async def flow_upsample_image(
         aspect_ratio=request.aspectRatio,
         require_media=True,
     )
-    upscaled = await handler.flow_client.upsample_image(
-        token.at,
-        project_id,
-        resolved_media_id,
-        target_resolution=target_res,
-        user_paygate_tier=getattr(token, "user_paygate_tier", None) or "PAYGATE_TIER_NOT_PAID",
-        token_id=token.id,
-        google_cookies=getattr(token, "google_cookies", None),
-    )
+    try:
+        upscaled = await handler.flow_client.upsample_image(
+            token.at,
+            project_id,
+            resolved_media_id,
+            target_resolution=target_res,
+            user_paygate_tier=getattr(token, "user_paygate_tier", None) or "PAYGATE_TIER_NOT_PAID",
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
     return {
         "mediaId": resolved_media_id,
         "resolution": target_res,
