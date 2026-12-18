@@ -1171,6 +1171,7 @@ def _apply_current_flow_model_catalog():
         display_name: str,
         *,
         is_listed: bool,
+        thinking_level: Optional[str] = None,
     ) -> None:
         for aspect_suffix, aspect_enum in IMAGE_ASPECT_CONFIGS:
             for size_suffix, upsample_enum in IMAGE_SIZE_CONFIGS:
@@ -1183,6 +1184,8 @@ def _apply_current_flow_model_catalog():
                 }
                 if upsample_enum:
                     entry["upsample"] = upsample_enum
+                if thinking_level:
+                    entry["thinking_level"] = thinking_level
                 MODEL_CONFIG[f"{prefix}-{aspect_suffix}{size_suffix}"] = entry
 
     _register_image_family(
@@ -1205,21 +1208,24 @@ def _apply_current_flow_model_catalog():
     )
     _register_image_family(
         "gemini-3.1-flash-image-thinking-low",
-        "BELUGA_THINKING_LOW",
-        "Nano Banana 2.1 Thinking (Low)",
+        "BELUGA_THINKING_MED",
+        "Nano Banana 3 Thinking (Low)",
         is_listed=False,
+        thinking_level="low",
     )
     _register_image_family(
         "gemini-3.1-flash-image-thinking-medium",
         "BELUGA_THINKING_MED",
-        "Nano Banana 2.1 Thinking (Medium)",
+        "Nano Banana 3 Thinking (Medium)",
         is_listed=False,
+        thinking_level="medium",
     )
     _register_image_family(
         "gemini-3.1-flash-image-thinking-high",
-        "BELUGA_THINKING_HIGH",
-        "Nano Banana 2.1 Thinking (High)",
+        "BELUGA_THINKING_MED",
+        "Nano Banana 3 Thinking (High)",
         is_listed=False,
+        thinking_level="high",
     )
 
     register(
@@ -2538,8 +2544,11 @@ class GenerationHandler:
                 and not segment_edits
             )
             extra_gen_kwargs: Dict[str, Any] = {}
-            if thinking_level is not None:
-                extra_gen_kwargs["thinking_level"] = thinking_level
+            effective_thinking_level = (
+                thinking_level if thinking_level is not None else model_config.get("thinking_level")
+            )
+            if effective_thinking_level is not None:
+                extra_gen_kwargs["thinking_level"] = effective_thinking_level
             if segment_edits is not None:
                 extra_gen_kwargs["segment_edits"] = segment_edits
 

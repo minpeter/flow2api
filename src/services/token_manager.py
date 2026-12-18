@@ -8,6 +8,16 @@ from typing import Any, Dict, Optional, List
 from ..core.database import Database
 from ..core.config import config
 from ..core.models import Token, Project
+from ..core.account_tiers import get_paygate_tier_rank
+
+
+def _preserve_higher_paygate_tier(existing, credits_result):
+    incoming = credits_result.get("userPaygateTier") if isinstance(credits_result, dict) else credits_result
+    is_nzlxg = isinstance(credits_result, dict) and credits_result.get("frontendRpc") == "nzlxg"
+    if is_nzlxg and existing and get_paygate_tier_rank(existing) > get_paygate_tier_rank(incoming):
+        return existing
+    return incoming
+
 from ..core.logger import debug_logger
 from ..core.monitoring import record_token_refresh
 from .flow_client import FlowClient
@@ -767,7 +777,7 @@ class TokenManager:
                 await self.db.update_token(
                     token.id,
                     credits=credits_result.get("credits", 0),
-                    user_paygate_tier=credits_result.get("userPaygateTier"),
+                    user_paygate_tier=_preserve_higher_paygate_tier(token.user_paygate_tier, credits_result),
                 )
                 await self.persist_rotated_cookies(token)
                 self._mark_at_valid(token.id)
@@ -981,7 +991,7 @@ class TokenManager:
                 if "credits" in validated:
                     updates["credits"] = validated["credits"]
                 if "userPaygateTier" in validated:
-                    updates["user_paygate_tier"] = validated["userPaygateTier"]
+                    updates["user_paygate_tier"] = _preserve_higher_paygate_tier(token.user_paygate_tier, validated)
                 saved = await self.db.update_token_if_cookie_matches(
                     token_id, token.google_cookies, **updates
                 )
@@ -991,7 +1001,7 @@ class TokenManager:
                 await self.db.update_token(
                     token_id,
                     credits=credits_result.get("credits", 0),
-                    user_paygate_tier=credits_result.get("userPaygateTier"),
+                    user_paygate_tier=_preserve_higher_paygate_tier(token.user_paygate_tier, credits_result),
                 )
 
             if credits_result is not None:
@@ -1560,7 +1570,7 @@ class TokenManager:
                 token_id=token.id,
             )
             credits = result.get("credits", 0)
-            user_paygate_tier = result.get("userPaygateTier")
+            user_paygate_tier = _preserve_higher_paygate_tier(token.user_paygate_tier, result)
 
             # 更新数据库
             await self.db.update_token(
