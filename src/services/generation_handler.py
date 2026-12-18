@@ -1235,6 +1235,7 @@ def _apply_current_flow_model_catalog():
             "type": "image",
             "model_name": "BELUGA_THINKING_MED",
             "aspect_ratio": "IMAGE_ASPECT_RATIO_LANDSCAPE",
+            "thinking_level": "medium",
         },
         "Nano Banana 3",
         listed=True,
@@ -2554,6 +2555,7 @@ class GenerationHandler:
             upsample_resolution = model_config.get("upsample")
             use_native_2k = (
                 upsample_resolution == "UPSAMPLE_IMAGE_RESOLUTION_2K"
+                and model_config.get("model_name") == "BELUGA_THINKING_MED"
                 and get_paygate_tier_rank(normalized_tier)
                 >= get_paygate_tier_rank(PAYGATE_TIER_ONE)
                 and not segment_edits
