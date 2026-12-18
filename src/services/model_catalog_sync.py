@@ -1,0 +1,600 @@
+"""Dynamic HTrJv live model catalog synchronization and runtime DEPRECATED_MODEL_KEY quarantine."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from datetime import date, datetime, timezone
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from ..core.database import Database
+from ..core.logger import debug_logger
+from .alert_notifier import AlertNotifier, alert_notifier as default_alert_notifier
+
+DEFAULT_SYNC_INTERVAL_SECONDS = 3600
+DEFAULT_INITIAL_DELAY_SECONDS = 15
+MIN_LIVE_VIDEO_KEYS_GUARD = 5
+MIN_LIVE_IMAGE_KEYS_GUARD = 2
+SUNSET_ALERT_WINDOW_DAYS = 7
+
+_PSEUDO_IMAGE_TOOL_MODELS = frozenset({"FLOW_SVG", "FLOW_LAYERS", "FLOW_SEGMENTS"})
+
+
+def _get_default_model_config() -> Dict[str, Dict[str, Any]]:
+    from .generation_handler import MODEL_CONFIG
+
+    return MODEL_CONFIG
+
+
+def _extract_htrjv_root(payload: Any) -> Optional[List[Any]]:
+    """Defensively unwrap Flow's HTrJv RPC response root list."""
+    if not isinstance(payload, list) or not payload:
+        return None
+    if (
+        len(payload) >= 6
+        and isinstance(payload[4], list)
+        and isinstance(payload[5], list)
+    ):
+        return payload
+    if isinstance(payload[0], list):
+        if len(payload[0]) >= 6:
+            return payload[0]
+        if len(payload) == 1:
+            return payload[0]
+    return payload
+
+
+def _parse_sunset_date(raw_sunset: Any) -> Optional[date]:
+    if not isinstance(raw_sunset, list) or len(raw_sunset) < 3:
+        return None
+    try:
+        year, month, day = int(raw_sunset[0]), int(raw_sunset[1]), int(raw_sunset[2])
+        return date(year, month, day)
+    except Exception:
+        return None
+
+
+def _parse_family_section(
+    section: Any,
+    *,
+    today: Optional[date] = None,
+) -> Tuple[Set[str], List[Dict[str, Any]]]:
+    keys: Set[str] = set()
+    sunsets: List[Dict[str, Any]] = []
+    if not isinstance(section, list):
+        return keys, sunsets
+
+    ref_today = today or datetime.now(timezone.utc).date()
+
+    for fam in section:
+        if not isinstance(fam, list):
+            continue
+        display_name = str(fam[0]).strip() if len(fam) > 0 and isinstance(fam[0], str) else ""
+        usages = fam[1] if len(fam) > 1 and isinstance(fam[1], list) else []
+        family_id = str(fam[3]).strip() if len(fam) > 3 and isinstance(fam[3], str) else ""
+        # aliases = fam[4] if len(fam) > 4 and isinstance(fam[4], list) else []
+        # hidden = bool(fam[5]) if len(fam) > 5 else False
+        raw_sunset = fam[6] if len(fam) > 6 else None
+
+        fam_keys: List[str] = []
+        for usage in usages:
+            key = ""
+            if isinstance(usage, list) and usage and isinstance(usage[0], str):
+                key = usage[0].strip()
+            elif isinstance(usage, str):
+                key = usage.strip()
+            if key:
+                keys.add(key)
+                if key not in fam_keys:
+                    fam_keys.append(key)
+
+        sunset_dt = _parse_sunset_date(raw_sunset)
+        if sunset_dt is not None:
+            sunsets.append(
+                {
+                    "family_id": family_id,
+                    "display_name": display_name,
+                    "keys": fam_keys,
+                    "sunset_date": sunset_dt.isoformat(),
+                    "days_remaining": (sunset_dt - ref_today).days,
+                }
+            )
+
+    return keys, sunsets
+
+
+def parse_htrjv_payload(
+    payload: Any,
+    *,
+    today: Optional[date] = None,
+) -> Dict[str, Any]:
+    """Parse Flow's HTrJv RPC payload into live model key sets and sunset notices."""
+    root = _extract_htrjv_root(payload)
+    if root is None:
+        return {
+            "live_video_keys": set(),
+            "live_image_keys": set(),
+            "live_extra_keys": set(),
+            "sunsets": [],
+        }
+
+    video_section = root[4] if len(root) > 4 else []
+    image_section = root[5] if len(root) > 5 else []
+    extra_section = root[7] if len(root) > 7 else []
+
+    live_video_keys, video_sunsets = _parse_family_section(video_section, today=today)
+    live_image_keys, image_sunsets = _parse_family_section(image_section, today=today)
+    live_extra_keys, extra_sunsets = _parse_family_section(extra_section, today=today)
+
+    return {
+        "live_video_keys": live_video_keys,
+        "live_image_keys": live_image_keys,
+        "live_extra_keys": live_extra_keys,
+        "sunsets": video_sunsets + image_sunsets + extra_sunsets,
+    }
+
+
+def _collect_mapped_keys(model_config: Dict[str, Dict[str, Any]]) -> Set[str]:
+    mapped: Set[str] = set()
+    for cfg in model_config.values():
+        if not isinstance(cfg, dict):
+            continue
+        for field in ("model_key", "reference_model_key", "model_name"):
+            val = cfg.get(field)
+            if isinstance(val, str) and val.strip():
+                mapped.add(val.strip())
+        upsample = cfg.get("upsample")
+        if isinstance(upsample, dict):
+            up_key = upsample.get("model_key")
+            if isinstance(up_key, str) and up_key.strip():
+                mapped.add(up_key.strip())
+    return mapped
+
+
+def _collect_active_mapped_keys(model_config: Dict[str, Dict[str, Any]]) -> Set[str]:
+    active: Set[str] = set()
+    for cfg in model_config.values():
+        if not isinstance(cfg, dict) or cfg.get("deprecated", False):
+            continue
+        for field in ("model_key", "reference_model_key", "model_name"):
+            val = cfg.get(field)
+            if isinstance(val, str) and val.strip():
+                active.add(val.strip())
+    return active
+
+
+class ModelCatalogSyncManager:
+    """Synchronizes MODEL_CONFIG against Flow's live HTrJv model catalog and runtime deprecations."""
+
+    def __init__(
+        self,
+        db: Optional[Database] = None,
+        flow_client: Any = None,
+        token_manager: Any = None,
+        *,
+        alert_notifier: Optional[AlertNotifier] = None,
+        model_config: Optional[Dict[str, Dict[str, Any]]] = None,
+        interval_seconds: Optional[int] = None,
+        initial_delay_seconds: float = DEFAULT_INITIAL_DELAY_SECONDS,
+    ):
+        self.db = db
+        self.flow_client = flow_client
+        self.token_manager = token_manager
+        self.alert_notifier = alert_notifier or default_alert_notifier
+        self._model_config_override = model_config
+        self._initial_delay_seconds = max(0.0, float(initial_delay_seconds))
+        self._interval_seconds_override = interval_seconds
+
+        self._task: Optional[asyncio.Task] = None
+        self._sync_lock = asyncio.Lock()
+
+        self.last_sync_at: Optional[str] = None
+        self.last_sync_ok: Optional[bool] = None
+        self.last_error: Optional[str] = None
+        self.live_video_keys: Set[str] = set()
+        self.live_image_keys: Set[str] = set()
+        self.live_extra_keys: Set[str] = set()
+        self.runtime_deprecated_keys: Set[str] = set()
+        self.upcoming_sunsets: List[Dict[str, Any]] = []
+        self.unmapped_live_keys: List[str] = []
+
+    @property
+    def model_config(self) -> Dict[str, Dict[str, Any]]:
+        if self._model_config_override is not None:
+            return self._model_config_override
+        return _get_default_model_config()
+
+    def _resolve_interval_seconds(self) -> int:
+        if self._interval_seconds_override is not None:
+            return max(0, int(self._interval_seconds_override))
+        raw = os.environ.get("FLOW2API_MODEL_SYNC_INTERVAL_SECONDS")
+        if raw is not None and raw.strip() != "":
+            try:
+                return max(0, int(raw.strip()))
+            except Exception:
+                pass
+        return DEFAULT_SYNC_INTERVAL_SECONDS
+
+    def is_enabled(self) -> bool:
+        env_flag = os.environ.get("FLOW2API_MODEL_SYNC_ENABLED")
+        if env_flag is not None and env_flag.strip() != "":
+            if env_flag.strip().lower() in {"0", "false", "no", "off"}:
+                return False
+        return self._resolve_interval_seconds() > 0
+
+    def apply_live_catalog(
+        self,
+        payload: Any,
+        *,
+        today: Optional[date] = None,
+    ) -> Dict[str, Any]:
+        """Parse an HTrJv payload and update MODEL_CONFIG in place with safety guards."""
+        parsed = parse_htrjv_payload(payload, today=today)
+        live_video_keys: Set[str] = parsed["live_video_keys"]
+        live_image_keys: Set[str] = parsed["live_image_keys"]
+        live_extra_keys: Set[str] = parsed["live_extra_keys"]
+        sunsets: List[Dict[str, Any]] = parsed["sunsets"]
+
+        if (
+            len(live_video_keys) < MIN_LIVE_VIDEO_KEYS_GUARD
+            or len(live_image_keys) < MIN_LIVE_IMAGE_KEYS_GUARD
+        ):
+            reason = (
+                f"HTrJv safety guard rejected payload "
+                f"(video_keys={len(live_video_keys)} < {MIN_LIVE_VIDEO_KEYS_GUARD} or "
+                f"image_keys={len(live_image_keys)} < {MIN_LIVE_IMAGE_KEYS_GUARD})"
+            )
+            debug_logger.log_warning(f"[MODEL_SYNC] {reason}")
+            return {
+                "applied": False,
+                "reason": reason,
+                "live_video_key_count": len(live_video_keys),
+                "live_image_key_count": len(live_image_keys),
+                "newly_deprecated_models": [],
+                "upcoming_sunsets": [],
+                "unmapped_live_keys": [],
+            }
+
+        catalog = self.model_config
+        newly_deprecated_models: List[str] = []
+        newly_deprecated_keys: Set[str] = set()
+
+        for model_id, cfg in catalog.items():
+            if not isinstance(cfg, dict):
+                continue
+            model_type = cfg.get("type")
+            if model_type == "video":
+                model_key = str(cfg.get("model_key") or "").strip()
+                if model_key and model_key not in live_video_keys:
+                    was_active = not bool(cfg.get("deprecated", False))
+                    cfg["deprecated"] = True
+                    cfg["listed"] = False
+                    cfg["replacement"] = (
+                        "omni-1.2-flash-extend"
+                        if cfg.get("video_type") == "extend"
+                        else "omni-1.2-flash"
+                    )
+                    if was_active:
+                        newly_deprecated_models.append(model_id)
+                        newly_deprecated_keys.add(model_key)
+            elif model_type == "image":
+                model_name = str(cfg.get("model_name") or "").strip()
+                if not model_name or model_name in _PSEUDO_IMAGE_TOOL_MODELS:
+                    continue
+                if model_name not in live_image_keys:
+                    was_active = not bool(cfg.get("deprecated", False))
+                    cfg["deprecated"] = True
+                    cfg["listed"] = False
+                    cfg["replacement"] = "nano-banana-3"
+                    if was_active:
+                        newly_deprecated_models.append(model_id)
+                        newly_deprecated_keys.add(model_name)
+
+        mapped_keys = _collect_mapped_keys(catalog)
+        all_live_keys = live_video_keys | live_image_keys | live_extra_keys
+        unmapped_live_keys = sorted(all_live_keys - mapped_keys)
+
+        active_mapped_keys = _collect_active_mapped_keys(catalog)
+        upcoming_sunsets: List[Dict[str, Any]] = []
+        for entry in sunsets:
+            days_remaining = int(entry.get("days_remaining", 9999))
+            entry_keys = [k for k in (entry.get("keys") or []) if k]
+            maps_active_model = any(k in active_mapped_keys for k in entry_keys)
+            if maps_active_model and 0 <= days_remaining <= SUNSET_ALERT_WINDOW_DAYS:
+                upcoming_sunsets.append(entry)
+                debug_logger.log_warning(
+                    f"[MODEL_SYNC] Model family '{entry.get('display_name') or entry.get('family_id')}' "
+                    f"sunsetting in {days_remaining} day(s) on {entry.get('sunset_date')} "
+                    f"(keys={entry_keys[:5]})"
+                )
+                if self.alert_notifier is not None:
+                    self.alert_notifier.notify(
+                        "model_sunset_soon",
+                        title=f"Flow model sunset soon: {entry.get('display_name') or entry.get('family_id')}",
+                        message=(
+                            f"Model family {entry.get('display_name') or entry.get('family_id')} "
+                            f"is scheduled to sunset on {entry.get('sunset_date')} "
+                            f"({days_remaining} day(s) remaining)."
+                        ),
+                        severity="warning",
+                        dedup_key=f"sunset:{entry.get('family_id') or entry.get('display_name')}:{entry.get('sunset_date')}",
+                        details={
+                            "family_id": entry.get("family_id"),
+                            "display_name": entry.get("display_name"),
+                            "sunset_date": entry.get("sunset_date"),
+                            "days_remaining": days_remaining,
+                            "keys": entry_keys[:10],
+                        },
+                    )
+
+        if newly_deprecated_models:
+            sorted_keys = sorted(newly_deprecated_keys)
+            debug_logger.log_warning(
+                f"[MODEL_SYNC] Auto-deprecated {len(newly_deprecated_models)} model(s) "
+                f"absent from live HTrJv catalog (keys={sorted_keys})"
+            )
+            if self.alert_notifier is not None:
+                self.alert_notifier.notify(
+                    "model_deprecated",
+                    title=f"Flow models auto-deprecated ({len(newly_deprecated_models)})",
+                    message=(
+                        f"HTrJv live catalog sync deprecated {len(newly_deprecated_models)} model(s) "
+                        f"for missing upstream keys: {', '.join(sorted_keys[:10])}"
+                    ),
+                    severity="warning",
+                    dedup_key=f"deprecated:{','.join(sorted_keys[:5])}",
+                    details={
+                        "source": "htrjv_sync",
+                        "deprecated_keys": sorted_keys,
+                        "affected_models": newly_deprecated_models[:20],
+                        "affected_count": len(newly_deprecated_models),
+                    },
+                )
+
+        self.live_video_keys = set(live_video_keys)
+        self.live_image_keys = set(live_image_keys)
+        self.live_extra_keys = set(live_extra_keys)
+        self.upcoming_sunsets = list(upcoming_sunsets)
+        self.unmapped_live_keys = list(unmapped_live_keys)
+
+        return {
+            "applied": True,
+            "live_video_key_count": len(live_video_keys),
+            "live_image_key_count": len(live_image_keys),
+            "live_extra_key_count": len(live_extra_keys),
+            "newly_deprecated_models": newly_deprecated_models,
+            "newly_deprecated_keys": sorted(newly_deprecated_keys),
+            "upcoming_sunsets": upcoming_sunsets,
+            "unmapped_live_keys": unmapped_live_keys,
+            "new_upstream_keys": unmapped_live_keys,
+        }
+
+    def mark_model_key_deprecated_runtime(
+        self, model_key: str, source_model_id: str = ""
+    ) -> List[str]:
+        """Immediately deprecate all MODEL_CONFIG entries matching model_key upon live DEPRECATED_MODEL_KEY."""
+        target_key = str(model_key or "").strip()
+        if not target_key:
+            return []
+
+        catalog = self.model_config
+        affected: List[str] = []
+
+        for model_id, cfg in catalog.items():
+            if not isinstance(cfg, dict):
+                continue
+            model_type = cfg.get("type")
+            matched = False
+            if model_type == "video":
+                if (
+                    str(cfg.get("model_key") or "").strip() == target_key
+                    or str(cfg.get("reference_model_key") or "").strip() == target_key
+                ):
+                    matched = True
+                    cfg["deprecated"] = True
+                    cfg["listed"] = False
+                    cfg["replacement"] = (
+                        "omni-1.2-flash-extend"
+                        if cfg.get("video_type") == "extend"
+                        else "omni-1.2-flash"
+                    )
+            elif model_type == "image":
+                model_name = str(cfg.get("model_name") or "").strip()
+                if (
+                    model_name
+                    and model_name not in _PSEUDO_IMAGE_TOOL_MODELS
+                    and model_name == target_key
+                ):
+                    matched = True
+                    cfg["deprecated"] = True
+                    cfg["listed"] = False
+                    cfg["replacement"] = "nano-banana-3"
+            if matched:
+                affected.append(model_id)
+
+        self.runtime_deprecated_keys.add(target_key)
+        debug_logger.log_warning(
+            f"[MODEL_SYNC] Runtime DEPRECATED_MODEL_KEY quarantined key='{target_key}' "
+            f"(source_model='{source_model_id}', affected={len(affected)} model(s))"
+        )
+        if self.alert_notifier is not None:
+            self.alert_notifier.notify(
+                "model_deprecated",
+                title=f"Runtime model key deprecated: {target_key}",
+                message=(
+                    f"Upstream returned DEPRECATED_MODEL_KEY for '{target_key}' "
+                    f"(source_model={source_model_id or 'unknown'}); quarantined {len(affected)} model(s)."
+                ),
+                severity="warning",
+                dedup_key=f"runtime_deprecated:{target_key}",
+                details={
+                    "source": "runtime_deprecated_model_key",
+                    "model_key": target_key,
+                    "source_model_id": source_model_id,
+                    "affected_models": affected[:20],
+                    "affected_count": len(affected),
+                },
+            )
+        return affected
+
+    async def _pick_sync_token(self) -> Optional[Any]:
+        if self.db is None:
+            return None
+        tokens = await self.db.get_active_tokens()
+        candidates = [
+            t
+            for t in tokens
+            if getattr(t, "is_active", False)
+            and str(getattr(t, "google_cookies", "") or "").strip()
+        ]
+        if not candidates:
+            return None
+        # Prefer tokens with a dedicated proxy_url configured and no ban_reason
+        candidates.sort(
+            key=lambda t: (
+                0 if not getattr(t, "ban_reason", None) else 1,
+                0 if str(getattr(t, "proxy_url", "") or "").strip() else 1,
+                int(getattr(t, "id", 0) or 0),
+            )
+        )
+        return candidates[0]
+
+    async def _call_htrjv_with_token_proxy(self, token: Any) -> Any:
+        if self.flow_client is None:
+            raise RuntimeError("FlowClient is not configured for ModelCatalogSyncManager")
+
+        proxy_url = str(getattr(token, "proxy_url", "") or "").strip()
+        if not proxy_url:
+            proxy_manager = getattr(self.flow_client, "proxy_manager", None)
+            if proxy_manager is not None:
+                if hasattr(proxy_manager, "get_request_proxy_url"):
+                    proxy_url = str(await proxy_manager.get_request_proxy_url() or "").strip()
+                elif hasattr(proxy_manager, "get_proxy_url"):
+                    proxy_url = str(await proxy_manager.get_proxy_url() or "").strip()
+
+        has_fp = hasattr(self.flow_client, "get_request_fingerprint") and hasattr(
+            self.flow_client, "_set_request_fingerprint"
+        )
+        previous_fingerprint = (
+            self.flow_client.get_request_fingerprint() if has_fp else None
+        )
+        if has_fp and proxy_url:
+            next_fingerprint = dict(previous_fingerprint or {})
+            next_fingerprint["proxy_url"] = proxy_url
+            self.flow_client._set_request_fingerprint(next_fingerprint)
+
+        try:
+            return await self.flow_client._current_rpc(
+                rpc_id="HTrJv",
+                argument=[],
+                google_cookies=token.google_cookies,
+                token_id=token.id,
+                source_path="/projects",
+            )
+        finally:
+            if has_fp:
+                self.flow_client._set_request_fingerprint(previous_fingerprint)
+            if self.token_manager is not None and hasattr(
+                self.token_manager, "persist_rotated_cookies"
+            ):
+                try:
+                    await self.token_manager.persist_rotated_cookies(token)
+                except Exception:
+                    pass
+
+    async def sync_once(self) -> Dict[str, Any]:
+        """Fetch Flow's live HTrJv catalog via an active token's proxy and apply updates."""
+        async with self._sync_lock:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            token = await self._pick_sync_token()
+            if token is None:
+                self.last_sync_at = now_iso
+                self.last_sync_ok = False
+                self.last_error = "No active token with google_cookies available for HTrJv sync"
+                debug_logger.log_warning(f"[MODEL_SYNC] {self.last_error}")
+                return {"success": False, "error": self.last_error, "status": self.get_status()}
+
+            try:
+                payload = await self._call_htrjv_with_token_proxy(token)
+                result = self.apply_live_catalog(payload)
+                self.last_sync_at = now_iso
+                if result.get("applied"):
+                    self.last_sync_ok = True
+                    self.last_error = None
+                    debug_logger.log_info(
+                        f"[MODEL_SYNC] HTrJv sync succeeded via token {token.id}: "
+                        f"video_keys={result['live_video_key_count']}, "
+                        f"image_keys={result['live_image_key_count']}, "
+                        f"newly_deprecated={len(result['newly_deprecated_models'])}, "
+                        f"unmapped={len(result['unmapped_live_keys'])}"
+                    )
+                    return {"success": True, "result": result, "status": self.get_status()}
+                self.last_sync_ok = False
+                self.last_error = str(result.get("reason") or "HTrJv payload not applied")
+                return {
+                    "success": False,
+                    "error": self.last_error,
+                    "result": result,
+                    "status": self.get_status(),
+                }
+            except Exception as exc:
+                self.last_sync_at = now_iso
+                self.last_sync_ok = False
+                self.last_error = f"{type(exc).__name__}: {exc}"[:300]
+                debug_logger.log_warning(
+                    f"[MODEL_SYNC] HTrJv sync failed via token {token.id}: {self.last_error}"
+                )
+                return {"success": False, "error": self.last_error, "status": self.get_status()}
+
+    async def _loop(self) -> None:
+        if self._initial_delay_seconds > 0:
+            await asyncio.sleep(self._initial_delay_seconds)
+        while True:
+            try:
+                if self.is_enabled():
+                    await self.sync_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                debug_logger.log_error(f"[MODEL_SYNC] Background loop error: {exc}")
+            interval = max(60, self._resolve_interval_seconds() or DEFAULT_SYNC_INTERVAL_SECONDS)
+            await asyncio.sleep(interval)
+
+    def start(self) -> None:
+        if not self.is_enabled():
+            return
+        if self._task and not self._task.done():
+            return
+        self._task = asyncio.create_task(self._loop())
+
+    async def stop(self) -> None:
+        task = self._task
+        self._task = None
+        if not task or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    def get_status(self) -> Dict[str, Any]:
+        catalog = self.model_config
+        deprecated_count = sum(
+            1
+            for cfg in catalog.values()
+            if isinstance(cfg, dict) and cfg.get("deprecated", False)
+        )
+        return {
+            "enabled": self.is_enabled(),
+            "interval_seconds": self._resolve_interval_seconds(),
+            "last_sync_at": self.last_sync_at,
+            "last_sync_ok": self.last_sync_ok,
+            "last_error": self.last_error,
+            "live_video_key_count": len(self.live_video_keys),
+            "live_image_key_count": len(self.live_image_keys),
+            "deprecated_model_count": deprecated_count,
+            "runtime_deprecated_keys": sorted(self.runtime_deprecated_keys),
+            "upcoming_sunsets": list(self.upcoming_sunsets),
+            "unmapped_live_keys": list(self.unmapped_live_keys),
+        }

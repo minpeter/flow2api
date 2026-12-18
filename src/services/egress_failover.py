@@ -11,6 +11,7 @@ from curl_cffi.requests import AsyncSession
 
 from ..core.database import Database
 from ..core.logger import debug_logger
+from .alert_notifier import AlertNotifier, alert_notifier as default_alert_notifier
 
 DEFAULT_CONFIG_PATH = Path("config/egress_failover.json")
 
@@ -50,9 +51,15 @@ def extract_proxy_policy(proxy_url: Optional[str]) -> str:
 class EgressFailoverManager:
     """Monitors active tokens' pinned egress slots and promotes a healthy same-region backup on sustained outage."""
 
-    def __init__(self, db: Database, config_path: Path = DEFAULT_CONFIG_PATH):
+    def __init__(
+        self,
+        db: Database,
+        config_path: Path = DEFAULT_CONFIG_PATH,
+        alert_notifier: Optional[AlertNotifier] = None,
+    ):
         self.db = db
         self.config_path = Path(config_path)
+        self.alert_notifier = alert_notifier or default_alert_notifier
         self._task: Optional[asyncio.Task] = None
         self._locks: Dict[int, asyncio.Lock] = {}
         self._consecutive_failures: Dict[int, int] = {}
@@ -166,6 +173,24 @@ class EgressFailoverManager:
                 )
                 print(msg, flush=True)
                 debug_logger.log_warning(msg)
+                if self.alert_notifier is not None:
+                    self.alert_notifier.notify(
+                        "egress_failover",
+                        title=f"Egress failover for token #{token.id}",
+                        message=(
+                            f"Token {token.id} ({token.email}) switched egress "
+                            f"{current_policy} -> {candidate} (reason={event['reason']})"
+                        ),
+                        severity="warning",
+                        dedup_key=f"token:{token.id}:{candidate}",
+                        details={
+                            "token_id": token.id,
+                            "email": token.email,
+                            "from": current_policy,
+                            "to": candidate,
+                            "reason": event["reason"],
+                        },
+                    )
                 return candidate
             debug_logger.log_warning(
                 f"[EGRESS_FAILOVER] Candidate {candidate} unhealthy for token {token.id}: {err}"

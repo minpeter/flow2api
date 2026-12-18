@@ -40,6 +40,8 @@ from ..core.browser_runtime_status import (
     start_runtime_prepare,
 )
 from ..core.monitoring import build_public_health_snapshot
+from ..services.alert_notifier import alert_notifier as default_alert_notifier
+from ..services.browser_cookie_utils import detect_dbsc_bound_session_cookies
 from ..services.token_manager import TokenManager
 from ..services.proxy_manager import ProxyManager
 from ..services.concurrency_manager import ConcurrencyManager
@@ -683,11 +685,23 @@ async def _score_test_with_remote_browser_service(
 
 
 egress_failover_manager = None
+model_catalog_sync_manager = None
+alert_notifier = default_alert_notifier
 
 
 def set_egress_failover_manager(mgr):
     global egress_failover_manager
     egress_failover_manager = mgr
+
+
+def set_model_catalog_sync_manager(mgr):
+    global model_catalog_sync_manager
+    model_catalog_sync_manager = mgr
+
+
+def set_alert_notifier(notifier):
+    global alert_notifier
+    alert_notifier = notifier or default_alert_notifier
 
 
 def set_dependencies(
@@ -1078,6 +1092,9 @@ async def get_tokens(token: str = Depends(verify_admin_token)):
         "extension_route_key": row.get("extension_route_key") or "",
         "protocol_mode": row.get("protocol_mode") or "session",
         "google_cookies": row.get("google_cookies") or "",
+        "has_dbsc_cookies": bool(
+            detect_dbsc_bound_session_cookies(row.get("google_cookies"))
+        ),
         "login_account": row.get("login_account") or "",
         "login_password": row.get("login_password") or "",
         "proxy_url": row.get("proxy_url") or "",
@@ -2953,3 +2970,56 @@ async def trigger_egress_failover_check(token: str = Depends(verify_admin_token)
     if egress_failover_manager is None:
         return {"enabled": False, "checked": 0}
     return await egress_failover_manager.check_all_active_tokens()
+
+
+@router.get("/api/model-catalog/status")
+async def get_model_catalog_status(token: str = Depends(verify_admin_token)):
+    """Inspect live HTrJv model catalog sync and runtime deprecation state."""
+    if model_catalog_sync_manager is None:
+        return {
+            "enabled": False,
+            "last_sync_at": None,
+            "last_sync_ok": None,
+            "last_error": "Model catalog sync manager not initialized",
+            "live_video_key_count": 0,
+            "live_image_key_count": 0,
+            "deprecated_model_count": 0,
+            "runtime_deprecated_keys": [],
+            "upcoming_sunsets": [],
+            "unmapped_live_keys": [],
+        }
+    return model_catalog_sync_manager.get_status()
+
+
+@router.post("/api/model-catalog/sync")
+async def trigger_model_catalog_sync(token: str = Depends(verify_admin_token)):
+    """Trigger an immediate HTrJv live model catalog sync."""
+    if model_catalog_sync_manager is None:
+        return {"success": False, "error": "Model catalog sync manager not initialized"}
+    return await model_catalog_sync_manager.sync_once()
+
+
+class AlertTestRequest(BaseModel):
+    message: Optional[str] = "Flow2API alert channel test"
+
+
+@router.get("/api/alerts/status")
+async def get_alerts_status(token: str = Depends(verify_admin_token)):
+    """Inspect real-time alert configuration and recent triggered alerts ring buffer."""
+    notifier = alert_notifier or default_alert_notifier
+    return notifier.get_status()
+
+
+@router.post("/api/alerts/test")
+async def trigger_test_alert(
+    request: Optional[AlertTestRequest] = None,
+    token: str = Depends(verify_admin_token),
+):
+    """Send a test alert through configured webhook/Telegram channels."""
+    notifier = alert_notifier or default_alert_notifier
+    msg = (
+        request.message
+        if request is not None and request.message
+        else "Flow2API alert channel test"
+    )
+    return await notifier.send_test_alert(message=msg)

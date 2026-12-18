@@ -16,9 +16,11 @@ from .core.config import config
 from .core.database import Database
 from .core.i18n import I18nMiddleware
 from .core.monitoring import CONTENT_TYPE_LATEST, render_main_metrics
+from .services.alert_notifier import alert_notifier
 from .services.flow_client import FlowClient
 from .services.proxy_manager import ProxyManager
 from .services.egress_failover import EgressFailoverManager
+from .services.model_catalog_sync import ModelCatalogSyncManager
 from .services.token_manager import TokenManager
 from .services.load_balancer import LoadBalancer
 from .services.concurrency_manager import ConcurrencyManager
@@ -216,6 +218,7 @@ async def lifespan(app: FastAPI):
     auto_unban_task_handle = asyncio.create_task(auto_unban_task())
     token_manager.start_protocol_refresher()
     egress_failover_manager.start()
+    model_catalog_sync_manager.start()
 
     print("Database initialized")
     print(f"Total tokens: {len(tokens)}")
@@ -229,6 +232,7 @@ async def lifespan(app: FastAPI):
     print("429 auto-unban task started (runs every hour)")
     print("Protocol token refresher started (runs every minute)")
     print("Egress slot failover monitor started")
+    print("Model catalog HTrJv sync manager started")
     print(f"Server running on http://{config.server_host}:{config.server_port}")
     print("=" * 60)
 
@@ -248,6 +252,8 @@ async def lifespan(app: FastAPI):
         pass
     await token_manager.stop_protocol_refresher()
     await egress_failover_manager.stop()
+    await model_catalog_sync_manager.stop()
+    await alert_notifier.flush()
     # Close browser if initialized
     if browser_service:
         await browser_service.close()
@@ -262,7 +268,7 @@ async def lifespan(app: FastAPI):
 db = Database(pool_connections=True)
 proxy_manager = ProxyManager(db)
 flow_client = FlowClient(proxy_manager, db)
-token_manager = TokenManager(db, flow_client)
+token_manager = TokenManager(db, flow_client, alert_notifier=alert_notifier)
 concurrency_manager = ConcurrencyManager()
 load_balancer = LoadBalancer(token_manager, concurrency_manager)
 generation_handler = GenerationHandler(
@@ -276,10 +282,19 @@ generation_handler = GenerationHandler(
 
 # Set dependencies
 routes.set_generation_handler(generation_handler)
-egress_failover_manager = EgressFailoverManager(db)
+egress_failover_manager = EgressFailoverManager(db, alert_notifier=alert_notifier)
+model_catalog_sync_manager = ModelCatalogSyncManager(
+    db,
+    flow_client,
+    token_manager,
+    alert_notifier=alert_notifier,
+)
 generation_handler.egress_failover_manager = egress_failover_manager
+generation_handler.model_catalog_sync = model_catalog_sync_manager
 admin.set_dependencies(token_manager, proxy_manager, db, concurrency_manager)
 admin.set_egress_failover_manager(egress_failover_manager)
+admin.set_model_catalog_sync_manager(model_catalog_sync_manager)
+admin.set_alert_notifier(alert_notifier)
 
 # Create FastAPI app
 app = FastAPI(

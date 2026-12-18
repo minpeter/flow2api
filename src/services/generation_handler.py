@@ -25,6 +25,7 @@ from ..core.account_tiers import (
 from .file_cache import FileCache
 from .egress_failover import is_proxy_transport_error, PROXY_TRANSPORT_ERROR_MARKERS
 from .flow_client import TRANSPORT_FAULT_MARKERS
+from .token_manager import is_fatal_session_auth_error
 
 NON_TOKEN_FAULT_MARKERS: Tuple[str, ...] = tuple(
     dict.fromkeys(
@@ -1727,6 +1728,34 @@ class GenerationHandler:
             proxy_manager=proxy_manager,
             flow_client=flow_client,
         )
+        self.model_catalog_sync = None
+
+    def _maybe_handle_deprecated_model_key_error(
+        self,
+        error: Any,
+        model: str,
+        model_config: Optional[Dict[str, Any]],
+        images: Optional[List[bytes]] = None,
+    ) -> None:
+        text = str(error or "")
+        if "deprecated_model_key" not in text.lower():
+            return
+        sync_mgr = getattr(self, "model_catalog_sync", None)
+        if sync_mgr is None or not hasattr(sync_mgr, "mark_model_key_deprecated_runtime"):
+            return
+        if not isinstance(model_config, dict):
+            return
+        ref_key = str(model_config.get("reference_model_key") or "").strip()
+        base_key = str(
+            model_config.get("model_key") or model_config.get("model_name") or ""
+        ).strip()
+        target_keys: List[str] = []
+        if ref_key and (ref_key in text or images):
+            target_keys.append(ref_key)
+        if base_key and (not target_keys or base_key in text):
+            target_keys.append(base_key)
+        for key in target_keys:
+            sync_mgr.mark_model_key_deprecated_runtime(key, model)
 
     @staticmethod
     def _extract_video_media_id_from_url(video_url: Optional[str]) -> str:
@@ -2330,6 +2359,9 @@ class GenerationHandler:
                     debug_logger.log_warning(
                         f"[GENERATION] 生成未成功，不扣次数: {error_msg}"
                     )
+                    self._maybe_handle_deprecated_model_key_error(
+                        error_msg, model, model_config, images
+                    )
                     if token:
                         if is_proxy_transport_error(error_msg):
                             mgr = getattr(self, "egress_failover_manager", None)
@@ -2339,6 +2371,12 @@ class GenerationHandler:
                             "count_token_error", True
                         ) and self._should_count_token_error(error_msg)
                         if should_count:
+                            if is_fatal_session_auth_error(error_msg) and hasattr(
+                                self.token_manager, "quarantine_expired_token"
+                            ):
+                                await self.token_manager.quarantine_expired_token(
+                                    token.id, str(error_msg)
+                                )
                             await self.token_manager.record_error(token.id)
                         else:
                             debug_logger.log_info(
@@ -2508,12 +2546,24 @@ class GenerationHandler:
                             f"{error_msg}（已尝试 {len(failed_token_ids)} 个账号均失败: "
                             f"{', '.join(failover_summary)}）"
                         )
+                self._maybe_handle_deprecated_model_key_error(
+                    e,
+                    model,
+                    model_config if "model_config" in locals() else None,
+                    images,
+                )
                 if token:
                     if is_proxy_transport_error(e):
                         mgr = getattr(self, "egress_failover_manager", None)
                         if mgr is not None:
                             await mgr.record_proxy_failure(token.id, str(e))
                     if self._should_count_token_error(e):
+                        if is_fatal_session_auth_error(e) and hasattr(
+                            self.token_manager, "quarantine_expired_token"
+                        ):
+                            await self.token_manager.quarantine_expired_token(
+                                token.id, str(e)
+                            )
                         await self.token_manager.record_error(token.id)
                     else:
                         debug_logger.log_info(

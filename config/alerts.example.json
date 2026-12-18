@@ -1,0 +1,9 @@
+{
+  "enabled": true,
+  "webhook_url": "",
+  "telegram_bot_token": "",
+  "telegram_chat_id": "",
+  "cooldown_seconds": 900,
+  "min_video_tokens": 2,
+  "timeout_seconds": 10
+}
