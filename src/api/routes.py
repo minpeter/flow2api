@@ -753,8 +753,25 @@ def _get_error_status_code(payload: Dict[str, Any]) -> int:
     return 200
 
 
+def _get_error_retry_after(payload: Dict[str, Any]) -> Optional[int]:
+    error = payload.get("error")
+    if isinstance(error, dict):
+        retry_after = error.get("retry_after")
+        if isinstance(retry_after, int) and retry_after > 0:
+            return retry_after
+        if isinstance(retry_after, str) and retry_after.isdigit() and int(retry_after) > 0:
+            return int(retry_after)
+    return None
+
+
 def _build_openai_json_response(payload: Dict[str, Any]) -> JSONResponse:
-    return JSONResponse(content=payload, status_code=_get_error_status_code(payload))
+    retry_after = _get_error_retry_after(payload)
+    headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
+    return JSONResponse(
+        content=payload,
+        status_code=_get_error_status_code(payload),
+        headers=headers,
+    )
 
 
 def _build_gemini_error_payload(status_code: int, message: str) -> Dict[str, Any]:
@@ -782,9 +799,12 @@ def _build_gemini_error_response_from_handler(payload: Dict[str, Any]) -> JSONRe
     error = payload.get("error", {})
     status_code = _get_error_status_code(payload)
     message = error.get("message", "Generation failed")
+    retry_after = _get_error_retry_after(payload)
+    headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
     return JSONResponse(
         status_code=status_code,
         content=_build_gemini_error_payload(status_code, message),
+        headers=headers,
     )
 
 

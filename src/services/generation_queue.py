@@ -1,0 +1,434 @@
+"""Dedicated bounded FIFO generation request queue with separate image and video lanes."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+import inspect
+import math
+import os
+import time
+from typing import Any, AsyncIterator, Callable, Deque, Dict, Optional
+
+DEFAULT_IMAGE_QUEUE_CONCURRENCY = 4
+DEFAULT_VIDEO_QUEUE_CONCURRENCY = 2
+DEFAULT_QUEUE_MAX_DEPTH = 64
+DEFAULT_QUEUE_WAIT_TIMEOUT_SECONDS = 300.0
+
+IMAGE_QUEUE_CONCURRENCY_BOUNDS = (0, 64)
+VIDEO_QUEUE_CONCURRENCY_BOUNDS = (0, 32)
+QUEUE_MAX_DEPTH_BOUNDS = (0, 10000)
+QUEUE_WAIT_TIMEOUT_BOUNDS = (0.01, 3600.0)
+
+
+class GenerationQueueError(RuntimeError):
+    """Base error raised by GenerationQueueManager."""
+
+
+class GenerationQueueFullError(GenerationQueueError):
+    """Raised immediately when a lane's waiting queue reaches max_depth."""
+
+
+class GenerationQueueTimeoutError(GenerationQueueError):
+    """Raised when a queued request exceeds wait_timeout_seconds before admission."""
+
+
+def _parse_env_int(name: str, default: int, lo: int, hi: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return max(lo, min(hi, int(default)))
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return max(lo, min(hi, int(default)))
+    return max(lo, min(hi, value))
+
+
+def _parse_env_float(name: str, default: float, lo: float, hi: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return max(lo, min(hi, float(default)))
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return max(lo, min(hi, float(default)))
+    if not math.isfinite(value):
+        return max(lo, min(hi, float(default)))
+    return max(lo, min(hi, value))
+
+
+@dataclass(frozen=True)
+class GenerationQueueLease:
+    """Represents an admitted slot lease for a generation request."""
+
+    lane: str
+    wait_ms: int
+    initial_position: int
+    admitted_at: float
+
+
+@dataclass
+class _QueueWaiter:
+    future: asyncio.Future
+    request_id: Optional[str]
+    enqueued_at: float
+    granted: bool = False
+
+
+@dataclass
+class _LaneState:
+    name: str
+    max_concurrency: int
+    max_depth: int
+    wait_timeout_seconds: float
+    active: int = 0
+    waiters: Deque[_QueueWaiter] = field(default_factory=deque)
+    total_admitted: int = 0
+    total_completed: int = 0
+    total_timeouts: int = 0
+    total_rejected: int = 0
+    total_cancelled: int = 0
+    total_wait_ms: float = 0.0
+    max_wait_ms: float = 0.0
+
+    def to_status(self) -> Dict[str, Any]:
+        avg_wait = (
+            round(self.total_wait_ms / self.total_admitted, 2)
+            if self.total_admitted > 0
+            else 0.0
+        )
+        return {
+            "active": self.active,
+            "queued": len(self.waiters),
+            "max_concurrency": self.max_concurrency,
+            "max_depth": self.max_depth,
+            "wait_timeout_seconds": self.wait_timeout_seconds,
+            "total_admitted": self.total_admitted,
+            "total_completed": self.total_completed,
+            "total_timeouts": self.total_timeouts,
+            "total_rejected": self.total_rejected,
+            "total_cancelled": self.total_cancelled,
+            "avg_wait_ms": avg_wait,
+            "max_wait_ms": round(self.max_wait_ms, 2),
+        }
+
+
+class GenerationQueueTicket:
+    """Two-phase ticket backing both `acquire()` and streaming `handle_generation()`.
+
+    Allows callers (such as async generators) to emit queued notifications before
+    blocking on `await ticket.wait()`, while guaranteeing leak-free cleanup via
+    `abort()` / `release()`.
+    """
+
+    def __init__(
+        self,
+        manager: "GenerationQueueManager",
+        state: _LaneState,
+        *,
+        initial_position: int,
+        active_at_enqueue: int,
+        waiter: Optional[_QueueWaiter],
+        admitted_immediately: bool,
+        passthrough: bool = False,
+    ):
+        self._manager = manager
+        self._state = state
+        self.lane = state.name
+        self.initial_position = initial_position
+        self.active_at_enqueue = active_at_enqueue
+        self.max_concurrency = state.max_concurrency
+        self._waiter = waiter
+        self._admitted = admitted_immediately
+        self._passthrough = passthrough
+        self._released = False
+        self._aborted = False
+        self._lease: Optional[GenerationQueueLease] = (
+            GenerationQueueLease(
+                lane=state.name,
+                wait_ms=0,
+                initial_position=0,
+                admitted_at=time.time(),
+            )
+            if admitted_immediately
+            else None
+        )
+
+    async def wait(self) -> GenerationQueueLease:
+        """Wait until admitted to the lane and return the GenerationQueueLease."""
+        if self._lease is not None:
+            return self._lease
+
+        waiter = self._waiter
+        state = self._state
+        assert waiter is not None
+
+        if not waiter.granted:
+            elapsed = time.monotonic() - waiter.enqueued_at
+            remaining = max(0.0, state.wait_timeout_seconds - elapsed)
+            try:
+                if hasattr(asyncio, "timeout"):
+                    async with asyncio.timeout(remaining):
+                        await waiter.future
+                else:
+                    await asyncio.wait_for(asyncio.shield(waiter.future), timeout=remaining)
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                self._cleanup_unadmitted(is_timeout=True)
+                raise GenerationQueueTimeoutError(
+                    f"Generation queue '{state.name}' wait timeout after "
+                    f"{state.wait_timeout_seconds:.1f}s (initial_position={self.initial_position})"
+                ) from exc
+            except asyncio.CancelledError:
+                self._cleanup_unadmitted(is_cancelled=True)
+                raise
+            except BaseException:
+                self._cleanup_unadmitted()
+                raise
+
+        admitted_mono = time.monotonic()
+        wait_ms_float = max(0.0, (admitted_mono - waiter.enqueued_at) * 1000.0)
+        state.total_admitted += 1
+        state.total_wait_ms += wait_ms_float
+        if wait_ms_float > state.max_wait_ms:
+            state.max_wait_ms = wait_ms_float
+
+        self._admitted = True
+        self._lease = GenerationQueueLease(
+            lane=state.name,
+            wait_ms=int(round(wait_ms_float)),
+            initial_position=self.initial_position,
+            admitted_at=time.time(),
+        )
+        return self._lease
+
+    def _cleanup_unadmitted(
+        self, *, is_timeout: bool = False, is_cancelled: bool = False
+    ) -> None:
+        if self._aborted or self._admitted:
+            return
+        self._aborted = True
+        waiter = self._waiter
+        state = self._state
+        if waiter is not None:
+            try:
+                state.waiters.remove(waiter)
+            except ValueError:
+                pass
+            if waiter.granted:
+                # Slot was already transferred to us right as timeout/cancel fired;
+                # hand it immediately to the next waiter or release active count.
+                self._manager._handoff_or_decrement(state)
+            elif not waiter.future.done():
+                waiter.future.cancel()
+        if is_timeout:
+            state.total_timeouts += 1
+        elif is_cancelled:
+            state.total_cancelled += 1
+
+    def abort(self, *, is_cancelled: bool = False) -> None:
+        """Clean up a ticket if an error/cancellation happens before `wait()` completes."""
+        if self._admitted:
+            self.release()
+            return
+        self._cleanup_unadmitted(is_cancelled=is_cancelled)
+
+    def release(self) -> None:
+        """Release an admitted slot back to the lane (idempotent)."""
+        if self._released or not self._admitted:
+            return
+        self._released = True
+        state = self._state
+        state.total_completed += 1
+        if self._passthrough:
+            state.active = max(0, state.active - 1)
+        else:
+            self._manager._handoff_or_decrement(state)
+
+
+class GenerationQueueManager:
+    """Bounded FIFO admission queue with independent image and video lanes."""
+
+    def __init__(
+        self,
+        *,
+        image_concurrency: Optional[int] = None,
+        video_concurrency: Optional[int] = None,
+        max_depth: Optional[int] = None,
+        wait_timeout_seconds: Optional[float] = None,
+    ):
+        img_conc = (
+            _parse_env_int(
+                "FLOW2API_IMAGE_QUEUE_CONCURRENCY",
+                DEFAULT_IMAGE_QUEUE_CONCURRENCY,
+                *IMAGE_QUEUE_CONCURRENCY_BOUNDS,
+            )
+            if image_concurrency is None
+            else max(
+                IMAGE_QUEUE_CONCURRENCY_BOUNDS[0],
+                min(IMAGE_QUEUE_CONCURRENCY_BOUNDS[1], int(image_concurrency)),
+            )
+        )
+        vid_conc = (
+            _parse_env_int(
+                "FLOW2API_VIDEO_QUEUE_CONCURRENCY",
+                DEFAULT_VIDEO_QUEUE_CONCURRENCY,
+                *VIDEO_QUEUE_CONCURRENCY_BOUNDS,
+            )
+            if video_concurrency is None
+            else max(
+                VIDEO_QUEUE_CONCURRENCY_BOUNDS[0],
+                min(VIDEO_QUEUE_CONCURRENCY_BOUNDS[1], int(video_concurrency)),
+            )
+        )
+        depth = (
+            _parse_env_int(
+                "FLOW2API_QUEUE_MAX_DEPTH",
+                DEFAULT_QUEUE_MAX_DEPTH,
+                *QUEUE_MAX_DEPTH_BOUNDS,
+            )
+            if max_depth is None
+            else max(
+                QUEUE_MAX_DEPTH_BOUNDS[0],
+                min(QUEUE_MAX_DEPTH_BOUNDS[1], int(max_depth)),
+            )
+        )
+        timeout = (
+            _parse_env_float(
+                "FLOW2API_QUEUE_WAIT_TIMEOUT_SECONDS",
+                DEFAULT_QUEUE_WAIT_TIMEOUT_SECONDS,
+                *QUEUE_WAIT_TIMEOUT_BOUNDS,
+            )
+            if wait_timeout_seconds is None
+            else max(
+                QUEUE_WAIT_TIMEOUT_BOUNDS[0],
+                min(QUEUE_WAIT_TIMEOUT_BOUNDS[1], float(wait_timeout_seconds)),
+            )
+        )
+
+        self._lanes: Dict[str, _LaneState] = {
+            "image": _LaneState(
+                name="image",
+                max_concurrency=img_conc,
+                max_depth=depth,
+                wait_timeout_seconds=timeout,
+            ),
+            "video": _LaneState(
+                name="video",
+                max_concurrency=vid_conc,
+                max_depth=depth,
+                wait_timeout_seconds=timeout,
+            ),
+        }
+
+    @staticmethod
+    def _normalize_lane(lane: str) -> str:
+        return "video" if str(lane or "").strip().lower() == "video" else "image"
+
+    def _get_lane(self, lane: str) -> _LaneState:
+        return self._lanes[self._normalize_lane(lane)]
+
+    def _handoff_or_decrement(self, state: _LaneState) -> None:
+        while state.waiters:
+            next_waiter = state.waiters.popleft()
+            if not next_waiter.future.done():
+                next_waiter.granted = True
+                next_waiter.future.set_result(None)
+                return
+        state.active = max(0, state.active - 1)
+
+    def reserve(
+        self, lane: str, *, request_id: Optional[str] = None
+    ) -> GenerationQueueTicket:
+        """Synchronously admit immediately or enqueue a FIFO waiter ticket."""
+        state = self._get_lane(lane)
+
+        # Concurrency 0 disables queueing for this lane (unlimited passthrough).
+        if state.max_concurrency <= 0:
+            state.active += 1
+            state.total_admitted += 1
+            return GenerationQueueTicket(
+                self,
+                state,
+                initial_position=0,
+                active_at_enqueue=state.active,
+                waiter=None,
+                admitted_immediately=True,
+                passthrough=True,
+            )
+
+        # Fast path: capacity available and no waiters ahead of us.
+        if state.active < state.max_concurrency and not state.waiters:
+            state.active += 1
+            state.total_admitted += 1
+            return GenerationQueueTicket(
+                self,
+                state,
+                initial_position=0,
+                active_at_enqueue=state.active,
+                waiter=None,
+                admitted_immediately=True,
+            )
+
+        # Enforce max waiting depth.
+        if len(state.waiters) >= state.max_depth:
+            state.total_rejected += 1
+            raise GenerationQueueFullError(
+                f"Generation queue '{state.name}' is full "
+                f"(queued={len(state.waiters)}/{state.max_depth}, "
+                f"active={state.active}/{state.max_concurrency})"
+            )
+
+        loop = asyncio.get_running_loop()
+        waiter = _QueueWaiter(
+            future=loop.create_future(),
+            request_id=request_id,
+            enqueued_at=time.monotonic(),
+        )
+        state.waiters.append(waiter)
+        position = len(state.waiters)
+        return GenerationQueueTicket(
+            self,
+            state,
+            initial_position=position,
+            active_at_enqueue=state.active,
+            waiter=waiter,
+            admitted_immediately=False,
+        )
+
+    @asynccontextmanager
+    async def acquire(
+        self,
+        lane: str,
+        *,
+        request_id: Optional[str] = None,
+        on_queued: Optional[Callable[[int, int, int], Any]] = None,
+    ) -> AsyncIterator[GenerationQueueLease]:
+        """Acquire a FIFO slot in the requested lane."""
+        ticket = self.reserve(lane, request_id=request_id)
+        try:
+            if ticket.initial_position > 0 and on_queued is not None:
+                res = on_queued(
+                    ticket.initial_position,
+                    ticket.active_at_enqueue,
+                    ticket.max_concurrency,
+                )
+                if inspect.isawaitable(res):
+                    await res
+            lease = await ticket.wait()
+        except asyncio.CancelledError:
+            ticket.abort(is_cancelled=True)
+            raise
+        except BaseException:
+            ticket.abort()
+            raise
+
+        try:
+            yield lease
+        finally:
+            ticket.release()
+
+    def get_status(self) -> Dict[str, Dict[str, Any]]:
+        """Return live per-lane queue depth, concurrency, and lifetime metrics."""
+        return {name: state.to_status() for name, state in self._lanes.items()}

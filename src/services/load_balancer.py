@@ -273,6 +273,7 @@ class LoadBalancer:
         track_pending: bool = False,
         exclude_token_ids: Optional[Iterable[int]] = None,
         preferred_token_id: Optional[int] = None,
+        preferred_tiebreak_token_id: Optional[int] = None,
     ) -> Optional[Token]:
         """
         Select a token using load-aware balancing
@@ -422,6 +423,12 @@ class LoadBalancer:
                     item["inflight"],
                     0 if item["remaining"] is None else 1,
                     -(item["remaining"] or 0),
+                    0
+                    if (
+                        preferred_tiebreak_token_id is not None
+                        and item["token"].id == preferred_tiebreak_token_id
+                    )
+                    else 1,
                     item["random"],
                 )
             )

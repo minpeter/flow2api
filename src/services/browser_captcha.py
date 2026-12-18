@@ -12,6 +12,8 @@ import signal
 os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "0")
 
 import asyncio
+from collections import deque
+import math
 import time
 import re
 import random
@@ -3312,6 +3314,23 @@ class BrowserCaptchaQueueTimeout(RuntimeError):
     """No browser slot became available before the admission deadline."""
 
 
+CAPTCHA_QUEUE_WAIT_MIN_SECONDS = 5.0
+CAPTCHA_QUEUE_WAIT_MAX_SECONDS = 600.0
+
+
+def resolve_captcha_queue_wait_seconds(default: float = 180.0) -> float:
+    raw = os.environ.get("FLOW2API_CAPTCHA_QUEUE_WAIT_SECONDS")
+    if raw is None or not str(raw).strip():
+        return float(default)
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return float(default)
+    if not math.isfinite(value):
+        return float(default)
+    return max(CAPTCHA_QUEUE_WAIT_MIN_SECONDS, min(CAPTCHA_QUEUE_WAIT_MAX_SECONDS, value))
+
+
 class BrowserCaptchaService:
     """多浏览器轮询打码服务（单例模式）
     
@@ -3320,11 +3339,14 @@ class BrowserCaptchaService:
     
     _instance: Optional["BrowserCaptchaService"] = None
     _lock = asyncio.Lock()
-    QUEUE_WAIT_SECONDS = 30.0
+    QUEUE_WAIT_SECONDS = 180.0
     DRAIN_WAIT_SECONDS = 120.0
     RECOVERY_TIMEOUT_SECONDS = 60.0
     RECOVERY_BACKOFF_SECONDS = (5.0, 15.0, 30.0, 60.0)
     MAINTENANCE_INTERVAL_SECONDS = 15.0
+
+    def _resolve_queue_wait_seconds(self) -> float:
+        return resolve_captcha_queue_wait_seconds(self.QUEUE_WAIT_SECONDS)
     
     def __init__(self, db=None):
         self.db = db
@@ -3335,6 +3357,8 @@ class BrowserCaptchaService:
         self._slot_allocation_lock = asyncio.Lock()
         self._slot_reservations: Dict[int, int] = {}
         self._slot_condition = asyncio.Condition(self._slot_allocation_lock)
+        self._slot_waiters: deque[int] = deque()
+        self._slot_waiter_seq: int = 0
         self._slot_recovery: Dict[int, _SlotRecovery] = {}
         self._requests: Dict[str, _BrowserRequest] = {}
         self._cleanup_tasks: set[asyncio.Task] = set()
@@ -3850,83 +3874,107 @@ class BrowserCaptchaService:
     ) -> int:
         _ = project_id
         expected_token_id = TokenBrowser._normalize_token_key(token_id)
-        wait_seconds = self.QUEUE_WAIT_SECONDS if timeout_seconds is None else max(0, float(timeout_seconds))
+        wait_seconds = (
+            self._resolve_queue_wait_seconds()
+            if timeout_seconds is None
+            else max(0.0, float(timeout_seconds))
+        )
         queued_at = time.monotonic()
         deadline = queued_at + wait_seconds
         async with self._slot_condition:
-            while True:
-                if self._closed:
-                    raise RuntimeError("Browser captcha service is closed")
-                now = time.monotonic()
-                for slot_id, state in self._slot_recovery.items():
-                    if state.phase == "cooldown" and state.cooldown_until <= now:
-                        if state.needs_recycle:
-                            self._resume_recovery_locked(slot_id)
+            self._slot_waiter_seq += 1
+            ticket = self._slot_waiter_seq
+            self._slot_waiters.append(ticket)
+            try:
+                while True:
+                    if self._closed:
+                        raise RuntimeError("Browser captcha service is closed")
+                    now = time.monotonic()
+                    for slot_id, state in self._slot_recovery.items():
+                        if state.phase == "cooldown" and state.cooldown_until <= now:
+                            if state.needs_recycle:
+                                self._resume_recovery_locked(slot_id)
+                            else:
+                                state.phase = "probe"
+
+                    is_head = bool(self._slot_waiters) and self._slot_waiters[0] == ticket
+                    selected_slot: Optional[int] = None
+                    if is_head:
+                        matching_idle_slot: Optional[int] = None
+                        unbound_warm_idle_slot: Optional[int] = None
+                        cold_idle_slot: Optional[int] = None
+                        idle_slot: Optional[int] = None
+
+                        for offset in range(self._browser_count):
+                            slot_id = (self._round_robin_index + offset) % self._browser_count
+                            if self._is_slot_busy_for_allocation(slot_id):
+                                continue
+
+                            if idle_slot is None:
+                                idle_slot = slot_id
+
+                            browser = self._browsers.get(slot_id)
+                            if browser is None:
+                                if cold_idle_slot is None:
+                                    cold_idle_slot = slot_id
+                                continue
+
+                            bound_token_id = self._slot_bound_token_id(slot_id)
+                            if (
+                                expected_token_id is not None
+                                and bound_token_id == expected_token_id
+                            ):
+                                matching_idle_slot = slot_id
+                                break
+                            if (
+                                bound_token_id is None
+                                and self._has_warmed_browser_for_allocation(slot_id)
+                            ):
+                                if unbound_warm_idle_slot is None:
+                                    unbound_warm_idle_slot = slot_id
+
+                        if matching_idle_slot is not None:
+                            selected_slot = matching_idle_slot
+                        elif expected_token_id is None and unbound_warm_idle_slot is not None:
+                            selected_slot = unbound_warm_idle_slot
+                        elif cold_idle_slot is not None:
+                            selected_slot = cold_idle_slot
                         else:
-                            state.phase = "probe"
-                matching_idle_slot: Optional[int] = None
-                unbound_warm_idle_slot: Optional[int] = None
-                cold_idle_slot: Optional[int] = None
-                idle_slot: Optional[int] = None
+                            selected_slot = idle_slot
 
-                for offset in range(self._browser_count):
-                    slot_id = (self._round_robin_index + offset) % self._browser_count
-                    if self._is_slot_busy_for_allocation(slot_id):
-                        continue
+                        if selected_slot is not None:
+                            self._round_robin_index = (selected_slot + 1) % self._browser_count
+                            self._reserve_slot_locked(selected_slot)
+                            self._admitted_requests += 1
+                            self._queue_wait_total_seconds += time.monotonic() - queued_at
+                            return selected_slot
 
-                    if idle_slot is None:
-                        idle_slot = slot_id
-
-                    browser = self._browsers.get(slot_id)
-                    if browser is None:
-                        if cold_idle_slot is None:
-                            cold_idle_slot = slot_id
-                        continue
-
-                    bound_token_id = self._slot_bound_token_id(slot_id)
-                    if (
-                        expected_token_id is not None
-                        and bound_token_id == expected_token_id
-                    ):
-                        matching_idle_slot = slot_id
-                        break
-                    if (
-                        bound_token_id is None
-                        and self._has_warmed_browser_for_allocation(slot_id)
-                    ):
-                        if unbound_warm_idle_slot is None:
-                            unbound_warm_idle_slot = slot_id
-
-                if matching_idle_slot is not None:
-                    selected_slot = matching_idle_slot
-                elif expected_token_id is None and unbound_warm_idle_slot is not None:
-                    selected_slot = unbound_warm_idle_slot
-                elif cold_idle_slot is not None:
-                    selected_slot = cold_idle_slot
-                else:
-                    selected_slot = idle_slot
-
-                if selected_slot is not None:
-                    self._round_robin_index = (selected_slot + 1) % self._browser_count
-                    self._reserve_slot_locked(selected_slot)
-                    self._admitted_requests += 1
-                    self._queue_wait_total_seconds += time.monotonic() - queued_at
-                    return selected_slot
-
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    self._queue_timeouts += 1
-                    raise BrowserCaptchaQueueTimeout("Browser captcha queue wait timeout")
-                wake_delays = [
-                    state.cooldown_until - time.monotonic()
-                    for state in self._slot_recovery.values()
-                    if state.phase == "cooldown" and state.cooldown_until > time.monotonic()
-                ]
-                delay = min([remaining, *wake_delays])
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._queue_timeouts += 1
+                        raise BrowserCaptchaQueueTimeout("Browser captcha queue wait timeout")
+                    wake_delays = [
+                        state.cooldown_until - time.monotonic()
+                        for state in self._slot_recovery.values()
+                        if state.phase == "cooldown" and state.cooldown_until > time.monotonic()
+                    ]
+                    delay = min([remaining, *wake_delays])
+                    try:
+                        if hasattr(asyncio, "timeout"):
+                            async with asyncio.timeout(delay):
+                                await self._slot_condition.wait()
+                        else:
+                            await asyncio.wait_for(self._slot_condition.wait(), delay)
+                    except (TimeoutError, asyncio.TimeoutError):
+                        pass
+            finally:
+                was_head = bool(self._slot_waiters) and self._slot_waiters[0] == ticket
                 try:
-                    await asyncio.wait_for(self._slot_condition.wait(), delay)
-                except asyncio.TimeoutError:
+                    self._slot_waiters.remove(ticket)
+                except ValueError:
                     pass
+                if was_head:
+                    self._slot_condition.notify_all()
 
     async def _get_or_create_browser(self, browser_id: int) -> TokenBrowser:
         """获取或创建指定 ID 的浏览器实例"""
@@ -4140,7 +4188,7 @@ class BrowserCaptchaService:
             token_id,
             browser_ref=browser_ref,
             wait_timeout=min(
-                self.QUEUE_WAIT_SECONDS, max(0, deadline - time.monotonic())
+                self._resolve_queue_wait_seconds(), max(0.0, deadline - time.monotonic())
             ),
         ) as request:
             remaining = max(0.001, deadline - time.monotonic())
@@ -4335,6 +4383,8 @@ class BrowserCaptchaService:
             ),
             "recovering_browser_count": len(recovering),
             "recovering_slots": recovering,
+            "queue_wait_seconds": self._resolve_queue_wait_seconds(),
+            "waiting_requests": len(self._slot_waiters),
             "queue_timeout_count": self._queue_timeouts,
             "average_queue_wait_ms": round(
                 self._queue_wait_total_seconds * 1000 / max(1, self._admitted_requests), 2,

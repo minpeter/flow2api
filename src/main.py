@@ -24,6 +24,7 @@ from .services.model_catalog_sync import ModelCatalogSyncManager
 from .services.token_manager import TokenManager
 from .services.load_balancer import LoadBalancer
 from .services.concurrency_manager import ConcurrencyManager
+from .services.generation_queue import GenerationQueueManager
 from .services.generation_handler import GenerationHandler
 from .api import routes, admin
 
@@ -271,6 +272,7 @@ flow_client = FlowClient(proxy_manager, db)
 token_manager = TokenManager(db, flow_client, alert_notifier=alert_notifier)
 concurrency_manager = ConcurrencyManager()
 load_balancer = LoadBalancer(token_manager, concurrency_manager)
+generation_queue = GenerationQueueManager()
 generation_handler = GenerationHandler(
     flow_client,
     token_manager,
@@ -278,6 +280,7 @@ generation_handler = GenerationHandler(
     db,
     concurrency_manager,
     proxy_manager,  # 添加 proxy_manager 参数
+    generation_queue=generation_queue,
 )
 
 # Set dependencies
@@ -294,6 +297,7 @@ generation_handler.model_catalog_sync = model_catalog_sync_manager
 admin.set_dependencies(token_manager, proxy_manager, db, concurrency_manager)
 admin.set_egress_failover_manager(egress_failover_manager)
 admin.set_model_catalog_sync_manager(model_catalog_sync_manager)
+admin.set_generation_queue_manager(generation_queue)
 admin.set_alert_notifier(alert_notifier)
 
 # Create FastAPI app

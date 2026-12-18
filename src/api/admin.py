@@ -686,6 +686,7 @@ async def _score_test_with_remote_browser_service(
 
 egress_failover_manager = None
 model_catalog_sync_manager = None
+generation_queue_manager = None
 alert_notifier = default_alert_notifier
 
 
@@ -697,6 +698,11 @@ def set_egress_failover_manager(mgr):
 def set_model_catalog_sync_manager(mgr):
     global model_catalog_sync_manager
     model_catalog_sync_manager = mgr
+
+
+def set_generation_queue_manager(mgr):
+    global generation_queue_manager
+    generation_queue_manager = mgr
 
 
 def set_alert_notifier(notifier):
@@ -3001,6 +3007,60 @@ async def trigger_model_catalog_sync(token: str = Depends(verify_admin_token)):
 
 class AlertTestRequest(BaseModel):
     message: Optional[str] = "Flow2API alert channel test"
+
+
+@router.get("/api/queue/status")
+async def get_queue_status(token: str = Depends(verify_admin_token)):
+    """Inspect generation FIFO queue lanes and browser captcha queue state."""
+    gen_queue_status = (
+        generation_queue_manager.get_status()
+        if generation_queue_manager is not None
+        else None
+    )
+    captcha_queue_status = None
+    try:
+        from ..services.browser_captcha import (
+            BrowserCaptchaService,
+            resolve_captcha_queue_wait_seconds,
+        )
+
+        instance = BrowserCaptchaService._instance
+        if instance is not None:
+            stats = instance.get_stats()
+            captcha_queue_status = {
+                "initialized": True,
+                "queue_wait_seconds": stats.get(
+                    "queue_wait_seconds",
+                    resolve_captcha_queue_wait_seconds(
+                        BrowserCaptchaService.QUEUE_WAIT_SECONDS
+                    ),
+                ),
+                "queue_timeout_count": stats.get("queue_timeout_count", 0),
+                "average_queue_wait_ms": stats.get("average_queue_wait_ms", 0.0),
+                "active_waiters": stats.get("waiting_requests", 0),
+                "waiting_requests": stats.get("waiting_requests", 0),
+                "configured_browser_count": stats.get("configured_browser_count", 0),
+                "busy_browser_count": stats.get("busy_browser_count", 0),
+                "idle_browser_count": stats.get("idle_browser_count", 0),
+            }
+        else:
+            captcha_queue_status = {
+                "initialized": False,
+                "queue_wait_seconds": resolve_captcha_queue_wait_seconds(
+                    BrowserCaptchaService.QUEUE_WAIT_SECONDS
+                ),
+                "queue_timeout_count": 0,
+                "average_queue_wait_ms": 0.0,
+                "active_waiters": 0,
+                "waiting_requests": 0,
+            }
+    except Exception:
+        captcha_queue_status = None
+
+    return {
+        "generation_queue": gen_queue_status,
+        "captcha_queue": captcha_queue_status,
+    }
 
 
 @router.get("/api/alerts/status")

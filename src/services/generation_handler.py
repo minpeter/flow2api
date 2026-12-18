@@ -8,10 +8,11 @@ import inspect
 import json
 import math
 import os
+import random
 import re
 import time
 from pathlib import Path
-from typing import Optional, AsyncGenerator, List, Dict, Any, Tuple, Union
+from typing import Optional, AsyncGenerator, List, Dict, Any, Tuple, Union, Iterable
 from ..core.logger import debug_logger
 from ..core.config import config
 from ..core.monitoring import record_generation_result
@@ -29,6 +30,11 @@ from ..core.account_tiers import (
 from .file_cache import FileCache
 from .egress_failover import is_proxy_transport_error, PROXY_TRANSPORT_ERROR_MARKERS
 from .flow_client import TRANSPORT_FAULT_MARKERS
+from .generation_queue import (
+    GenerationQueueFullError,
+    GenerationQueueManager,
+    GenerationQueueTimeoutError,
+)
 from .token_manager import is_fatal_session_auth_error
 
 NON_TOKEN_FAULT_MARKERS: Tuple[str, ...] = tuple(
@@ -44,6 +50,9 @@ NON_TOKEN_FAULT_MARKERS: Tuple[str, ...] = tuple(
             "error_no_slot_available",
             "打码服务资源不足",
             "打码服务资源阻塞",
+            "browser captcha",
+            "browser captcha queue wait timeout",
+            "queue wait timeout",
             "yescaptcha",
             "flow2api_team",
             "capsolver",
@@ -183,6 +192,10 @@ MAX_TOKEN_FAILOVER_ATTEMPTS = 6
 # 其中因风控 (UNUSUAL_ACTIVITY) 失败的账号数上限：每次风控要耗费两轮打码，
 # 而配额耗尽的账号会立即失败，不占用这部分额度
 MAX_RISK_FAILOVER_ATTEMPTS = 3
+# 提交前发生的代理/传输异常或浏览器打码队列等待超时的最大安全重试次数
+MAX_TRANSPORT_FAILOVER_ATTEMPTS = 2
+CAPTCHA_QUEUE_RETRY_BACKOFF_MIN_SECONDS = 0.5
+CAPTCHA_QUEUE_RETRY_BACKOFF_MAX_SECONDS = 1.0
 
 
 # Model configuration
@@ -1820,6 +1833,7 @@ class GenerationHandler:
         db,
         concurrency_manager,
         proxy_manager,
+        generation_queue: Optional[GenerationQueueManager] = None,
     ):
         cache_dir = Path(__file__).resolve().parents[2] / "tmp"
         self.flow_client = flow_client
@@ -1828,6 +1842,11 @@ class GenerationHandler:
         self.db = db
         self.concurrency_manager = concurrency_manager
         self.proxy_manager = proxy_manager
+        self.generation_queue = (
+            generation_queue
+            if generation_queue is not None
+            else GenerationQueueManager()
+        )
         self.file_cache = FileCache(
             cache_dir=str(cache_dir),
             default_timeout=config.cache_timeout,
@@ -2209,11 +2228,168 @@ class GenerationHandler:
                 progress=0,
             )
 
-        # 2. 选择Token（账号配额耗尽时自动切换到其他账号重试）
+        # 1.5 进入生成队列（按 image / video 独立 FIFO 通道排队）
+        queue_lane = "video" if generation_type == "video" else "image"
+        queue_manager = getattr(self, "generation_queue", None)
+        queue_ticket = None
+        queue_ctx = None
+        queue_lease = None
+        if queue_manager is not None:
+            queue_wait_started_at = time.monotonic()
+            try:
+                if hasattr(queue_manager, "reserve"):
+                    queue_ticket = queue_manager.reserve(
+                        queue_lane, request_id=request_id
+                    )
+                    if queue_ticket.initial_position > 0:
+                        await self._update_request_log_progress(
+                            request_log_state,
+                            status_text=f"queued (#{queue_ticket.initial_position})",
+                            progress=2,
+                        )
+                        if stream:
+                            yield self._create_stream_chunk(
+                                f"排队中 (第 {queue_ticket.initial_position} 位)...\n"
+                            )
+                    queue_lease = await queue_ticket.wait()
+                else:
+                    queued_positions: List[int] = []
+
+                    async def _on_queued(position: int, _active: int, _max_conc: int):
+                        queued_positions.append(position)
+                        await self._update_request_log_progress(
+                            request_log_state,
+                            status_text=f"queued (#{position})",
+                            progress=2,
+                        )
+
+                    queue_ctx = queue_manager.acquire(
+                        queue_lane, request_id=request_id, on_queued=_on_queued
+                    )
+                    queue_lease = await queue_ctx.__aenter__()
+                    if stream and queued_positions:
+                        yield self._create_stream_chunk(
+                            f"排队中 (第 {queued_positions[0]} 位)...\n"
+                        )
+            except (GenerationQueueFullError, GenerationQueueTimeoutError) as q_err:
+                if queue_ticket is not None:
+                    queue_ticket.abort()
+                error_msg = str(q_err)
+                duration = time.time() - start_time
+                perf_trace["queue_wait_ms"] = int(
+                    round((time.monotonic() - queue_wait_started_at) * 1000.0)
+                )
+                perf_trace["queue_position"] = (
+                    queue_ticket.initial_position if queue_ticket is not None else 0
+                )
+                perf_trace["status"] = "failed"
+                perf_trace["total_ms"] = int(duration * 1000)
+                perf_trace["error"] = error_msg
+                debug_logger.log_warning(f"[GENERATION] 队列拒绝/超时: {error_msg}")
+                record_generation_result(generation_type, "failed", duration)
+                await self._log_request(
+                    token_id=None,
+                    operation=request_operation,
+                    request_data=request_payload,
+                    response_data={"error": error_msg, "performance": perf_trace},
+                    status_code=503,
+                    duration=duration,
+                    log_id=request_log_state.get("id"),
+                    status_text="failed",
+                    progress=request_log_state.get("progress", 0),
+                )
+                if stream:
+                    yield self._create_stream_chunk(f"错误: {error_msg}\n")
+                yield self._create_error_response(
+                    error_msg, status_code=503, retry_after=5
+                )
+                return
+            except asyncio.CancelledError:
+                if queue_ticket is not None:
+                    queue_ticket.abort(is_cancelled=True)
+                error_msg = "生成已取消: 客户端连接已断开"
+                duration = time.time() - start_time
+                record_generation_result(
+                    generation_type or "unknown", "cancelled", duration
+                )
+                perf_trace["status"] = "failed"
+                perf_trace["total_ms"] = int(duration * 1000)
+                perf_trace["error"] = error_msg
+                await self._log_request(
+                    token_id=None,
+                    operation=request_operation,
+                    request_data=request_payload,
+                    response_data={"error": error_msg, "performance": perf_trace},
+                    status_code=499,
+                    duration=duration,
+                    log_id=request_log_state.get("id"),
+                    status_text="failed",
+                    progress=request_log_state.get("progress", 0),
+                )
+                raise
+            except BaseException as exc:
+                if queue_ticket is not None:
+                    queue_ticket.abort(is_cancelled=isinstance(exc, GeneratorExit))
+                raise
+
+            if queue_lease is not None:
+                perf_trace["queue_wait_ms"] = queue_lease.wait_ms
+                perf_trace["queue_position"] = queue_lease.initial_position
+
+        try:
+            async for chunk in self._run_generation_attempts(
+                model=model,
+                model_config=model_config,
+                prompt=prompt,
+                images=images,
+                stream=stream,
+                video_media_id=video_media_id,
+                thinking_level=thinking_level,
+                segment_edits=segment_edits,
+                aspect_ratio_override=aspect_ratio_override,
+                generation_type=generation_type,
+                request_operation=request_operation,
+                request_payload=request_payload,
+                request_id=request_id,
+                start_time=start_time,
+                perf_trace=perf_trace,
+                response_state=response_state,
+                request_log_state=request_log_state,
+            ):
+                yield chunk
+        finally:
+            if queue_ticket is not None:
+                queue_ticket.release()
+            elif queue_ctx is not None:
+                await queue_ctx.__aexit__(None, None, None)
+
+    async def _run_generation_attempts(
+        self,
+        *,
+        model: str,
+        model_config: Dict[str, Any],
+        prompt: str,
+        images: Optional[List[bytes]],
+        stream: bool,
+        video_media_id: Optional[str],
+        thinking_level: Optional[str],
+        segment_edits: Optional[List[Any]],
+        aspect_ratio_override: Optional[str],
+        generation_type: str,
+        request_operation: str,
+        request_payload: Dict[str, Any],
+        request_id: str,
+        start_time: float,
+        perf_trace: Dict[str, Any],
+        response_state: Dict[str, Any],
+        request_log_state: Dict[str, Any],
+    ) -> AsyncGenerator:
+        # 2. 选择Token（账号配额耗尽/代理异常时自动切换到其他账号重试）
         failed_token_ids: set = set()
         last_failover_error: Optional[str] = None
         failover_summary: List[str] = []
         risk_failures = 0
+        transport_failures = 0
         extend_origin: Optional[Tuple[Optional[int], str]] = None
         if (
             generation_type == "video"
@@ -2221,6 +2397,9 @@ class GenerationHandler:
             and model_config.get("video_type") == "extend"
         ):
             extend_origin = await self._get_video_media_origin(video_media_id)
+        image_sha256s: Optional[set[str]] = None
+        if generation_type != "video" and images:
+            image_sha256s = {hashlib.sha256(img).hexdigest() for img in images if img}
         for token_attempt in range(MAX_TOKEN_FAILOVER_ATTEMPTS):
             token = None
             generation_result = self._create_generation_result()
@@ -2234,14 +2413,26 @@ class GenerationHandler:
             token_select_started_at = time.time()
 
             if generation_type != "video":
-                token = await self.load_balancer.select_token(
-                    for_image_generation=True,
-                    model=model,
-                    reserve=False,
-                    enforce_concurrency_filter=False,
-                    track_pending=True,
-                    exclude_token_ids=failed_token_ids,
+                preferred_tiebreak_token_id = (
+                    self._find_upload_cache_affinity_token_id(
+                        image_sha256s, exclude_token_ids=failed_token_ids
+                    )
+                    if image_sha256s
+                    else None
                 )
+                select_kwargs: Dict[str, Any] = {
+                    "for_image_generation": True,
+                    "model": model,
+                    "reserve": False,
+                    "enforce_concurrency_filter": False,
+                    "track_pending": True,
+                    "exclude_token_ids": failed_token_ids,
+                }
+                if preferred_tiebreak_token_id is not None:
+                    select_kwargs["preferred_tiebreak_token_id"] = (
+                        preferred_tiebreak_token_id
+                    )
+                token = await self.load_balancer.select_token(**select_kwargs)
             else:
                 token = await self.load_balancer.select_token(
                     for_video_generation=True,
@@ -2651,6 +2842,53 @@ class GenerationHandler:
                             f"{error_msg}（已尝试 {len(failed_token_ids)} 个账号均失败: "
                             f"{', '.join(failover_summary)}）"
                         )
+                else:
+                    is_proxy_err = is_proxy_transport_error(e)
+                    is_captcha_queue_err = self._is_captcha_queue_timeout_error(e)
+                    if (
+                        token
+                        and (is_proxy_err or is_captcha_queue_err)
+                        and not getattr(e, "submission_uncertain", False)
+                        and not getattr(e, "outcome_unknown", False)
+                        and transport_failures < MAX_TRANSPORT_FAILOVER_ATTEMPTS
+                        and token_attempt < MAX_TOKEN_FAILOVER_ATTEMPTS - 1
+                    ):
+                        transport_failures += 1
+                        if is_proxy_err:
+                            mgr = getattr(self, "egress_failover_manager", None)
+                            if mgr is not None:
+                                await mgr.record_proxy_failure(token.id, str(e))
+                            failed_token_ids.add(token.id)
+                            failover_reason = "代理连接异常"
+                            failover_notice = "当前账号代理连接异常，正在切换其他账号重试...\n"
+                        else:
+                            failover_reason = "打码队列等待超时"
+                            failover_notice = "打码队列繁忙，正在稍后重试...\n"
+                        last_failover_error = error_msg
+                        failover_summary.append(f"#{token.id} {failover_reason}")
+                        perf_trace.setdefault("token_failovers", []).append(
+                            {
+                                "token_id": token.id,
+                                "reason": (
+                                    "proxy_transport"
+                                    if is_proxy_err
+                                    else "captcha_queue_timeout"
+                                ),
+                                "error": str(e)[:200],
+                            }
+                        )
+                        debug_logger.log_warning(
+                            f"[GENERATION] Token {token.id} {failover_reason}，安全重试 "
+                            f"({transport_failures}/{MAX_TRANSPORT_FAILOVER_ATTEMPTS}, "
+                            f"attempt {token_attempt + 2}/{MAX_TOKEN_FAILOVER_ATTEMPTS})"
+                        )
+                        if stream:
+                            yield self._create_stream_chunk(failover_notice)
+                        if is_captcha_queue_err:
+                            backoff = self._get_captcha_queue_retry_backoff()
+                            if backoff > 0:
+                                await asyncio.sleep(backoff)
+                        continue
                 self._maybe_handle_deprecated_model_key_error(
                     e,
                     model,
@@ -2746,6 +2984,69 @@ class GenerationHandler:
         """账号/IP 被风控拒绝：提交被拒、未创建任务，换一个账号通常可以成功。"""
         return "public_error_unusual_activity" in str(error or "").lower()
 
+    @staticmethod
+    def _is_captcha_queue_timeout_error(error: Any) -> bool:
+        """浏览器打码队列等待超时（尚未提交上游请求，可安全重试）。"""
+        if error is None:
+            return False
+        if type(error).__name__ == "BrowserCaptchaQueueTimeout":
+            return True
+        try:
+            from .browser_captcha import BrowserCaptchaQueueTimeout
+
+            if isinstance(error, BrowserCaptchaQueueTimeout):
+                return True
+        except Exception:
+            pass
+        text = str(error or "").strip().lower()
+        return (
+            "browser captcha queue wait timeout" in text
+            or "queue wait timeout" in text
+        )
+
+    @classmethod
+    def _get_captcha_queue_retry_backoff(cls) -> float:
+        lo = max(0.0, float(CAPTCHA_QUEUE_RETRY_BACKOFF_MIN_SECONDS))
+        hi = max(lo, float(CAPTCHA_QUEUE_RETRY_BACKOFF_MAX_SECONDS))
+        if hi <= 0:
+            return 0.0
+        return random.uniform(lo, hi)
+
+    @staticmethod
+    def _find_upload_cache_affinity_token_id(
+        image_sha256s: Optional[Iterable[str]],
+        exclude_token_ids: Optional[Iterable[int]] = None,
+    ) -> Optional[int]:
+        """Inspect L1 _UPLOADED_IMAGE_CACHE (zero I/O) to find the warmest non-excluded token."""
+        if not image_sha256s or not _UPLOADED_IMAGE_CACHE:
+            return None
+        ttl_seconds = _get_upload_cache_ttl_seconds()
+        if ttl_seconds <= 0:
+            return None
+
+        target_hashes = set(image_sha256s)
+        if not target_hashes:
+            return None
+
+        excluded = set(exclude_token_ids or ())
+        now = time.time()
+        hits_by_token: Dict[int, set[str]] = {}
+        for (token_id, _project_id, img_sha), (_media_id, cached_at) in list(
+            _UPLOADED_IMAGE_CACHE.items()
+        ):
+            if token_id in excluded:
+                continue
+            if img_sha not in target_hashes:
+                continue
+            if (now - cached_at) > ttl_seconds:
+                continue
+            hits_by_token.setdefault(token_id, set()).add(img_sha)
+
+        if not hits_by_token:
+            return None
+
+        return max(hits_by_token.items(), key=lambda kv: (len(kv[1]), -kv[0]))[0]
+
     async def _maybe_quarantine_expired_token(self, token: Any, error: Any) -> bool:
         """Quarantine a token immediately when a live request hits a fatal session auth error."""
         if not token or not is_fatal_session_auth_error(error):
@@ -2780,6 +3081,8 @@ class GenerationHandler:
         若将其纳入连续错误，会在回归测试或代理波动时把 token 自动打成 inactive。
         """
         if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+            return False
+        if self._is_captcha_queue_timeout_error(error):
             return False
 
         error_text = str(error or "").strip().lower()
@@ -4862,20 +5165,27 @@ class GenerationHandler:
 
         return json.dumps(response, ensure_ascii=False)
 
-    def _create_error_response(self, error_message: str, status_code: int = 500) -> str:
+    def _create_error_response(
+        self,
+        error_message: str,
+        status_code: int = 500,
+        retry_after: Optional[int] = None,
+    ) -> str:
         """创建错误响应"""
         import json
 
-        error = {
-            "error": {
-                "message": error_message,
-                "type": "server_error"
-                if status_code >= 500
-                else "invalid_request_error",
-                "code": "generation_failed",
-                "status_code": status_code,
-            }
+        error_payload: Dict[str, Any] = {
+            "message": error_message,
+            "type": "server_error"
+            if status_code >= 500
+            else "invalid_request_error",
+            "code": "generation_failed",
+            "status_code": status_code,
         }
+        if retry_after is not None and int(retry_after) > 0:
+            error_payload["retry_after"] = int(retry_after)
+
+        error = {"error": error_payload}
 
         return json.dumps(error, ensure_ascii=False)
 
