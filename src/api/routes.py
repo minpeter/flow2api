@@ -1321,7 +1321,7 @@ def _raise_flow_image_tool_error(exc: Exception) -> None:
     upper = msg.upper()
     if "FLOW_SDK_REQUIRED" in upper:
         raise HTTPException(
-            status_code=403,
+            status_code=422,
             detail=(
                 "Google Flow rejected this RPC with FLOW_SDK_REQUIRED "
                 "(account/project is not entitled to the Flow SVG SDK endpoint)."
