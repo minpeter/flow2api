@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import math
+import re
 import time
 from pathlib import Path
 from typing import Optional, AsyncGenerator, List, Dict, Any, Tuple, Union
@@ -1690,6 +1691,11 @@ class GenerationHandler:
         )
 
     @staticmethod
+    def _extract_video_media_id_from_url(video_url: Optional[str]) -> str:
+        match = re.search(r"/video/([0-9a-fA-F-]{36})", video_url or "")
+        return match.group(1) if match else ""
+
+    @staticmethod
     def _cache_video_media_origin(
         media_id: str, token_id: Optional[int], project_id: str
     ) -> None:
@@ -1845,13 +1851,9 @@ class GenerationHandler:
                 or ""
             )
 
-        import re as _re
-
-        uuid_match = _re.search(r"/video/([0-9a-f-]{36})", video_url or "")
         video_media_id = (
-            uuid_match.group(1)
-            if uuid_match
-            else str(media_generation_id or media_lookup_id or "")
+            self._extract_video_media_id_from_url(video_url)
+            or str(media_generation_id or media_lookup_id or "")
         )
 
         return {
@@ -2026,6 +2028,13 @@ class GenerationHandler:
         last_failover_error: Optional[str] = None
         failover_summary: List[str] = []
         risk_failures = 0
+        extend_origin: Optional[Tuple[Optional[int], str]] = None
+        if (
+            generation_type == "video"
+            and video_media_id
+            and model_config.get("video_type") == "extend"
+        ):
+            extend_origin = await self._get_video_media_origin(video_media_id)
         for token_attempt in range(MAX_TOKEN_FAILOVER_ATTEMPTS):
             token = None
             generation_result = self._create_generation_result()
@@ -2048,11 +2057,6 @@ class GenerationHandler:
                     exclude_token_ids=failed_token_ids,
                 )
             else:
-                extend_origin = (
-                    await self._get_video_media_origin(video_media_id)
-                    if video_media_id and model_config.get("video_type") == "extend"
-                    else None
-                )
                 token = await self.load_balancer.select_token(
                     for_video_generation=True,
                     model=model,
@@ -2163,10 +2167,15 @@ class GenerationHandler:
 
                 ensure_project_started_at = time.time()
                 project_id = await self.token_manager.ensure_project_exists(token.id)
-                if video_media_id and model_config.get("video_type") == "extend":
-                    extend_origin = await self._get_video_media_origin(video_media_id)
-                    if extend_origin and (extend_origin[0] is None or extend_origin[0] == token.id):
-                        project_id = extend_origin[1] or project_id
+                if extend_origin:
+                    origin_token_id, origin_project_id = extend_origin
+                    if origin_token_id is None or origin_token_id == token.id:
+                        project_id = origin_project_id or project_id
+                    else:
+                        debug_logger.log_warning(
+                            f"[VIDEO_ORIGIN] Extend media {video_media_id} belongs to token {origin_token_id}, "
+                            f"which is unavailable; falling back to token {token.id} with project {project_id}"
+                        )
                 perf_trace["ensure_project_ms"] = int(
                     (time.time() - ensure_project_started_at) * 1000
                 )
@@ -3566,6 +3575,17 @@ class GenerationHandler:
 
             direct_video_url = str(result.get("video_url") or "").strip()
             if result.get("direct_media") and direct_video_url:
+                direct_media_id = (
+                    str(result.get("media_id") or "").strip()
+                    or str(result.get("mediaGenerationId") or "").strip()
+                    or self._extract_video_media_id_from_url(direct_video_url)
+                )
+                if direct_media_id:
+                    await self._record_video_media_origin(
+                        direct_media_id,
+                        getattr(token, "id", None),
+                        project_id,
+                    )
                 await self.token_manager.record_usage(token.id, is_video=True)
                 await self.token_manager.record_success(token.id)
                 if getattr(self, "load_balancer", None):
@@ -3963,6 +3983,13 @@ class GenerationHandler:
                     metadata = resolved_video["metadata"]
                     video_info = resolved_video["video_info"]
 
+                    if video_media_id:
+                        await self._record_video_media_origin(
+                            video_media_id,
+                            getattr(token, "id", None),
+                            project_id,
+                        )
+
                     media_fetch_error: Optional[Exception] = None
                     if not video_url:
                         media_name_for_fetch = operation.get("mediaName") or operation[
@@ -4145,12 +4172,6 @@ class GenerationHandler:
                     )
 
                     # 存储URL用于日志记录
-                    if video_media_id:
-                        await self._record_video_media_origin(
-                            video_media_id,
-                            getattr(token, "id", None),
-                            project_id,
-                        )
                     response_state["url"] = local_url
                     response_state["generated_assets"] = {
                         "type": "video",
