@@ -18,6 +18,7 @@ from .core.i18n import I18nMiddleware
 from .core.monitoring import CONTENT_TYPE_LATEST, render_main_metrics
 from .services.flow_client import FlowClient
 from .services.proxy_manager import ProxyManager
+from .services.egress_failover import EgressFailoverManager
 from .services.token_manager import TokenManager
 from .services.load_balancer import LoadBalancer
 from .services.concurrency_manager import ConcurrencyManager
@@ -214,6 +215,7 @@ async def lifespan(app: FastAPI):
 
     auto_unban_task_handle = asyncio.create_task(auto_unban_task())
     token_manager.start_protocol_refresher()
+    egress_failover_manager.start()
 
     print("Database initialized")
     print(f"Total tokens: {len(tokens)}")
@@ -226,6 +228,7 @@ async def lifespan(app: FastAPI):
         print("File cache cleanup task disabled (timeout <= 0)")
     print("429 auto-unban task started (runs every hour)")
     print("Protocol token refresher started (runs every minute)")
+    print("Egress slot failover monitor started")
     print(f"Server running on http://{config.server_host}:{config.server_port}")
     print("=" * 60)
 
@@ -244,6 +247,7 @@ async def lifespan(app: FastAPI):
     except asyncio.CancelledError:
         pass
     await token_manager.stop_protocol_refresher()
+    await egress_failover_manager.stop()
     # Close browser if initialized
     if browser_service:
         await browser_service.close()
@@ -272,7 +276,10 @@ generation_handler = GenerationHandler(
 
 # Set dependencies
 routes.set_generation_handler(generation_handler)
+egress_failover_manager = EgressFailoverManager(db)
+generation_handler.egress_failover_manager = egress_failover_manager
 admin.set_dependencies(token_manager, proxy_manager, db, concurrency_manager)
+admin.set_egress_failover_manager(egress_failover_manager)
 
 # Create FastAPI app
 app = FastAPI(

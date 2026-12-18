@@ -1,0 +1,21 @@
+{
+  "enabled": true,
+  "check_interval_seconds": 120,
+  "failure_threshold": 3,
+  "probe_url": "https://flow.google.com/robots.txt",
+  "probe_timeout_seconds": 10,
+  "proxy_host": "egress.example.internal:3128",
+  "proxy_password": "x",
+  "chains": {
+    "account1@example.com": [
+      "slot=jp-tyo-wg-socks5-101",
+      "slot=jp-tyo-wg-socks5-201",
+      "city=jp-tyo;sess=flow-acct1;ttl=24h"
+    ],
+    "account2@example.com": [
+      "slot=jp-tyo-wg-socks5-102",
+      "slot=jp-osa-wg-socks5-101",
+      "city=jp-osa;sess=flow-acct2;ttl=24h"
+    ]
+  }
+}

@@ -682,6 +682,14 @@ async def _score_test_with_remote_browser_service(
     return response_payload
 
 
+egress_failover_manager = None
+
+
+def set_egress_failover_manager(mgr):
+    global egress_failover_manager
+    egress_failover_manager = mgr
+
+
 def set_dependencies(
     tm: TokenManager,
     pm: ProxyManager,
@@ -2929,3 +2937,19 @@ async def plugin_check_tokens(
         )
 
     return {"success": True, "tokens": tokens}
+
+
+@router.get("/api/egress-failover/status")
+async def get_egress_failover_status(token: str = Depends(verify_admin_token)):
+    """Inspect per-account same-region egress failover status."""
+    if egress_failover_manager is None:
+        return {"enabled": False, "tokens": []}
+    return await egress_failover_manager.get_status()
+
+
+@router.post("/api/egress-failover/check")
+async def trigger_egress_failover_check(token: str = Depends(verify_admin_token)):
+    """Trigger an immediate health probe across active tokens."""
+    if egress_failover_manager is None:
+        return {"enabled": False, "checked": 0}
+    return await egress_failover_manager.check_all_active_tokens()

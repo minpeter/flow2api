@@ -22,6 +22,7 @@ from ..core.account_tiers import (
     supports_model_for_tier,
 )
 from .file_cache import FileCache
+from .egress_failover import is_proxy_transport_error, PROXY_TRANSPORT_ERROR_MARKERS
 
 # media_id -> (token_id, project_id) of completed videos. Extend must run on the same account and project
 # as the source clip, otherwise Google returns NOT_FOUND (code=[5]) when projects or tokens rotate.
@@ -2147,7 +2148,16 @@ class GenerationHandler:
                         f"[GENERATION] 生成未成功，不扣次数: {error_msg}"
                     )
                     if token:
-                        await self.token_manager.record_error(token.id)
+                        if is_proxy_transport_error(error_msg):
+                            mgr = getattr(self, "egress_failover_manager", None)
+                            if mgr is not None:
+                                await mgr.record_proxy_failure(token.id, error_msg)
+                        if self._should_count_token_error(error_msg):
+                            await self.token_manager.record_error(token.id)
+                        else:
+                            debug_logger.log_info(
+                                f"[GENERATION] 跳过 token 错误计数: token_id={token.id}, reason={str(error_msg)[:200]}"
+                            )
                     duration = time.time() - start_time
                     record_generation_result(generation_type, "failed", duration)
                     perf_trace["status"] = "failed"
@@ -2313,6 +2323,10 @@ class GenerationHandler:
                             f"{', '.join(failover_summary)}）"
                         )
                 if token:
+                    if is_proxy_transport_error(e):
+                        mgr = getattr(self, "egress_failover_manager", None)
+                        if mgr is not None:
+                            await mgr.record_proxy_failure(token.id, str(e))
                     if self._should_count_token_error(e):
                         await self.token_manager.record_error(token.id)
                     else:
@@ -2422,6 +2436,7 @@ class GenerationHandler:
             "2captcha",
             "capmonster",
             "ezcaptcha",
+            *PROXY_TRANSPORT_ERROR_MARKERS,
         )
         if any(marker in error_text for marker in non_token_fault_markers):
             return False
