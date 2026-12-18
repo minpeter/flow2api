@@ -567,6 +567,63 @@ class FlowFrontendMixin:
             raise RuntimeError("Flow frontend image RPC returned no downloadable media")
         return {"media": media, "frontendRpc": "ogiZ0b"}
 
+    @classmethod
+    def _extract_frontend_image_media_ids(cls, payload: Any) -> List[str]:
+        """Extract media IDs from ogiZ0b payload even when Google returns lh3/asb capability URLs."""
+        media_items = (
+            payload[0]
+            if isinstance(payload, list) and payload and isinstance(payload[0], list)
+            else []
+        )
+        media_ids: List[str] = []
+        for item in media_items:
+            if not isinstance(item, list) or not item:
+                continue
+            media_id = str(item[0] or "").strip()
+            if media_id and cls._is_uuid(media_id):
+                media_ids.append(media_id)
+        return media_ids
+
+    async def _resolve_frontend_image_generation_response(
+        self,
+        payload: Any,
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Normalize ogiZ0b output; if inline signed /image/ URL is absent (Dec 2026 lh3/asb),
+        resolve original signed flow-content.google URL via as29s get_media."""
+        try:
+            return self._normalize_frontend_image_generation_response(payload)
+        except RuntimeError:
+            media_ids = self._extract_frontend_image_media_ids(payload)
+            if not media_ids or not hasattr(self, "get_media"):
+                raise
+            media: List[Dict[str, Any]] = []
+            for media_id in media_ids:
+                resolved = await self.get_media(
+                    getattr(self, "FRONTEND_ACCESS_TOKEN", ""),
+                    media_id,
+                    google_cookies=google_cookies,
+                    token_id=token_id,
+                    project_id=project_id,
+                )
+                image_url = (
+                    ((resolved.get("image") or {}).get("generatedImage") or {}).get("fifeUrl")
+                    or ""
+                )
+                if image_url:
+                    media.append(
+                        {
+                            "name": media_id,
+                            "image": {"generatedImage": {"fifeUrl": image_url}},
+                        }
+                    )
+            if not media:
+                raise
+            return {"media": media, "frontendRpc": "ogiZ0b+as29s"}
+
     @staticmethod
     def _normalize_frontend_segments_response(payload: Any) -> Dict[str, Any]:
         """Normalize CsdYNb object segmentation response into structured segments."""
