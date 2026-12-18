@@ -1179,7 +1179,7 @@ class TokenManager:
         if "credits" in session:
             updates["credits"] = session["credits"]
         if "userPaygateTier" in session:
-            updates["user_paygate_tier"] = session["userPaygateTier"]
+            updates["user_paygate_tier"] = _preserve_higher_paygate_tier(token.user_paygate_tier, session)
         if identity_changed:
             updates["email"] = observed_raw
             updates["login_account"] = observed_raw
