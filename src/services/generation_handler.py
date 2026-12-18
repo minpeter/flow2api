@@ -1173,6 +1173,7 @@ def _apply_current_flow_model_catalog():
         *,
         is_listed: bool,
         thinking_level: Optional[str] = None,
+        native_2k: bool = False,
     ) -> None:
         for aspect_suffix, aspect_enum in IMAGE_ASPECT_CONFIGS:
             for size_suffix, upsample_enum in IMAGE_SIZE_CONFIGS:
@@ -1187,6 +1188,8 @@ def _apply_current_flow_model_catalog():
                     entry["upsample"] = upsample_enum
                 if thinking_level:
                     entry["thinking_level"] = thinking_level
+                if native_2k:
+                    entry["native_2k"] = True
                 MODEL_CONFIG[f"{prefix}-{aspect_suffix}{size_suffix}"] = entry
 
     _register_image_family(
@@ -1213,6 +1216,7 @@ def _apply_current_flow_model_catalog():
         "Nano Banana 3 Thinking (Low)",
         is_listed=False,
         thinking_level="low",
+        native_2k=True,
     )
     _register_image_family(
         "gemini-3.1-flash-image-thinking-medium",
@@ -1220,6 +1224,7 @@ def _apply_current_flow_model_catalog():
         "Nano Banana 3 Thinking (Medium)",
         is_listed=False,
         thinking_level="medium",
+        native_2k=True,
     )
     _register_image_family(
         "gemini-3.1-flash-image-thinking-high",
@@ -1227,6 +1232,7 @@ def _apply_current_flow_model_catalog():
         "Nano Banana 3 Thinking (High)",
         is_listed=False,
         thinking_level="high",
+        native_2k=True,
     )
 
     register(
@@ -1236,6 +1242,7 @@ def _apply_current_flow_model_catalog():
             "model_name": "BELUGA_THINKING_MED",
             "aspect_ratio": "IMAGE_ASPECT_RATIO_LANDSCAPE",
             "thinking_level": "medium",
+            "native_2k": True,
         },
         "Nano Banana 3",
         listed=True,
@@ -2629,7 +2636,7 @@ class GenerationHandler:
             upsample_resolution = model_config.get("upsample")
             use_native_2k = (
                 upsample_resolution == "UPSAMPLE_IMAGE_RESOLUTION_2K"
-                and model_config.get("model_name") == "BELUGA_THINKING_MED"
+                and bool(model_config.get("native_2k"))
                 and get_paygate_tier_rank(normalized_tier)
                 >= get_paygate_tier_rank(PAYGATE_TIER_ONE)
                 and not segment_edits
