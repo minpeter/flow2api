@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import inspect
 import json
 import math
 import re
@@ -1660,7 +1661,11 @@ def _mark_deprecated_flow_models() -> None:
         if cfg.get("type") != "video":
             continue
         model_key = str(cfg.get("model_key") or "")
-        if _is_active_flow_video_model_key(model_key):
+        reference_model_key = str(cfg.get("reference_model_key") or "")
+        if _is_active_flow_video_model_key(model_key) and (
+            not reference_model_key
+            or _is_active_flow_video_model_key(reference_model_key)
+        ):
             continue
         cfg["listed"] = False
         cfg["deprecated"] = True
@@ -2355,7 +2360,8 @@ class GenerationHandler:
 
                 # 6. 记录使用
                 if not generation_result.get("success"):
-                    error_msg = generation_result.get("error_message") or "生成未成功完成"
+                    raw_error_msg = generation_result.get("error_message") or ""
+                    error_msg = raw_error_msg or "生成未成功完成"
                     debug_logger.log_warning(
                         f"[GENERATION] 生成未成功，不扣次数: {error_msg}"
                     )
@@ -2369,18 +2375,16 @@ class GenerationHandler:
                                 await mgr.record_proxy_failure(token.id, error_msg)
                         should_count = generation_result.get(
                             "count_token_error", True
-                        ) and self._should_count_token_error(error_msg)
+                        ) and self._should_count_token_error(raw_error_msg)
                         if should_count:
-                            if is_fatal_session_auth_error(error_msg) and hasattr(
-                                self.token_manager, "quarantine_expired_token"
-                            ):
-                                await self.token_manager.quarantine_expired_token(
-                                    token.id, str(error_msg)
-                                )
-                            await self.token_manager.record_error(token.id)
+                            quarantined = await self._maybe_quarantine_expired_token(
+                                token, raw_error_msg
+                            )
+                            if not quarantined:
+                                await self.token_manager.record_error(token.id)
                         else:
                             debug_logger.log_info(
-                                f"[GENERATION] 跳过 token 错误计数: token_id={token.id}, reason={str(error_msg)[:200]}"
+                                f"[GENERATION] 跳过 token 错误计数: token_id={token.id}, reason={str(raw_error_msg)[:200]}"
                             )
                     duration = time.time() - start_time
                     record_generation_result(generation_type, "failed", duration)
@@ -2558,13 +2562,11 @@ class GenerationHandler:
                         if mgr is not None:
                             await mgr.record_proxy_failure(token.id, str(e))
                     if self._should_count_token_error(e):
-                        if is_fatal_session_auth_error(e) and hasattr(
-                            self.token_manager, "quarantine_expired_token"
-                        ):
-                            await self.token_manager.quarantine_expired_token(
-                                token.id, str(e)
-                            )
-                        await self.token_manager.record_error(token.id)
+                        quarantined = await self._maybe_quarantine_expired_token(
+                            token, e
+                        )
+                        if not quarantined:
+                            await self.token_manager.record_error(token.id)
                     else:
                         debug_logger.log_info(
                             f"[GENERATION] 跳过 token 错误计数: token_id={token.id}, reason={str(e)[:200]}"
@@ -2643,7 +2645,34 @@ class GenerationHandler:
         """账号/IP 被风控拒绝：提交被拒、未创建任务，换一个账号通常可以成功。"""
         return "public_error_unusual_activity" in str(error or "").lower()
 
-    def _should_count_token_error(self, error: Union[Exception, str, None]) -> bool:
+    async def _maybe_quarantine_expired_token(self, token: Any, error: Any) -> bool:
+        """Quarantine a token immediately when a live request hits a fatal session auth error."""
+        if not token or not is_fatal_session_auth_error(error):
+            return False
+        quarantine_fn = getattr(self.token_manager, "quarantine_expired_token", None)
+        if not inspect.iscoroutinefunction(quarantine_fn):
+            return False
+        try:
+            try:
+                params = inspect.signature(quarantine_fn).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "expected_cookies" in params:
+                return bool(
+                    await quarantine_fn(
+                        token.id,
+                        str(error),
+                        expected_cookies=getattr(token, "google_cookies", None),
+                    )
+                )
+            return bool(await quarantine_fn(token.id, str(error)))
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[SESSION_QUARANTINE] Token {getattr(token, 'id', '?')} 隔离失败（已忽略）: {exc}"
+            )
+            return False
+
+    def _should_count_token_error(self, error: Any) -> bool:
         """判断失败是否应计入 token 连续错误。
 
         reCAPTCHA 获取失败、验证码供应商错误、打码资源不足等问题通常不是账号本身异常；

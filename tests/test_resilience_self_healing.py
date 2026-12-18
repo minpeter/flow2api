@@ -229,13 +229,11 @@ class Pillar1SessionAutoQuarantineTests(unittest.IsolatedAsyncioTestCase):
     def test_is_fatal_session_auth_error_matches_expected_markers(self):
         fatal_cases = [
             "ValueError: Flow 页面未返回已登录账号，请重新同步 Google Cookies",
-            "请重新同步 Google Cookies",
             "Flow 登录认证失败",
             "Google Cookie 已失效",
+            "Flow Cookie 已失效",
+            "Flow Cookie 验证失败: HTTP 401",
             "cookie_expired",
-            "RPC failed: UNAUTHENTICATED",
-            "rpc=nzlxg, code=401",
-            "HTTP Error 401: Unauthorized",
         ]
         for case in fatal_cases:
             with self.subTest(case=case):
@@ -244,6 +242,10 @@ class Pillar1SessionAutoQuarantineTests(unittest.IsolatedAsyncioTestCase):
         non_fatal_cases = [
             "",
             None,
+            "RPC failed: UNAUTHENTICATED",
+            "rpc=nzlxg, code=401",
+            "HTTP Error 401: Unauthorized",
+            "请重新同步 Google Cookies",
             "curl: (56) CONNECT tunnel failed, response 503",
             "TimeoutError: read timed out",
             "HTTP Error 500: Internal Server Error",
@@ -328,7 +330,7 @@ class Pillar1SessionAutoQuarantineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(updated.banned_at)
 
         stats_after = await self.db.get_token_stats(token_id)
-        self.assertEqual(stats_after.error_count, 0)
+        self.assertEqual(stats_after.error_count, 2)
         self.assertEqual(stats_after.consecutive_error_count, 0)
 
     async def test_generation_handler_quarantines_token_on_live_fatal_auth_error(self):
@@ -373,12 +375,12 @@ class Pillar1SessionAutoQuarantineTests(unittest.IsolatedAsyncioTestCase):
         handler._log_request = AsyncMock(return_value=1)
         handler._update_request_log_progress = AsyncMock()
 
-        async def _raise_401(*args, **kwargs):
+        async def _raise_fatal_session(*args, **kwargs):
             if False:
                 yield ""
-            raise RuntimeError("HTTP Error 401: UNAUTHENTICATED")
+            raise RuntimeError("Flow 登录认证失败: Google Cookie 已失效")
 
-        handler._handle_image_generation = _raise_401
+        handler._handle_image_generation = _raise_fatal_session
 
         chunks = [
             chunk
@@ -387,6 +389,7 @@ class Pillar1SessionAutoQuarantineTests(unittest.IsolatedAsyncioTestCase):
             )
         ]
         self.assertEqual(len(chunks), 1)
+        self.manager.record_error.assert_not_awaited()
 
         after = await self.db.get_token(token_id)
         self.assertFalse(after.is_active)

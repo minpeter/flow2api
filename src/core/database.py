@@ -1615,6 +1615,7 @@ class Database:
         preserve_confirmed_paygate_tier: bool = False,
         expected_email: Any = _UNSET,
         expected_login_account: Any = _UNSET,
+        restore_cookie_expired_quarantine: bool = False,
         **kwargs,
     ) -> bool:
         """Save a refresh without overwriting a newer account Cookie push or identity change."""
@@ -1624,8 +1625,16 @@ class Database:
             "email", "login_account", "name",
             "is_active", "ban_reason", "banned_at",
         }
-        if not kwargs or not set(kwargs).issubset(allowed):
+        if not set(kwargs).issubset(allowed) or (
+            not kwargs and not restore_cookie_expired_quarantine
+        ):
             raise ValueError("Invalid cookie refresh fields")
+        if restore_cookie_expired_quarantine and (
+            {"is_active", "ban_reason", "banned_at"} & set(kwargs)
+        ):
+            raise ValueError(
+                "Cannot combine restore_cookie_expired_quarantine with explicit status/ban fields"
+            )
         async with self._connect(write=True) as db:
             assignments: List[str] = []
             params: List[Any] = []
@@ -1639,6 +1648,15 @@ class Database:
                 else:
                     assignments.append(f"{key} = ?")
                     params.append(value)
+
+            if restore_cookie_expired_quarantine:
+                assignments.extend(
+                    [
+                        "is_active = CASE WHEN is_active = 0 AND ban_reason = 'cookie_expired' THEN 1 ELSE is_active END",
+                        "ban_reason = CASE WHEN is_active = 0 AND ban_reason = 'cookie_expired' THEN NULL ELSE ban_reason END",
+                        "banned_at = CASE WHEN is_active = 0 AND ban_reason = 'cookie_expired' THEN NULL ELSE banned_at END",
+                    ]
+                )
 
             where_clauses = ["id = ?", "COALESCE(google_cookies, '') = ?"]
             where_params: List[Any] = [token_id, expected_cookies or ""]
@@ -2003,20 +2021,6 @@ class Database:
             await db.execute(
                 """
                 UPDATE token_stats SET consecutive_error_count = 0 WHERE token_id = ?
-            """,
-                (token_id,),
-            )
-            await db.commit()
-
-    async def reset_token_errors(self, token_id: int):
-        """Reset error_count and consecutive_error_count when token credentials are freshly replaced."""
-        async with self._connect(write=True) as db:
-            await db.execute(
-                """
-                UPDATE token_stats
-                SET error_count = 0,
-                    consecutive_error_count = 0
-                WHERE token_id = ?
             """,
                 (token_id,),
             )

@@ -77,6 +77,7 @@ GEMINI_STATUS_MAP = {
     403: "PERMISSION_DENIED",
     404: "NOT_FOUND",
     409: "ABORTED",
+    410: "FAILED_PRECONDITION",
     429: "RESOURCE_EXHAUSTED",
     500: "INTERNAL",
     502: "UNAVAILABLE",
@@ -766,6 +767,17 @@ def _build_gemini_error_payload(status_code: int, message: str) -> Dict[str, Any
     }
 
 
+def _get_deprecated_model_error(model: str) -> Optional[str]:
+    cfg = MODEL_CONFIG.get(model)
+    if cfg and cfg.get("deprecated"):
+        replacement = cfg.get("replacement") or "omni-1.2-flash"
+        return (
+            f"Model '{model}' has been deprecated by Google Flow "
+            f"(DEPRECATED_MODEL_KEY). Use '{replacement}' instead."
+        )
+    return None
+
+
 def _build_gemini_error_response_from_handler(payload: Dict[str, Any]) -> JSONResponse:
     error = payload.get("error", {})
     status_code = _get_error_status_code(payload)
@@ -1067,16 +1079,13 @@ async def get_gemini_model(model: str, api_key: str = Depends(verify_api_key_fle
     catalog = _get_gemini_model_catalog()
     description = catalog.get(model)
     if not description:
-        legacy_cfg = MODEL_CONFIG.get(model)
-        if legacy_cfg and legacy_cfg.get("deprecated"):
-            replacement = legacy_cfg.get("replacement") or "omni-1.2-flash"
+        deprecated_msg = _get_deprecated_model_error(model)
+        if deprecated_msg:
             return JSONResponse(
                 status_code=410,
-                content=_build_gemini_error_payload(
-                    410,
-                    f"Model '{model}' has been deprecated by Google Flow (DEPRECATED_MODEL_KEY). Use '{replacement}' instead.",
-                ),
+                content=_build_gemini_error_payload(410, deprecated_msg),
             )
+        legacy_cfg = MODEL_CONFIG.get(model)
         if legacy_cfg:
             description = _build_model_description(legacy_cfg)
         else:
@@ -1097,6 +1106,21 @@ async def create_chat_completion(
     """OpenAI-compatible unified generation endpoint."""
     try:
         normalized = await _normalize_openai_request(request)
+        deprecated_msg = (
+            _get_deprecated_model_error(normalized.model)
+            or _get_deprecated_model_error(request.model)
+        )
+        if deprecated_msg:
+            return JSONResponse(
+                status_code=410,
+                content={
+                    "error": {
+                        "message": deprecated_msg,
+                        "type": "invalid_request_error",
+                        "code": "model_deprecated",
+                    }
+                },
+            )
         if not normalized.prompt and not _allow_empty_prompt(normalized):
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
@@ -1144,6 +1168,15 @@ async def generate_content(
     """Gemini official generateContent endpoint."""
     try:
         normalized = await _normalize_gemini_request(model, request)
+        deprecated_msg = (
+            _get_deprecated_model_error(normalized.model)
+            or _get_deprecated_model_error(model)
+        )
+        if deprecated_msg:
+            return JSONResponse(
+                status_code=410,
+                content=_build_gemini_error_payload(410, deprecated_msg),
+            )
         if not normalized.prompt and not _allow_empty_prompt(normalized):
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
@@ -1194,6 +1227,15 @@ async def stream_generate_content(
     """Gemini official streamGenerateContent endpoint."""
     try:
         normalized = await _normalize_gemini_request(model, request)
+        deprecated_msg = (
+            _get_deprecated_model_error(normalized.model)
+            or _get_deprecated_model_error(model)
+        )
+        if deprecated_msg:
+            return JSONResponse(
+                status_code=410,
+                content=_build_gemini_error_payload(410, deprecated_msg),
+            )
         if not normalized.prompt and not _allow_empty_prompt(normalized):
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
@@ -1300,14 +1342,19 @@ async def _prepare_flow_image_tool_context(
     if not resolved_media_id and image:
         image_bytes = await _load_flow_tool_image_bytes(image)
         upload_aspect = _normalize_tool_aspect_ratio(aspect_ratio) or "IMAGE_ASPECT_RATIO_LANDSCAPE"
-        resolved_media_id = await handler.flow_client.upload_image(
-            token.at,
-            image_bytes,
-            upload_aspect,
-            project_id=project_id,
-            token_id=token.id,
-            google_cookies=getattr(token, "google_cookies", None),
-        )
+        try:
+            resolved_media_id = await handler.flow_client.upload_image(
+                token.at,
+                image_bytes,
+                upload_aspect,
+                project_id=project_id,
+                token_id=token.id,
+                google_cookies=getattr(token, "google_cookies", None),
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _raise_flow_image_tool_error(exc)
     if require_media and not resolved_media_id:
         raise HTTPException(
             status_code=400, detail="Either mediaId or image must be provided"
@@ -1315,9 +1362,19 @@ async def _prepare_flow_image_tool_context(
     return handler, token, project_id, resolved_media_id
 
 
+FLOW_RPC_INVALID_ARGUMENT_CODE_RE = re.compile(
+    r"\bcode=(?:\[\s*3(?=\s*(?:[,\]\)]|$))|3\b(?!\.\d))",
+    re.IGNORECASE,
+)
+FLOW_RPC_PERMISSION_DENIED_CODE_RE = re.compile(
+    r"\bcode=(?:\[\s*7(?=\s*(?:[,\]\)]|$))|7\b(?!\.\d))",
+    re.IGNORECASE,
+)
+
+
 def _raise_flow_image_tool_error(exc: Exception) -> None:
     """Translate structured Google Flow RPC rejections into clean HTTP responses."""
-    msg = str(exc)
+    msg = str(exc) or exc.__class__.__name__
     upper = msg.upper()
     if "FLOW_SDK_REQUIRED" in upper:
         raise HTTPException(
@@ -1335,9 +1392,9 @@ def _raise_flow_image_tool_error(exc: Exception) -> None:
                 "(SPrCad upsampling requires a Flow-generated mediaId compatible with the requested resolution)."
             ),
         ) from exc
-    if "INVALID_ARGUMENT" in upper or "CODE=[3," in upper:
+    if "INVALID_ARGUMENT" in upper or FLOW_RPC_INVALID_ARGUMENT_CODE_RE.search(msg):
         raise HTTPException(status_code=400, detail=msg) from exc
-    if "PERMISSION_DENIED" in upper or "CODE=[7," in upper:
+    if "PERMISSION_DENIED" in upper or FLOW_RPC_PERMISSION_DENIED_CODE_RE.search(msg):
         raise HTTPException(status_code=403, detail=msg) from exc
     raise HTTPException(status_code=502, detail=msg) from exc
 
