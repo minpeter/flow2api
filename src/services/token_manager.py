@@ -13,7 +13,10 @@ from ..core.account_tiers import get_paygate_tier_rank
 
 def _preserve_higher_paygate_tier(existing, credits_result):
     incoming = credits_result.get("userPaygateTier") if isinstance(credits_result, dict) else credits_result
-    is_nzlxg = isinstance(credits_result, dict) and credits_result.get("frontendRpc") == "nzlxg"
+    is_nzlxg = isinstance(credits_result, dict) and (
+        credits_result.get("frontendRpc") == "nzlxg"
+        or incoming == "PAYGATE_TIER_ONE"
+    )
     if is_nzlxg and existing and get_paygate_tier_rank(existing) > get_paygate_tier_rank(incoming):
         return existing
     return incoming
