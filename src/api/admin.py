@@ -1,3 +1,4 @@
+import os
 """Admin API routes"""
 
 import asyncio
@@ -905,8 +906,13 @@ class PluginTokenUpdateRequest(BaseModel):
 # ========== Auth Middleware ==========
 
 
+PASSWORDLESS_ADMIN = os.environ.get("FLOW2API_PASSWORDLESS_ADMIN", "").strip().lower() in {"1", "true", "yes"}
+
+
 async def verify_admin_token(request: Request, authorization: str = Header(None)):
     """Verify admin session token (NOT API key)"""
+    if PASSWORDLESS_ADMIN:
+        return "admin-passwordless"
     header_token = ""
     if authorization and authorization.startswith("Bearer "):
         header_token = authorization[7:].strip()
@@ -931,6 +937,8 @@ def get_admin_token_from_cookie(request: Request) -> Optional[str]:
 
 
 def is_admin_session_token_valid(token: Optional[str]) -> bool:
+    if PASSWORDLESS_ADMIN:
+        return True
     normalized = str(token or "").strip()
     return bool(normalized) and normalized in active_admin_tokens
 

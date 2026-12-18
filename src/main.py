@@ -330,7 +330,11 @@ async def i18n_script():
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    """Redirect to login page"""
+    """Redirect to login page (or serve manage directly in passwordless mode)"""
+    if admin.PASSWORDLESS_ADMIN:
+        manage_file = static_path / "manage.html"
+        if manage_file.exists():
+            return _static_page_response(manage_file)
     login_file = static_path / "login.html"
     if login_file.exists():
         return _static_page_response(login_file)
@@ -342,6 +346,8 @@ async def index():
 @app.get("/login", response_class=HTMLResponse)
 async def login_page():
     """Login page"""
+    if admin.PASSWORDLESS_ADMIN:
+        return RedirectResponse(url="/manage", status_code=302)
     login_file = static_path / "login.html"
     if login_file.exists():
         return _static_page_response(login_file)
