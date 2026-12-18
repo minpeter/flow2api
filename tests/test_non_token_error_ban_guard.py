@@ -257,15 +257,15 @@ class NonTokenErrorBanGuardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_client_input_validation_errors_skip_record_error(self):
         validation_cases = [
-            ("veo_3_1_i2v_s_fast_fl", None, None, "首尾帧模型需要"),
+            ("veo-3.1-lite-i2v-4s-landscape", None, None, "首尾帧模型需要"),
             (
-                "veo_3_1_r2v_fast",
+                "veo-3.1-lite-r2v-8s-landscape",
                 [b"1", b"2", b"3", b"4"],
                 None,
                 "多图视频模型最多支持",
             ),
-            ("omni", [b"1", b"2", b"3", b"4"], None, "Omni 模型最多支持"),
-            ("veo_3_1_extend", None, None, "视频续写需要提供源视频"),
+            ("omni-1.2-flash", [b"1", b"2", b"3", b"4"], None, "Omni 模型最多支持"),
+            ("omni-1.2-flash-extend", None, None, "视频续写需要提供源视频"),
             ("gemini-flow-layers", None, None, "图像拆图层需要至少提供"),
             ("gemini-flow-segments", None, None, "对象分割需要至少提供"),
         ]
@@ -312,7 +312,7 @@ class NonTokenErrorBanGuardTests(unittest.IsolatedAsyncioTestCase):
             chunks = [
                 c
                 async for c in handler.handle_generation(
-                    "veo_3_1_t2v_fast_landscape", "a drifting cloud", stream=False
+                    "veo-3.1-lite-8s-landscape", "a drifting cloud", stream=False
                 )
             ]
         self.assertEqual(len(chunks), 1)
@@ -336,7 +336,7 @@ class NonTokenErrorBanGuardTests(unittest.IsolatedAsyncioTestCase):
             chunks = [
                 c
                 async for c in handler.handle_generation(
-                    "veo_3_1_t2v_fast_landscape", "a drifting cloud", stream=False
+                    "veo-3.1-lite-8s-landscape", "a drifting cloud", stream=False
                 )
             ]
         self.assertEqual(len(chunks), 1)
@@ -366,7 +366,7 @@ class NonTokenErrorBanGuardTests(unittest.IsolatedAsyncioTestCase):
             chunks = [
                 c
                 async for c in handler.handle_generation(
-                    "veo_3_1_t2v_fast_landscape", "a drifting cloud", stream=False
+                    "veo-3.1-lite-8s-landscape", "a drifting cloud", stream=False
                 )
             ]
         self.assertEqual(len(chunks), 1)
@@ -392,7 +392,7 @@ class NonTokenErrorBanGuardTests(unittest.IsolatedAsyncioTestCase):
             chunks = [
                 c
                 async for c in handler.handle_generation(
-                    "veo_3_1_t2v_fast_landscape", "a drifting cloud", stream=False
+                    "veo-3.1-lite-8s-landscape", "a drifting cloud", stream=False
                 )
             ]
         self.assertEqual(len(chunks), 1)

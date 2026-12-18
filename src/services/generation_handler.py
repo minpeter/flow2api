@@ -49,6 +49,7 @@ NON_TOKEN_FAULT_MARKERS: Tuple[str, ...] = tuple(
             "ezcaptcha",
             "视频生成超时",
             "视频状态查询超时",
+            "deprecated_model_key",
             "没有可用的token进行",
             *PROXY_TRANSPORT_ERROR_MARKERS,
             *TRANSPORT_FAULT_MARKERS,
@@ -1635,6 +1636,43 @@ def _apply_current_flow_model_catalog():
 _apply_current_flow_model_catalog()
 
 
+def _is_active_flow_video_model_key(model_key: str) -> bool:
+    """Return True if an upstream Flow video model key is still active in Flow's catalog.
+
+    Verified against live Flow HTrJv MODEL_CONFIG (Dec 2026):
+    - Omni 1.2 Flash (`macaron_cookie_*`) replaced Omni 1.1 (`abra_*`), Veo 3.1 Fast, and Veo 3.1 Quality.
+    - Veo 3.1 Lite remains active for T2V/I2V/R2V/interpolation, without extend (`veo_3_1_extension_lite` is retired).
+    """
+    key = str(model_key or "").strip().lower()
+    if not key:
+        return False
+    if key.startswith("macaron_cookie"):
+        return True
+    if key.startswith("veo_3_1_") and "lite" in key and "extension" not in key and "extend" not in key:
+        return True
+    return False
+
+
+def _mark_deprecated_flow_models() -> None:
+    """Mark retired Flow video models so /v1/models hides them and requests fail fast before token use."""
+    for model_id, cfg in MODEL_CONFIG.items():
+        if cfg.get("type") != "video":
+            continue
+        model_key = str(cfg.get("model_key") or "")
+        if _is_active_flow_video_model_key(model_key):
+            continue
+        cfg["listed"] = False
+        cfg["deprecated"] = True
+        cfg["replacement"] = (
+            "omni-1.2-flash-extend"
+            if cfg.get("video_type") == "extend"
+            else "omni-1.2-flash"
+        )
+
+
+_mark_deprecated_flow_models()
+
+
 _KNOWN_VIDEO_MODEL_KEYS_CACHE: tuple[int, frozenset[str]] = (0, frozenset())
 
 
@@ -1982,6 +2020,19 @@ class GenerationHandler:
             return
 
         model_config = MODEL_CONFIG[model]
+        if model_config.get("deprecated"):
+            replacement = model_config.get("replacement") or "omni-1.2-flash"
+            error_msg = (
+                f"Model '{model}' has been deprecated by Google Flow "
+                f"(DEPRECATED_MODEL_KEY). Use '{replacement}' instead."
+            )
+            debug_logger.log_warning(f"[GENERATION] {error_msg}")
+            record_generation_result(
+                model_config["type"], "invalid", time.time() - start_time
+            )
+            yield self._create_error_response(error_msg, status_code=410)
+            return
+
         generation_type = model_config["type"]
         video_type_for_op = model_config.get("video_type", "")
         request_operation = (
