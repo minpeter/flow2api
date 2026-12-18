@@ -1582,7 +1582,7 @@ class TokenBrowser:
                 "--disable-quic",
                 "--disable-features=UseDnsHttpsSvcb",
                 "--lang=en-US",
-                "--no-sandbox",
+                "--no-sandbox", "--disable-http2", "--disable-quic",
                 "--disable-dev-shm-usage",
                 "--disable-setuid-sandbox",
                 "--no-first-run",
