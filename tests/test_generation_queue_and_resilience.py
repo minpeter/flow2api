@@ -875,6 +875,60 @@ class AdminQueueStatusEndpointTests(unittest.IsolatedAsyncioTestCase):
             BrowserCaptchaService._instance = old_captcha_instance
             await fake_captcha.close()
 
+    async def test_shared_browser_rotates_profile_on_proxy_or_token_change(self):
+        from types import SimpleNamespace
+        from src.services.browser_captcha import TokenBrowser
+
+        for case, setup_proxy, req_proxy, setup_token, req_token, expected_reason in (
+            (
+                "proxy_change",
+                "http://slot-a@egress.internal:3128",
+                "http://slot-b@egress.internal:3128",
+                1,
+                1,
+                "proxy_changed",
+            ),
+            (
+                "token_change",
+                "http://slot-a@egress.internal:3128",
+                "http://slot-a@egress.internal:3128",
+                1,
+                2,
+                "token_binding_changed:1->2",
+            ),
+        ):
+            with self.subTest(case=case):
+                tb = TokenBrowser(0, "/tmp/test-browser-0", db=None)
+                tb._shared_playwright = object()
+                tb._shared_browser = SimpleNamespace(is_connected=lambda: True)
+                tb._shared_context = object()
+                tb._shared_proxy_url = setup_proxy
+                tb._shared_bound_token_id = setup_token
+
+                recycle_calls = []
+
+                async def fake_recycle(reason="unknown", rotate_profile=True):
+                    recycle_calls.append((reason, rotate_profile))
+                    tb._shared_playwright = None
+                    tb._shared_browser = None
+                    tb._shared_context = None
+                    tb._shared_proxy_url = None
+                    tb._shared_bound_token_id = None
+
+                async def fake_create(token_proxy_url=None, manage_slot_pid=True):
+                    return object(), SimpleNamespace(is_connected=lambda: True), object()
+
+                tb._recycle_browser_locked = fake_recycle
+                tb._create_browser = fake_create
+                tb._ensure_shared_keepalive_page = AsyncMock(return_value=None)
+                tb._ensure_shared_token_binding = AsyncMock(return_value=True)
+
+                await tb._get_or_create_shared_browser(
+                    token_proxy_url=req_proxy,
+                    token_id=req_token,
+                )
+                self.assertEqual(recycle_calls, [(expected_reason, True)])
+
 
 if __name__ == "__main__":
     unittest.main()
