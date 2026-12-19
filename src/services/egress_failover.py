@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -63,6 +64,8 @@ class EgressFailoverManager:
         self._task: Optional[asyncio.Task] = None
         self._locks: Dict[int, asyncio.Lock] = {}
         self._consecutive_failures: Dict[int, int] = {}
+        self._consecutive_risk_rejections: Dict[int, int] = {}
+        self._last_risk_rotation_mono: Dict[int, float] = {}
         self._last_check_at: Dict[int, str] = {}
         self._last_status: Dict[int, str] = {}
         self._last_failover: Dict[int, Dict[str, Any]] = {}
@@ -158,6 +161,7 @@ class EgressFailoverManager:
                     captcha_proxy_url=cand_url,
                 )
                 self._consecutive_failures[token.id] = 0
+                self._consecutive_risk_rejections[token.id] = 0
                 now_iso = datetime.now(timezone.utc).isoformat()
                 event = {
                     "at": now_iso,
@@ -221,6 +225,36 @@ class EgressFailoverManager:
         if not token or not token.is_active:
             return None
         return await self._handle_failure(token, cfg, reason)
+
+    def record_generation_success(self, token_id: int) -> None:
+        """Reset consecutive risk-rejection streak once a generation succeeds on this egress."""
+        self._consecutive_risk_rejections[token_id] = 0
+
+    async def record_risk_rejection(self, token_id: int, reason: str) -> Optional[str]:
+        """Rotate to a clean same-region egress slot after repeated risk/TOO_MUCH_TRAFFIC rejections."""
+        cfg = self._load_config()
+        if not cfg.get("enabled"):
+            return None
+        threshold = max(1, int(cfg.get("risk_failure_threshold") or 3))
+        cooldown = max(60.0, float(cfg.get("risk_rotate_cooldown_seconds") or 600))
+        async with self._get_lock(token_id):
+            fresh = await self.db.get_token(token_id)
+            if not fresh or not fresh.is_active:
+                return None
+            count = self._consecutive_risk_rejections.get(token_id, 0) + 1
+            self._consecutive_risk_rejections[token_id] = count
+            if count < threshold:
+                return None
+            now_mono = time.monotonic()
+            last_rot = self._last_risk_rotation_mono.get(token_id)
+            if last_rot is not None and (now_mono - last_rot) < cooldown:
+                return None
+            promoted = await self._promote_backup_locked(
+                fresh, cfg, f"risk_rejection({count}): {str(reason)[:140]}"
+            )
+            if promoted:
+                self._last_risk_rotation_mono[token_id] = now_mono
+            return promoted
 
     async def check_all_active_tokens(self) -> Dict[str, Any]:
         cfg = self._load_config()
@@ -293,6 +327,7 @@ class EgressFailoverManager:
                     "current_policy": extract_proxy_policy(t.proxy_url),
                     "chain": self._get_chain_for_token(t, cfg),
                     "consecutive_failures": self._consecutive_failures.get(t.id, 0),
+                    "consecutive_risk_rejections": self._consecutive_risk_rejections.get(t.id, 0),
                     "last_check_at": self._last_check_at.get(t.id),
                     "last_status": self._last_status.get(t.id),
                     "last_failover": self._last_failover.get(t.id),

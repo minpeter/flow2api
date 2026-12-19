@@ -2711,6 +2711,9 @@ class GenerationHandler:
                 self.load_balancer.clear_quota_cooldown(
                     token.id, "video" if is_video else "image"
                 )
+                egress_mgr = getattr(self, "egress_failover_manager", None)
+                if egress_mgr is not None and hasattr(egress_mgr, "record_generation_success"):
+                    egress_mgr.record_generation_success(token.id)
 
                 debug_logger.log_info(f"[GENERATION] ✅ 生成成功完成")
 
@@ -2818,6 +2821,14 @@ class GenerationHandler:
                     else:
                         risk_failures += 1
                         self.load_balancer.mark_risk_cooldown(token.id, scope)
+                        egress_mgr = getattr(self, "egress_failover_manager", None)
+                        if egress_mgr is not None and hasattr(egress_mgr, "record_risk_rejection"):
+                            try:
+                                await egress_mgr.record_risk_rejection(token.id, str(e))
+                            except Exception as ef_err:
+                                debug_logger.log_warning(
+                                    f"[GENERATION] egress risk rotation check failed for token {token.id}: {ef_err}"
+                                )
                         failover_reason = "触发风控"
                         failover_notice = "当前账号触发风控，正在切换其他账号重试...\n"
                     failed_token_ids.add(token.id)

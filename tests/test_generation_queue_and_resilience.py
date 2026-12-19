@@ -975,6 +975,73 @@ class AdminQueueStatusEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(updated_q)
         self.assertEqual(stale.google_cookies, "new-1psidts-cookie")
 
+    async def test_egress_failover_rotates_slot_after_repeated_risk_rejections_with_cooldown(self):
+        import json, tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from src.services.egress_failover import EgressFailoverManager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "egress_failover.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "enabled": True,
+                        "risk_failure_threshold": 3,
+                        "risk_rotate_cooldown_seconds": 600,
+                        "proxy_host": "egress.internal:3128",
+                        "proxy_password": "x",
+                        "chains": {
+                            "u1@example.com": [
+                                "slot=jp-tyo-101",
+                                "slot=jp-tyo-201",
+                                "slot=jp-osa-101",
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tok = SimpleNamespace(
+                id=1,
+                email="u1@example.com",
+                is_active=True,
+                proxy_url="http://slot=jp-tyo-101:x@egress.internal:3128",
+            )
+            updates = []
+
+            class FakeDB:
+                async def get_token(self, token_id):
+                    return tok if token_id == 1 else None
+
+                async def get_all_tokens(self):
+                    return [tok]
+
+                async def update_token(self, token_id, **kwargs):
+                    updates.append((token_id, kwargs))
+                    tok.proxy_url = kwargs["proxy_url"]
+
+            mgr = EgressFailoverManager(FakeDB(), config_path=cfg_path, alert_notifier=None)
+            mgr.probe_proxy = AsyncMock(return_value=(True, None))
+
+            # 1st and 2nd risk rejections do not rotate yet
+            self.assertIsNone(await mgr.record_risk_rejection(1, "TOO_MUCH_TRAFFIC"))
+            self.assertIsNone(await mgr.record_risk_rejection(1, "TOO_MUCH_TRAFFIC"))
+            # A generation success resets the streak
+            mgr.record_generation_success(1)
+            self.assertIsNone(await mgr.record_risk_rejection(1, "TOO_MUCH_TRAFFIC"))
+            self.assertIsNone(await mgr.record_risk_rejection(1, "TOO_MUCH_TRAFFIC"))
+            # 3rd consecutive risk rejection promotes clean backup slot jp-tyo-201
+            promoted = await mgr.record_risk_rejection(1, "TOO_MUCH_TRAFFIC")
+            self.assertEqual(promoted, "slot=jp-tyo-201")
+            self.assertEqual(len(updates), 1)
+            self.assertIn("slot=jp-tyo-201", tok.proxy_url)
+
+            # Cooldown prevents thrashing on immediate subsequent rejections
+            for _ in range(4):
+                self.assertIsNone(await mgr.record_risk_rejection(1, "TOO_MUCH_TRAFFIC"))
+            self.assertEqual(len(updates), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
