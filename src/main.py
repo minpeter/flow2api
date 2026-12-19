@@ -264,7 +264,22 @@ async def lifespan(app: FastAPI):
     yield
 
     # Shutdown
-    print("Flow2API Shutting down...")
+    print("Flow2API Shutting down...", flush=True)
+    # Immediately enter drain mode so /ready returns 503 and queued waiters fail fast.
+    try:
+        generation_queue.set_draining(
+            True, reason="shutdown", retry_after_seconds=5, max_duration_seconds=120
+        )
+        cancelled_waiters = generation_queue.cancel_all_waiters(
+            "Server shutting down for restart"
+        )
+        if cancelled_waiters:
+            print(
+                f"Cancelled {cancelled_waiters} queued generation waiter(s) on shutdown",
+                flush=True,
+            )
+    except Exception:
+        pass
     # Stop file cache cleanup task & close pooled sessions/connections
     await generation_handler.file_cache.stop_cleanup_task()
     await generation_handler.file_cache.close()
@@ -281,14 +296,17 @@ async def lifespan(app: FastAPI):
     await egress_failover_manager.stop()
     await model_catalog_sync_manager.stop()
     await alert_notifier.flush()
-    # Close browser if initialized
+    # Close browser if initialized (bounded timeout so wedged Chromium cannot trigger SIGKILL)
     if browser_service:
-        await browser_service.close()
-        print("Browser captcha service closed")
+        try:
+            await asyncio.wait_for(browser_service.close(), timeout=10.0)
+            print("Browser captcha service closed", flush=True)
+        except asyncio.TimeoutError:
+            print("Browser captcha service close timed out after 10s", flush=True)
     await db.close()
-    print("File cache cleanup task stopped")
-    print("429 auto-unban task stopped")
-    print("Protocol token refresher stopped")
+    print("File cache cleanup task stopped", flush=True)
+    print("429 auto-unban task stopped", flush=True)
+    print("Protocol token refresher stopped", flush=True)
 
 
 # Initialize components

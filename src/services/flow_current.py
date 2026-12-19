@@ -665,12 +665,14 @@ class CurrentFlowClientMixin:
                     await progress_callback("solving_image_captcha", 38)
                 # The selected captcha provider supplies a token; the main
                 # client always submits explicit model and generation parameters.
+                captcha_started_at = time.time()
                 token, browser_id = await self._get_recaptcha_token(
                     project_id,
                     action="IMAGE_GENERATION",
                     token_id=token_id,
                     website_url=self._build_flow_frontend_project_page_url(project_id),
                 )
+                attempt["recaptcha_ms"] = int((time.time() - captcha_started_at) * 1000)
                 attempt["recaptcha_ok"] = bool(token)
                 if not token:
                     raise RuntimeError("Failed to obtain reCAPTCHA token")
@@ -774,6 +776,10 @@ class CurrentFlowClientMixin:
                 attempt["error"] = str(error)[:240]
                 attempt["duration_ms"] = int((time.time() - started_at) * 1000)
                 trace["generation_attempts"].append(attempt)
+                try:
+                    setattr(error, "_upstream_trace", trace)
+                except Exception:
+                    pass
                 if (
                     submission_accepted
                     or bool(getattr(error, "outcome_unknown", False))

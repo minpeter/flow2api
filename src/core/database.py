@@ -179,13 +179,18 @@ class Database:
                 self._pool_db_stat = current_stat
 
     async def close(self) -> None:
-        """Close all pooled SQLite connections."""
+        """Checkpoint WAL (best-effort) and close all pooled SQLite connections."""
         loop = None
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
         if loop is not None and self._pool_loop is loop:
+            if self._write_conn is not None and not self._is_memory_db():
+                try:
+                    await self._write_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                except Exception:
+                    pass
             await self._close_conn_quietly(self._write_conn)
             if self._read_pool is not None:
                 while not self._read_pool.empty():
@@ -2196,10 +2201,27 @@ class Database:
             if not media_id:
                 return None
             updated_at = float(row[1]) if row[1] is not None else 0.0
-            if max_age_seconds is not None and (time.time() - updated_at) > float(
+            now = time.time()
+            if max_age_seconds is not None and (now - updated_at) > float(
                 max_age_seconds
             ):
                 return None
+            # Throttled LRU touch (at most once per hour per entry) so hot reference
+            # images stay fresh and avoid premature eviction under heavy traffic.
+            if (now - updated_at) > 3600.0:
+                try:
+                    async with self._connect(write=True) as wdb:
+                        await wdb.execute(
+                            """
+                            UPDATE uploaded_image_cache
+                            SET updated_at = ?
+                            WHERE token_id = ? AND project_id = ? AND image_sha256 = ?
+                            """,
+                            (now, normalized_token_id, normalized_project_id, normalized_sha256),
+                        )
+                        await wdb.commit()
+                except Exception:
+                    pass
             return media_id
 
     async def upsert_uploaded_image_media_id(
@@ -2209,9 +2231,17 @@ class Database:
         image_sha256: str,
         media_id: str,
         *,
-        max_entries: int = 5000,
+        max_entries: Optional[int] = None,
     ) -> None:
         """Persist (token_id, project_id, image_sha256) -> media_id and prune oldest rows."""
+        if max_entries is None:
+            try:
+                max_entries = max(
+                    1000,
+                    int(os.environ.get("FLOW2API_UPLOAD_CACHE_MAX_ENTRIES", "20000") or 20000),
+                )
+            except Exception:
+                max_entries = 20000
         if token_id is None:
             return
         normalized_project_id = str(project_id or "").strip()

@@ -1534,3 +1534,46 @@ class LoadBalancer:
                 else "当前所有可用账号均处于冷却/风控冷却期，请稍后重试。"
             )
         return msg, retry_after
+
+    async def count_eligible_tokens(
+        self,
+        *,
+        for_image_generation: bool = False,
+        for_video_generation: bool = False,
+        model: Optional[str] = None,
+    ) -> int:
+        """Count currently active, capability-matched tokens not blocked in quota/risk cooldown."""
+        scope = self._scope(for_image_generation, for_video_generation)
+        if scope is None:
+            return 0
+        try:
+            active_tokens = await self.token_manager.get_active_tokens()
+        except Exception:
+            return 0
+        now = time.monotonic()
+        eligible = 0
+        for token in active_tokens or []:
+            normalized_tier = normalize_user_paygate_tier(
+                getattr(token, "user_paygate_tier", None)
+            )
+            if model and not supports_model_for_tier(model, normalized_tier):
+                continue
+            if for_image_generation and not getattr(token, "image_enabled", True):
+                continue
+            if for_video_generation and not getattr(token, "video_enabled", False):
+                continue
+            credits = getattr(token, "credits", None)
+            if self._get_active_quota_exhausted_keys(
+                token.id, scope, credits, model=model
+            ):
+                continue
+            scope_key = (token.id, scope)
+            risk_exp = self._quota_cooldown.get(scope_key, 0.0)
+            if (
+                risk_exp > now
+                and scope_key not in self._quota_exhausted
+                and scope_key not in self._soft_throttle_keys
+            ):
+                continue
+            eligible += 1
+        return eligible

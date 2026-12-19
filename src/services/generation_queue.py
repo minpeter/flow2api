@@ -91,6 +91,7 @@ class _LaneState:
     max_concurrency: int
     max_depth: int
     wait_timeout_seconds: float
+    effective_concurrency: Optional[int] = None
     active: int = 0
     waiters: Deque[_QueueWaiter] = field(default_factory=deque)
     total_admitted: int = 0
@@ -100,6 +101,13 @@ class _LaneState:
     total_cancelled: int = 0
     total_wait_ms: float = 0.0
     max_wait_ms: float = 0.0
+
+    def current_limit(self) -> int:
+        if self.max_concurrency <= 0:
+            return 0
+        if self.effective_concurrency is None:
+            return self.max_concurrency
+        return max(1, min(self.max_concurrency, int(self.effective_concurrency)))
 
     def to_status(self) -> Dict[str, Any]:
         avg_wait = (
@@ -111,6 +119,7 @@ class _LaneState:
             "active": self.active,
             "queued": len(self.waiters),
             "max_concurrency": self.max_concurrency,
+            "effective_concurrency": self.current_limit(),
             "max_depth": self.max_depth,
             "wait_timeout_seconds": self.wait_timeout_seconds,
             "total_admitted": self.total_admitted,
@@ -458,6 +467,11 @@ class GenerationQueueManager:
         return self._lanes[self._normalize_lane(lane)]
 
     def _handoff_or_decrement(self, state: _LaneState) -> None:
+        limit = state.current_limit()
+        # If effective concurrency shrank below active count, drain down instead of handing off.
+        if limit > 0 and state.active > limit:
+            state.active = max(0, state.active - 1)
+            return
         while state.waiters:
             next_waiter = state.waiters.popleft()
             if not next_waiter.future.done():
@@ -466,8 +480,47 @@ class GenerationQueueManager:
                 return
         state.active = max(0, state.active - 1)
 
+    def cancel_all_waiters(self, reason: str = "Server shutting down") -> int:
+        """Fail all queued waiters immediately (used during graceful shutdown)."""
+        cancelled = 0
+        for state in self._lanes.values():
+            while state.waiters:
+                waiter = state.waiters.popleft()
+                if not waiter.future.done():
+                    waiter.future.set_exception(
+                        GenerationDrainingError(
+                            reason, retry_after_seconds=self._drain_retry_after
+                        )
+                    )
+                    cancelled += 1
+        return cancelled
+
+    def set_effective_concurrency(
+        self, lane: str, effective_concurrency: Optional[int]
+    ) -> int:
+        """Update dynamic effective concurrency cap for a lane and wake waiters if raised."""
+        state = self._get_lane(lane)
+        if effective_concurrency is None or state.max_concurrency <= 0:
+            state.effective_concurrency = None
+        else:
+            state.effective_concurrency = max(
+                1, min(state.max_concurrency, int(effective_concurrency))
+            )
+        limit = state.current_limit()
+        while limit > 0 and state.active < limit and state.waiters:
+            next_waiter = state.waiters.popleft()
+            if not next_waiter.future.done():
+                state.active += 1
+                next_waiter.granted = True
+                next_waiter.future.set_result(None)
+        return limit
+
     def reserve(
-        self, lane: str, *, request_id: Optional[str] = None
+        self,
+        lane: str,
+        *,
+        request_id: Optional[str] = None,
+        effective_concurrency: Optional[int] = None,
     ) -> GenerationQueueTicket:
         """Synchronously admit immediately or enqueue a FIFO waiter ticket."""
         state = self._get_lane(lane)
@@ -494,8 +547,16 @@ class GenerationQueueManager:
                 passthrough=True,
             )
 
+        if effective_concurrency is not None:
+            state.effective_concurrency = max(
+                1, min(state.max_concurrency, int(effective_concurrency))
+            )
+        else:
+            state.effective_concurrency = None
+        limit = state.current_limit()
+
         # Fast path: capacity available and no waiters ahead of us.
-        if state.active < state.max_concurrency and not state.waiters:
+        if state.active < limit and not state.waiters:
             state.active += 1
             state.total_admitted += 1
             return GenerationQueueTicket(
@@ -513,7 +574,7 @@ class GenerationQueueManager:
             raise GenerationQueueFullError(
                 f"Generation queue '{state.name}' is full "
                 f"(queued={len(state.waiters)}/{state.max_depth}, "
-                f"active={state.active}/{state.max_concurrency})"
+                f"active={state.active}/{limit})"
             )
 
         loop = asyncio.get_running_loop()
@@ -540,9 +601,14 @@ class GenerationQueueManager:
         *,
         request_id: Optional[str] = None,
         on_queued: Optional[Callable[[int, int, int], Any]] = None,
+        effective_concurrency: Optional[int] = None,
     ) -> AsyncIterator[GenerationQueueLease]:
         """Acquire a FIFO slot in the requested lane."""
-        ticket = self.reserve(lane, request_id=request_id)
+        ticket = self.reserve(
+            lane,
+            request_id=request_id,
+            effective_concurrency=effective_concurrency,
+        )
         try:
             if ticket.initial_position > 0 and on_queued is not None:
                 res = on_queued(

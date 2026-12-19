@@ -49,6 +49,24 @@ def extract_proxy_policy(proxy_url: Optional[str]) -> str:
     return raw
 
 
+def _is_hard_tunnel_failure(reason: Optional[str]) -> bool:
+    """Return True for deterministic proxy tunnel 502/503/504/407 errors that
+    warrant immediate egress failover without waiting for failure_threshold."""
+    text = str(reason or "").lower()
+    if not text:
+        return False
+    if "connect tunnel failed" in text and any(
+        code in text for code in ("502", "503", "504", "407")
+    ):
+        return True
+    if "curl: (56)" in text and any(
+        marker in text
+        for marker in ("response 502", "response 503", "response 504", "response 407")
+    ):
+        return True
+    return False
+
+
 class EgressFailoverManager:
     """Monitors active tokens' pinned egress slots and promotes a healthy same-region backup on sustained outage."""
 
@@ -314,7 +332,7 @@ class EgressFailoverManager:
                         "reason": str(reason)[:180],
                     },
                 )
-            if count >= threshold:
+            if count >= threshold or _is_hard_tunnel_failure(reason):
                 return await self._promote_backup_locked(fresh, cfg, reason)
             return None
 

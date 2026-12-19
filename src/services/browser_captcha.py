@@ -1589,6 +1589,7 @@ class TokenBrowser:
                 "--disable-setuid-sandbox",
                 "--no-first-run",
                 "--no-zygote",
+                "--js-flags=--max-old-space-size=512",
                 f"--window-size={width},{height}",
                 "--disable-infobars",
                 "--hide-scrollbars",
@@ -3080,7 +3081,7 @@ class TokenBrowser:
         async with self._semaphore:
             self._solve_inflight += 1
             max_retries = max(
-                1, int(getattr(config, "browser_captcha_max_retries", 5) or 5)
+                1, int(getattr(config, "browser_captcha_max_retries", 3) or 3)
             )
 
             try:

@@ -12,6 +12,7 @@ import math
 import os
 import random
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Optional, AsyncGenerator, List, Dict, Any, Tuple, Union, Iterable
@@ -169,6 +170,71 @@ def _get_upload_concurrency() -> int:
     except ValueError:
         return 4
     return max(1, min(8, value))
+
+
+def _should_fallback_from_native_2k(exc: Exception) -> bool:
+    """Return True only when a native 2K failure looks like an unsupported
+    resolution/parameter error rather than WAF, quota, auth, captcha, or proxy errors."""
+    if getattr(exc, "outcome_unknown", False) or getattr(
+        exc, "submission_uncertain", False
+    ):
+        return False
+    if is_fatal_session_auth_error(exc):
+        return False
+    msg = str(exc or "").lower()
+    if not msg:
+        return False
+    non_fallback_markers = (
+        "unusual_activity",
+        "too_much_traffic",
+        "user_requests_throttled",
+        "concurrent_limit",
+        "per_model_daily_quota",
+        "daily_quota_reached",
+        "user_quota_reached",
+        "quota",
+        "recaptcha",
+        "captcha",
+        "connect tunnel failed",
+        "curl: (56)",
+        "proxy",
+        "http 502",
+        "response 502",
+        "http 503",
+        "response 503",
+        "http 504",
+        "response 504",
+        "http 429",
+        "code=429",
+        "401",
+        "unauthenticated",
+        "unauthorized",
+        "timed out",
+        "timeout",
+        "connection reset",
+        "safety",
+        "policy",
+        "prohibited",
+        "prominent_people",
+        "blocked",
+    )
+    if any(marker in msg for marker in non_fallback_markers):
+        return False
+    fallback_markers = (
+        "invalid_argument",
+        "invalid argument",
+        "unimplemented",
+        "code=3",
+        "code=[3]",
+        "code=12",
+        "code=[12]",
+        "unsupported",
+        "resolution",
+        "image_size",
+        "imagesize",
+        "2k",
+    )
+    return any(marker in msg for marker in fallback_markers)
 
 
 def _is_stale_uploaded_media_error(exc: Exception) -> bool:
@@ -2980,13 +3046,53 @@ class GenerationHandler:
 
         queue_ctx = None
         queue_lease = None
+        eligible_token_count: Optional[int] = None
         if queue_manager is not None:
             queue_wait_started_at = time.monotonic()
+            effective_concurrency: Optional[int] = None
+            if self.load_balancer is not None and hasattr(
+                self.load_balancer, "count_eligible_tokens"
+            ):
+                try:
+                    eligible_token_count = await self.load_balancer.count_eligible_tokens(
+                        for_image_generation=(generation_type != "video"),
+                        for_video_generation=(generation_type == "video"),
+                        model=model,
+                    )
+                    if eligible_token_count and eligible_token_count > 0:
+                        perf_trace["eligible_tokens"] = eligible_token_count
+                        try:
+                            per_tok_safe = max(
+                                1,
+                                min(
+                                    16,
+                                    int(
+                                        os.environ.get(
+                                            "FLOW2API_PER_TOKEN_SAFE_CONCURRENCY", "2"
+                                        )
+                                        or 2
+                                    ),
+                                ),
+                            )
+                        except Exception:
+                            per_tok_safe = 2
+                        effective_concurrency = max(1, eligible_token_count * per_tok_safe)
+                        perf_trace["effective_queue_concurrency"] = effective_concurrency
+                except Exception:
+                    eligible_token_count = None
             try:
                 if hasattr(queue_manager, "reserve"):
-                    queue_ticket = queue_manager.reserve(
-                        queue_lane, request_id=request_id
-                    )
+                    reserve_sig = inspect.signature(queue_manager.reserve)
+                    if "effective_concurrency" in reserve_sig.parameters:
+                        queue_ticket = queue_manager.reserve(
+                            queue_lane,
+                            request_id=request_id,
+                            effective_concurrency=effective_concurrency,
+                        )
+                    else:
+                        queue_ticket = queue_manager.reserve(
+                            queue_lane, request_id=request_id
+                        )
                     if queue_ticket.initial_position > 0:
                         await self._update_request_log_progress(
                             request_log_state,
@@ -3151,6 +3257,7 @@ class GenerationHandler:
     ) -> AsyncGenerator:
         # 2. 选择Token（账号配额耗尽/代理异常时自动切换到其他账号重试）
         failed_token_ids: set = set()
+        promoted_proxy_token_ids: set = set()
         last_failover_error: Optional[str] = None
         failover_summary: List[str] = []
         risk_failures = 0
@@ -3227,6 +3334,19 @@ class GenerationHandler:
             perf_trace["token_select_ms"] = int(
                 (time.time() - token_select_started_at) * 1000
             )
+            if not token and promoted_proxy_token_ids:
+                # No other healthy token is available, so retry token(s) whose egress
+                # proxy just failed over to a freshly probed healthy slot.
+                failed_token_ids.difference_update(promoted_proxy_token_ids)
+                promoted_proxy_token_ids.clear()
+                if generation_type != "video":
+                    retry_kwargs = dict(select_kwargs)
+                    retry_kwargs["exclude_token_ids"] = failed_token_ids
+                    token = await self.load_balancer.select_token(**retry_kwargs)
+                else:
+                    retry_kwargs = dict(video_select_kwargs)
+                    retry_kwargs["exclude_token_ids"] = failed_token_ids
+                    token = await self.load_balancer.select_token(**retry_kwargs)
 
             if not token:
                 error_msg = None
@@ -3281,6 +3401,14 @@ class GenerationHandler:
                 return
 
             debug_logger.log_info(f"[GENERATION] 已选择Token: {token.id} ({token.email})")
+            try:
+                from .egress_failover import extract_proxy_policy
+
+                egress_slot = extract_proxy_policy(getattr(token, "proxy_url", None))
+                if egress_slot:
+                    perf_trace["egress_slot"] = egress_slot
+            except Exception:
+                pass
             pending_token_state["active"] = True
             await self._update_request_log_progress(
                 request_log_state,
@@ -3680,6 +3808,15 @@ class GenerationHandler:
                 is_risk_error = self._is_unusual_activity_error(e)
                 is_proxy_err = is_proxy_transport_error(e)
                 is_captcha_queue_err = self._is_captcha_queue_timeout_error(e)
+                err_low_for_cat = str(e or "").lower()
+                is_captcha_err = (
+                    not is_captcha_queue_err
+                    and (
+                        "failed to obtain recaptcha" in err_low_for_cat
+                        or "recaptcha" in err_low_for_cat
+                        or "验证码" in str(e or "")
+                    )
+                )
                 if (
                     token
                     and (is_quota_error or is_soft_throttle or is_risk_error)
@@ -3833,35 +3970,57 @@ class GenerationHandler:
                         continue
                     if (
                         token
-                        and (is_proxy_err or is_captcha_queue_err)
+                        and (is_proxy_err or is_captcha_queue_err or is_captcha_err)
                         and not getattr(e, "submission_uncertain", False)
                         and not getattr(e, "outcome_unknown", False)
                         and transport_failures < MAX_TRANSPORT_FAILOVER_ATTEMPTS
                         and token_attempt < MAX_TOKEN_FAILOVER_ATTEMPTS - 1
                     ):
                         transport_failures += 1
+                        promoted_slot: Optional[str] = None
                         if is_proxy_err:
                             mgr = getattr(self, "egress_failover_manager", None)
                             if mgr is not None:
-                                await mgr.record_proxy_failure(token.id, str(e))
+                                promoted_slot = await mgr.record_proxy_failure(
+                                    token.id, str(e)
+                                )
                             failed_token_ids.add(token.id)
-                            failover_reason = "代理连接异常"
-                            failover_notice = "当前账号代理连接异常，正在切换其他账号重试...\n"
-                        else:
+                            if promoted_slot:
+                                # Prefer switching to another healthy token first; if none
+                                # exists, allow retrying this token on its fresh slot.
+                                promoted_proxy_token_ids.add(token.id)
+                                failover_reason = f"代理已切换({promoted_slot})"
+                                failover_notice = (
+                                    f"当前出口代理异常，已自动切换至 {promoted_slot} 重试...\n"
+                                )
+                            else:
+                                failover_reason = "代理连接异常"
+                                failover_notice = "当前账号代理连接异常，正在切换其他账号重试...\n"
+                        elif is_captcha_queue_err:
                             failover_reason = "打码队列等待超时"
                             failover_notice = "打码队列繁忙，正在稍后重试...\n"
+                        else:
+                            failover_reason = "打码获取失败"
+                            failover_notice = "验证码获取失败，正在重试...\n"
                         last_failover_error = error_msg
                         failover_summary.append(f"#{token.id} {failover_reason}")
+                        failover_entry: Dict[str, Any] = {
+                            "token_id": token.id,
+                            "reason": (
+                                "proxy_transport"
+                                if is_proxy_err
+                                else (
+                                    "captcha_queue_timeout"
+                                    if is_captcha_queue_err
+                                    else "captcha_error"
+                                )
+                            ),
+                            "error": str(e)[:200],
+                        }
+                        if promoted_slot:
+                            failover_entry["promoted_slot"] = promoted_slot
                         perf_trace.setdefault("token_failovers", []).append(
-                            {
-                                "token_id": token.id,
-                                "reason": (
-                                    "proxy_transport"
-                                    if is_proxy_err
-                                    else "captcha_queue_timeout"
-                                ),
-                                "error": str(e)[:200],
-                            }
+                            failover_entry
                         )
                         debug_logger.log_warning(
                             f"[GENERATION] Token {token.id} {failover_reason}，安全重试 "
@@ -3870,7 +4029,7 @@ class GenerationHandler:
                         )
                         if stream:
                             yield self._create_stream_chunk(failover_notice)
-                        if is_captcha_queue_err:
+                        if is_captcha_queue_err or is_captcha_err:
                             backoff = self._get_captcha_queue_retry_backoff()
                             if backoff > 0:
                                 await asyncio.sleep(backoff)
@@ -3912,6 +4071,7 @@ class GenerationHandler:
                         or is_risk_error
                         or is_proxy_err
                         or is_captcha_queue_err
+                        or is_captcha_err
                     )
                 )
                 final_status_code = 503 if is_overload_or_transient else 500
@@ -3925,6 +4085,18 @@ class GenerationHandler:
                 perf_trace["status"] = "failed"
                 perf_trace["total_ms"] = int(duration * 1000)
                 perf_trace["error"] = error_msg
+                fail_cat = self._classify_failure_category(
+                    final_status_code, {"error": error_msg}
+                )
+                print(
+                    f"[REQ_FAIL] req={request_id} op={request_operation if generation_type else 'unknown'} "
+                    f"model={model} tok={token.id if token else None} "
+                    f"slot={perf_trace.get('egress_slot') or '-'} "
+                    f"code={final_status_code} cat={fail_cat or 'error'} "
+                    f"dur={duration:.1f}s err={str(e)[:180]}",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 prompt_for_log = (
                     prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
                 )
@@ -4697,34 +4869,55 @@ class GenerationHandler:
         images: List[bytes],
         aspect_ratio: str,
         bypass_cache: bool = False,
+        concurrency_override: Optional[int] = None,
     ) -> Tuple[List[str], int, int]:
-        """Upload images concurrently with bounded semaphore while strictly preserving index order."""
+        """Upload images concurrently with bounded semaphore & in-request sha256 dedup
+        while strictly preserving index order."""
         if not images:
             return [], 0, 0
 
-        concurrency = _get_upload_concurrency()
+        concurrency = (
+            max(1, int(concurrency_override))
+            if concurrency_override is not None
+            else _get_upload_concurrency()
+        )
         semaphore = asyncio.Semaphore(concurrency)
 
-        async def _upload_one(idx: int, image_bytes: bytes) -> Tuple[int, str, bool]:
+        # Deduplicate identical images within the same request so repeated reference
+        # frames only trigger a single upload + reCAPTCHA solve.
+        unique_tasks: Dict[str, asyncio.Task] = {}
+
+        async def _upload_unique(image_bytes: bytes) -> Tuple[str, bool]:
             async with semaphore:
-                media_id, cache_hit = await self._upload_image_cached(
+                return await self._upload_image_cached(
                     token=token,
                     project_id=project_id,
                     image_bytes=image_bytes,
                     aspect_ratio=aspect_ratio,
                     bypass_cache=bypass_cache,
                 )
-                return idx, media_id, cache_hit
 
-        results = await asyncio.gather(
-            *(_upload_one(idx, image_bytes) for idx, image_bytes in enumerate(images))
-        )
-        ordered_media_ids: List[str] = [""] * len(images)
+        ordered_hashes: List[str] = []
+        is_duplicate_slot: List[bool] = []
+        for image_bytes in images:
+            digest = hashlib.sha256(image_bytes).hexdigest()
+            ordered_hashes.append(digest)
+            if digest in unique_tasks:
+                is_duplicate_slot.append(True)
+            else:
+                is_duplicate_slot.append(False)
+                unique_tasks[digest] = asyncio.create_task(_upload_unique(image_bytes))
+
+        unique_results = await asyncio.gather(*unique_tasks.values())
+        hash_to_result = dict(zip(unique_tasks.keys(), unique_results))
+
+        ordered_media_ids: List[str] = []
         cache_hits = 0
         cache_misses = 0
-        for idx, media_id, cache_hit in results:
-            ordered_media_ids[idx] = media_id
-            if cache_hit:
+        for digest, is_dup in zip(ordered_hashes, is_duplicate_slot):
+            media_id, cache_hit = hash_to_result[digest]
+            ordered_media_ids.append(media_id)
+            if is_dup or cache_hit:
                 cache_hits += 1
             else:
                 cache_misses += 1
@@ -4840,6 +5033,12 @@ class GenerationHandler:
             upload_cache_hits = 0
             upload_cache_misses = 0
             upload_concurrency = _get_upload_concurrency()
+            if (
+                isinstance(perf_trace, dict)
+                and perf_trace.get("eligible_tokens") == 1
+                and upload_concurrency > 2
+            ):
+                upload_concurrency = 2
             if images and len(images) > 0:
                 if stream:
                     yield self._create_stream_chunk(
@@ -4852,6 +5051,7 @@ class GenerationHandler:
                         project_id=project_id,
                         images=images,
                         aspect_ratio=effective_aspect_ratio,
+                        concurrency_override=upload_concurrency,
                     )
                 )
                 image_inputs = _build_image_inputs(media_ids)
@@ -4932,6 +5132,7 @@ class GenerationHandler:
                 async def _do_call():
                     nonlocal native_2k_used, upsample_resolution
                     if use_native_2k:
+                        native_started_at = time.time()
                         try:
                             res, sess_id, trace_data = await self.flow_client.generate_image(
                                 at=token.at,
@@ -4951,17 +5152,29 @@ class GenerationHandler:
                             upsample_resolution = None
                             return res, sess_id, trace_data
                         except Exception as native_err:
-                            if getattr(native_err, "outcome_unknown", False) or getattr(
-                                native_err, "submission_uncertain", False
-                            ):
-                                raise
+                            native_elapsed_ms = int(
+                                (time.time() - native_started_at) * 1000
+                            )
+                            native_trace = getattr(native_err, "_upstream_trace", None)
+                            if image_trace is not None and isinstance(native_trace, dict):
+                                image_trace["native_2k_attempts"] = list(
+                                    native_trace.get("generation_attempts") or []
+                                )
                             if allow_stale_fast_fail and _is_stale_uploaded_media_error(
                                 native_err
                             ):
                                 raise
-                            debug_logger.log_warning(
+                            if not _should_fallback_from_native_2k(native_err):
+                                raise
+                            if image_trace is not None:
+                                image_trace["native_2k_fallback"] = True
+                                image_trace["native_2k_fallback_ms"] = native_elapsed_ms
+                                image_trace["native_2k_error"] = str(native_err)[:200]
+                            warn_msg = (
                                 f"[GENERATION] 原生 2K 生图失败，回退默认生图 + SPrCad 2K 放大: {native_err}"
                             )
+                            debug_logger.log_warning(warn_msg)
+                            print(warn_msg, file=sys.stderr, flush=True)
                             return await self.flow_client.generate_image(
                                 at=token.at,
                                 project_id=project_id,
