@@ -393,6 +393,42 @@ class TokenCooldownPollingTests(unittest.IsolatedAsyncioTestCase):
             ]
         self.assertEqual(polled, [2, 3, 2, 3])
 
+    async def test_per_model_daily_quota_fails_over_cools_down_and_never_bans_token(self):
+        handler, _ = _build_handler([_token(1), _token(2)], set())
+        seen_tokens = []
+
+        async def fake_image(self_handler, token, *args, generation_result=None, **kwargs):
+            seen_tokens.append(token.id)
+            if len(seen_tokens) == 1:
+                raise RuntimeError(
+                    "Flow frontend RPC rejected: rpc=ogiZ0b, error=PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED"
+                )
+            self_handler._mark_generation_succeeded(generation_result)
+            yield f"ok-from-token-{token.id}"
+
+        handler._handle_image_generation = fake_image.__get__(handler, GenerationHandler)
+        chunks = [
+            chunk
+            async for chunk in handler.handle_generation(
+                model="nano-banana-3",
+                prompt="hello",
+                stream=False,
+            )
+        ]
+        self.assertEqual(len(seen_tokens), 2)
+        self.assertEqual(set(seen_tokens), {1, 2})
+        first_token_id, second_token_id = seen_tokens
+        self.assertIn(f"ok-from-token-{second_token_id}", chunks)
+        handler.token_manager.record_error.assert_not_awaited()
+        self.assertTrue(
+            handler.load_balancer._in_quota_cooldown(first_token_id, "image", credits=16730)
+        )
+        self.assertFalse(
+            handler._should_count_token_error(
+                "Flow frontend RPC rejected: rpc=ogiZ0b, error=PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED"
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
