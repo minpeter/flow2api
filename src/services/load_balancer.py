@@ -1109,29 +1109,35 @@ class LoadBalancer:
         else:
             # Multi-factor sort:
             # 1. ready (no AT refresh needed) -> 2. not soft-capped -> 3. cheapest qualifying tier ->
-            # 4. lowest inflight -> 5. most remaining slots -> 6. preferred tiebreak ->
-            # 7. healthier score bucket -> 8. LRU (oldest last_used_mono) ->
-            # 9. least used in current 24h window -> 10. random tie-break
-            available_tokens.sort(
-                key=lambda item: (
+            # 4. has free concurrency slot -> 5. warm upload-cache affinity (saves 40-90s/req when healthy & free) ->
+            # 6. lowest inflight -> 7. most remaining slots -> 8. healthier score bucket ->
+            # 9. LRU (oldest last_used_mono) -> 10. least used in current 24h window -> 11. random tie-break
+            def _default_sort_key(item: Dict[str, Any]):
+                has_free_slot = item["remaining"] is None or item["remaining"] > 0
+                is_affinity = (
+                    preferred_tiebreak_token_id is not None
+                    and item["token"].id == preferred_tiebreak_token_id
+                    and has_free_slot
+                    and not item["soft_capped"]
+                    and item["health_score"] >= 0.7
+                    and item["cooldown_rank"][0] == 0
+                )
+                return (
                     1 if item["needs_refresh"] else 0,
                     1 if item["soft_capped"] else 0,
                     item["tier_overkill"],
+                    0 if has_free_slot else 1,
+                    0 if is_affinity else 1,
                     item["inflight"],
                     0 if item["remaining"] is None else 1,
                     -(item["remaining"] or 0),
-                    0
-                    if (
-                        preferred_tiebreak_token_id is not None
-                        and item["token"].id == preferred_tiebreak_token_id
-                    )
-                    else 1,
                     -round(item["health_score"], 1),
                     item["last_used_mono"],
                     item["window_used"],
                     item["random"],
                 )
-            )
+
+            available_tokens.sort(key=_default_sort_key)
 
         ready_candidates = [
             item for item in available_tokens if not item["needs_refresh"]
@@ -1321,3 +1327,102 @@ class LoadBalancer:
                 return "当前所有可用账号均处于配额冷却期，请稍后重试。"
 
         return None
+
+    async def check_pre_queue_fast_fail(
+        self,
+        *,
+        for_image_generation: bool = False,
+        for_video_generation: bool = False,
+        model: Optional[str] = None,
+    ) -> tuple[Optional[str], int]:
+        """Return (error_message, retry_after_seconds) if every eligible token is blocked in cooldown
+        with no probe due, so callers fail fast instead of sitting in the 300s generation queue."""
+        scope = self._scope(for_image_generation, for_video_generation)
+        if scope is None:
+            return None, 0
+
+        active_tokens = await self.token_manager.get_active_tokens()
+        if not active_tokens:
+            return None, 0
+
+        capability_tokens = []
+        for token in active_tokens:
+            normalized_tier = normalize_user_paygate_tier(token.user_paygate_tier)
+            if model and not supports_model_for_tier(model, normalized_tier):
+                continue
+            if for_image_generation and not token.image_enabled:
+                continue
+            if for_video_generation and not token.video_enabled:
+                continue
+            capability_tokens.append(token)
+
+        if not capability_tokens:
+            return None, 0
+
+        now = time.monotonic()
+        min_remaining: Optional[float] = None
+        all_quota = True
+        for token in capability_tokens:
+            credits = getattr(token, "credits", None)
+            quota_keys = self._get_active_quota_exhausted_keys(
+                token.id, scope, credits, model=model
+            )
+            if quota_keys:
+                probe_inflight = any(
+                    self._quota_probe_inflight.get(k, 0.0) > now for k in quota_keys
+                )
+                last_probe = max(
+                    (self._quota_last_probe.get(k, 0.0) for k in quota_keys),
+                    default=0.0,
+                )
+                if not probe_inflight and (now - last_probe) >= QUOTA_PROBE_INTERVAL_SECONDS:
+                    return None, 0
+                rems = [
+                    max(1.0, self._quota_cooldown.get(k, now) - now)
+                    for k in quota_keys
+                ]
+                if rems:
+                    cur_min = min(rems)
+                    min_remaining = (
+                        cur_min
+                        if min_remaining is None
+                        else min(min_remaining, cur_min)
+                    )
+                continue
+
+            all_quota = False
+            # Hard risk cooldown blocks token too; soft throttle is short (35s) so queueing is fine.
+            scope_key = (token.id, scope)
+            risk_exp = self._quota_cooldown.get(scope_key, 0.0)
+            if (
+                risk_exp > now
+                and scope_key not in self._quota_exhausted
+                and scope_key not in self._soft_throttle_keys
+            ):
+                cur_min = max(1.0, risk_exp - now)
+                min_remaining = (
+                    cur_min if min_remaining is None else min(min_remaining, cur_min)
+                )
+                continue
+
+            # At least one healthy (or merely soft-throttled) token exists -> enter queue normally.
+            return None, 0
+
+        retry_after = (
+            QUOTA_EXHAUSTED_RETRY_AFTER_SECONDS
+            if all_quota
+            else int(max(15, min(300, round(min_remaining or 60))))
+        )
+        if all_quota:
+            msg = (
+                f"当前所有可用账号在模型 {model} 上均处于配额/每日限额冷却期，请稍后重试。"
+                if model
+                else "当前所有可用账号均处于配额冷却期，请稍后重试。"
+            )
+        else:
+            msg = (
+                f"当前所有可用账号在模型 {model} 上均处于冷却/风控冷却期，请稍后重试。"
+                if model
+                else "当前所有可用账号均处于冷却/风控冷却期，请稍后重试。"
+            )
+        return msg, retry_after

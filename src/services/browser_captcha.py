@@ -4393,3 +4393,88 @@ class BrowserCaptchaService:
             "project_affinity_count": 0,
             "browsers": states,
         }
+
+    async def handle_unusual_activity_for_token(
+        self, token_id: int, reason: str = ""
+    ) -> int:
+        """Surgical WAF recovery for browser mode: wipe _GRECAPTCHA / Flow storage and
+        recycle idle browser slot(s) currently bound to token_id."""
+        token_key = str(token_id).strip()
+        if not token_key or self._closed:
+            return 0
+        self._stats["api_403"] = int(self._stats.get("api_403", 0)) + 1
+        async with self._browsers_lock:
+            browsers = list(self._browsers.items())
+        cleaned = 0
+        for slot_id, browser in browsers:
+            bound_id = str(getattr(browser, "_shared_bound_token_id", "") or "").strip()
+            if bound_id != token_key:
+                continue
+            context = getattr(browser, "_shared_context", None)
+            if context is not None:
+                try:
+                    await asyncio.wait_for(
+                        context.clear_cookies(name="_GRECAPTCHA"), timeout=5.0
+                    )
+                except TypeError:
+                    keepalive = getattr(browser, "_shared_keepalive_page", None)
+                    if keepalive is not None:
+                        try:
+                            cdp_sess = await context.new_cdp_session(keepalive)
+                            try:
+                                await cdp_sess.send(
+                                    "Network.deleteCookies",
+                                    {
+                                        "name": "_GRECAPTCHA",
+                                        "url": "https://www.google.com/recaptcha/",
+                                    },
+                                )
+                            finally:
+                                await cdp_sess.detach()
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                keepalive = getattr(browser, "_shared_keepalive_page", None)
+                if keepalive is not None:
+                    try:
+                        await asyncio.wait_for(
+                            keepalive.evaluate(
+                                "() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} }"
+                            ),
+                            timeout=3.0,
+                        )
+                    except Exception:
+                        pass
+            try:
+                browser._shared_bound_cookie_signature = None
+            except Exception:
+                pass
+            reserved = False
+            try:
+                async with self._slot_condition:
+                    if not self._is_slot_busy_for_allocation(slot_id):
+                        self._reserve_slot_locked(slot_id)
+                        reserved = True
+                if reserved and hasattr(browser, "recycle_browser"):
+                    await asyncio.wait_for(
+                        browser.recycle_browser(
+                            reason=f"waf_unusual_activity_token_{token_key}",
+                            rotate_profile=False,
+                        ),
+                        timeout=15.0,
+                    )
+                cleaned += 1
+            except Exception as exc:
+                debug_logger.log_warning(
+                    f"[WAF_RECOVERY] browser slot #{slot_id} cleanup failed for token #{token_key}: {exc}"
+                )
+            finally:
+                if reserved:
+                    await self._release_slot_reservation(slot_id)
+        if cleaned:
+            debug_logger.log_info(
+                f"[WAF_RECOVERY] Browser mode cleared _GRECAPTCHA/storage and recycled "
+                f"{cleaned} slot(s) for token #{token_key} (reason={str(reason)[:120]})"
+            )
+        return cleaned

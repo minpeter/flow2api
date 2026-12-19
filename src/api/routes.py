@@ -13,6 +13,7 @@ import mimetypes
 import re
 import shutil
 import socket
+import time
 from urllib.parse import urlparse
 
 from curl_cffi.requests import AsyncSession
@@ -1462,6 +1463,174 @@ async def create_chat_completion(
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+class OpenAIImageGenerationRequest(BaseModel):
+    prompt: str
+    model: str = "nano-banana-3"
+    n: int = 1
+    size: Optional[str] = None
+    quality: Optional[str] = None
+    response_format: Optional[str] = "url"
+    thinking_level: Optional[str] = None
+
+
+_OPENAI_IMAGE_SIZE_TO_RATIO: Dict[str, str] = {
+    "1024x1024": "IMAGE_ASPECT_RATIO_SQUARE",
+    "512x512": "IMAGE_ASPECT_RATIO_SQUARE",
+    "2048x2048": "IMAGE_ASPECT_RATIO_SQUARE",
+    "1:1": "IMAGE_ASPECT_RATIO_SQUARE",
+    "square": "IMAGE_ASPECT_RATIO_SQUARE",
+    "1792x1024": "IMAGE_ASPECT_RATIO_LANDSCAPE",
+    "1536x1024": "IMAGE_ASPECT_RATIO_LANDSCAPE",
+    "16:9": "IMAGE_ASPECT_RATIO_LANDSCAPE",
+    "landscape": "IMAGE_ASPECT_RATIO_LANDSCAPE",
+    "1024x1792": "IMAGE_ASPECT_RATIO_PORTRAIT",
+    "1024x1536": "IMAGE_ASPECT_RATIO_PORTRAIT",
+    "9:16": "IMAGE_ASPECT_RATIO_PORTRAIT",
+    "portrait": "IMAGE_ASPECT_RATIO_PORTRAIT",
+    "1024x768": "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE",
+    "4:3": "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE",
+    "768x1024": "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR",
+    "3:4": "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR",
+}
+
+
+def _resolve_openai_images_model_and_ratio(
+    request: OpenAIImageGenerationRequest,
+) -> tuple[str, Optional[str]]:
+    raw_model = str(request.model or "nano-banana-3").strip()
+    resolved = resolve_model_name(raw_model, model_config=MODEL_CONFIG)
+    if resolved not in MODEL_CONFIG:
+        # Try common image suffixes when caller sends a family base name like "nano-banana-3"
+        for candidate in (
+            f"{resolved}-square",
+            f"{resolved}-landscape",
+            "gemini-3.1-flash-image-thinking-low-square",
+        ):
+            if candidate in MODEL_CONFIG:
+                resolved = candidate
+                break
+
+    size_key = str(request.size or "").strip().lower()
+    quality_key = str(request.quality or "").strip().lower()
+    aspect_ratio_override = _OPENAI_IMAGE_SIZE_TO_RATIO.get(size_key)
+
+    # Upgrade to -2k / -4k model variant if explicitly requested via quality or size
+    want_suffix = None
+    if quality_key in {"4k", "ultra"} or "4096" in size_key or size_key == "4k":
+        want_suffix = "-4k"
+    elif quality_key in {"hd", "high", "2k"} or "2048" in size_key or size_key == "2k":
+        want_suffix = "-2k"
+    if want_suffix and not resolved.endswith(("-2k", "-4k", "-8k")):
+        upgraded = f"{resolved}{want_suffix}"
+        if upgraded in MODEL_CONFIG:
+            resolved = upgraded
+
+    return resolved, aspect_ratio_override
+
+
+@router.post("/v1/images/generations")
+async def create_image_generation(
+    request: OpenAIImageGenerationRequest,
+    raw_request: Request,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Standard OpenAI Images API (/v1/images/generations) backed by Flow2API image pipeline."""
+    drain_err = _check_generation_drain()
+    if drain_err is not None:
+        return _build_openai_drain_response(drain_err)
+
+    prompt = str(request.prompt or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="Prompt cannot be empty")
+
+    model, aspect_ratio_override = _resolve_openai_images_model_and_ratio(request)
+    deprecated_msg = _get_deprecated_model_error(model) or _get_deprecated_model_error(
+        request.model
+    )
+    if deprecated_msg:
+        return JSONResponse(
+            status_code=410,
+            content={
+                "error": {
+                    "message": deprecated_msg,
+                    "type": "invalid_request_error",
+                    "code": "model_deprecated",
+                }
+            },
+        )
+    model_cfg = MODEL_CONFIG.get(model)
+    if not model_cfg or model_cfg.get("type") != "image":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Model '{request.model}' is not a supported image generation model",
+        )
+
+    resp_fmt = str(request.response_format or "url").strip().lower()
+    if resp_fmt not in {"url", "b64_json"}:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported response_format: {request.response_format}",
+        )
+
+    count = max(1, min(int(request.n or 1), 4))
+    request_base_url = _get_request_base_url(raw_request)
+    items: List[Dict[str, Any]] = []
+
+    for _ in range(count):
+        payload = _parse_handler_result(
+            await _collect_non_stream_result(
+                model,
+                prompt,
+                [],
+                base_url_override=request_base_url,
+                thinking_level=request.thinking_level,
+                aspect_ratio_override=aspect_ratio_override,
+            )
+        )
+        if "error" in payload:
+            return _build_openai_json_response(payload)
+
+        image_url = _extract_url_from_openai_payload(payload)
+        if not image_url:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "message": "Image generation succeeded without an output URL",
+                        "type": "server_error",
+                    }
+                },
+            )
+
+        if resp_fmt == "b64_json":
+            if image_url.startswith("data:image"):
+                match = DATA_URL_RE.match(image_url)
+                b64_str = match.group("data") if match else ""
+            else:
+                img_bytes = await retrieve_image_data(image_url)
+                if not img_bytes:
+                    return JSONResponse(
+                        status_code=502,
+                        content={
+                            "error": {
+                                "message": "Failed to fetch generated image bytes for b64_json",
+                                "type": "server_error",
+                            }
+                        },
+                    )
+                b64_str = base64.b64encode(img_bytes).decode("ascii")
+            items.append({"b64_json": b64_str, "revised_prompt": prompt})
+        else:
+            items.append({"url": image_url, "revised_prompt": prompt})
+
+    return JSONResponse(
+        content={
+            "created": int(time.time()),
+            "data": items,
+        }
+    )
 
 
 @router.post("/v1beta/models/{model}:generateContent")

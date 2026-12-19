@@ -707,5 +707,202 @@ class TestCookiesFlowClientEgressAndAlerts(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(rec_payload["event"], "pool_down_recovered")
 
 
+class TestProductionHardeningAndOpenAIImages(unittest.IsolatedAsyncioTestCase):
+    def _make_lb_with_slots(self, tokens, inflight_map, remaining_map):
+        tm = AsyncMock()
+        tm.get_active_tokens = AsyncMock(return_value=tokens)
+        tm.ensure_valid_token = AsyncMock(side_effect=lambda tok, **kwargs: tok)
+        tm.needs_at_refresh = MagicMock(return_value=False)
+        tm.db = AsyncMock()
+        tm.db.upsert_token_quota_cooldown = AsyncMock()
+        tm.db.delete_token_quota_cooldown = AsyncMock()
+        tm.db.get_active_token_quota_cooldowns = AsyncMock(return_value=[])
+        tm.db.get_active_window_usage_map = AsyncMock(return_value={})
+        cm = AsyncMock()
+        cm.is_image_available = AsyncMock(side_effect=lambda tid: remaining_map.get(tid, 2) > 0)
+        cm.is_video_available = AsyncMock(return_value=True)
+        cm.get_image_inflight = AsyncMock(side_effect=lambda tid: inflight_map.get(tid, 0))
+        cm.get_image_remaining = AsyncMock(side_effect=lambda tid: remaining_map.get(tid, 2))
+        cm.get_video_inflight = AsyncMock(return_value=0)
+        cm.get_video_remaining = AsyncMock(return_value=1)
+        return LoadBalancer(tm, cm)
+
+    async def test_upload_cache_affinity_prefers_warm_free_slot_and_spills_when_full(self):
+        t1 = Token(id=1, st="s1", email="t1@example.com", user_paygate_tier="PAYGATE_TIER_TWO", is_active=True, image_enabled=True)
+        t2 = Token(id=2, st="s2", email="t2@example.com", user_paygate_tier="PAYGATE_TIER_TWO", is_active=True, image_enabled=True)
+        # t1 has inflight=1, remaining=1 (free slot!), t2 is idle (inflight=0, remaining=2)
+        lb = self._make_lb_with_slots([t1, t2], {1: 1, 2: 0}, {1: 1, 2: 2})
+        with patch("src.services.load_balancer.config") as mock_cfg:
+            mock_cfg.call_logic_mode = "default"
+            selected = await lb.select_token(
+                for_image_generation=True,
+                model="nano-banana-3-landscape",
+                preferred_tiebreak_token_id=1,
+            )
+            self.assertEqual(selected.id, 1)
+
+            # When warm token t1 is FULL (remaining=0), spill to idle t2
+            lb_full = self._make_lb_with_slots([t1, t2], {1: 2, 2: 0}, {1: 0, 2: 2})
+            selected_spill = await lb_full.select_token(
+                for_image_generation=True,
+                model="nano-banana-3-landscape",
+                enforce_concurrency_filter=False,
+                preferred_tiebreak_token_id=1,
+            )
+            self.assertEqual(selected_spill.id, 2)
+
+    async def test_pre_queue_fast_fail_only_when_all_blocked(self):
+        t1 = Token(id=1, st="s1", email="t1@example.com", user_paygate_tier="PAYGATE_TIER_TWO", is_active=True, image_enabled=True)
+        t2 = Token(id=2, st="s2", email="t2@example.com", user_paygate_tier="PAYGATE_TIER_TWO", is_active=True, image_enabled=True)
+        lb = self._make_lb_with_slots([t1, t2], {1: 0, 2: 0}, {1: 2, 2: 2})
+
+        # Both healthy -> no fast-fail
+        msg, _ = await lb.check_pre_queue_fast_fail(for_image_generation=True, model="nano-banana-3")
+        self.assertIsNone(msg)
+
+        # One in quota cooldown, one healthy -> no fast-fail
+        lb.mark_quota_cooldown(1, "image", seconds=7200, model="nano-banana-3")
+        msg, _ = await lb.check_pre_queue_fast_fail(for_image_generation=True, model="nano-banana-3")
+        self.assertIsNone(msg)
+
+        # Second also in risk cooldown -> fast-fail!
+        lb.mark_risk_cooldown(2, "image", seconds=300)
+        msg, retry = await lb.check_pre_queue_fast_fail(for_image_generation=True, model="nano-banana-3")
+        self.assertIsNotNone(msg)
+        self.assertGreaterEqual(retry, 15)
+
+        # If #1 becomes eligible for recovery probe -> allow through (no fast-fail)
+        lb._quota_last_probe[(1, "image:nano-banana-3")] = (
+            time.monotonic() - QUOTA_PROBE_INTERVAL_SECONDS - 10
+        )
+        msg, _ = await lb.check_pre_queue_fast_fail(for_image_generation=True, model="nano-banana-3")
+        self.assertIsNone(msg)
+
+    async def test_browser_captcha_waf_cleanup_hook(self):
+        from src.services.browser_captcha import BrowserCaptchaService
+
+        svc = BrowserCaptchaService(db=None)
+        fake_ctx = AsyncMock()
+        fake_ctx.clear_cookies = AsyncMock()
+        fake_page = AsyncMock()
+        fake_page.evaluate = AsyncMock()
+
+        b1 = MagicMock()
+        b1._shared_bound_token_id = "4"
+        b1._shared_bound_cookie_signature = "sig-4"
+        b1._shared_context = fake_ctx
+        b1._shared_keepalive_page = fake_page
+        b1.is_busy = MagicMock(return_value=False)
+        b1.recycle_browser = AsyncMock()
+
+        b2 = MagicMock()
+        b2._shared_bound_token_id = "1"
+        b2._shared_bound_cookie_signature = "sig-1"
+        b2._shared_context = AsyncMock()
+        b2.is_busy = MagicMock(return_value=False)
+        b2.recycle_browser = AsyncMock()
+
+        svc._browsers = {0: b1, 1: b2}
+        cleaned = await svc.handle_unusual_activity_for_token(4, reason="PUBLIC_ERROR_UNUSUAL_ACTIVITY")
+        self.assertEqual(cleaned, 1)
+        fake_ctx.clear_cookies.assert_awaited_once_with(name="_GRECAPTCHA")
+        fake_page.evaluate.assert_awaited_once()
+        b1.recycle_browser.assert_awaited_once()
+        self.assertIsNone(b1._shared_bound_cookie_signature)
+        # Unrelated browser slot untouched
+        b2.recycle_browser.assert_not_awaited()
+        self.assertEqual(b2._shared_bound_cookie_signature, "sig-1")
+
+    def test_failure_category_taxonomy_and_omni_upsample_models(self):
+        from src.services.generation_handler import GenerationHandler, MODEL_CONFIG
+
+        self.assertEqual(
+            GenerationHandler._classify_failure_category(
+                503, {"error": "Generation queue 'image' wait timeout after 300.0s"}
+            ),
+            "queue_timeout",
+        )
+        self.assertEqual(
+            GenerationHandler._classify_failure_category(
+                503, {"error": "当前所有可用账号在模型 nb3 上均处于配额/每日限额冷却期"}
+            ),
+            "pool_exhausted",
+        )
+        self.assertEqual(
+            GenerationHandler._classify_failure_category(
+                500, {"error": "生成失败: Failed to obtain reCAPTCHA token"}
+            ),
+            "captcha_error",
+        )
+        self.assertEqual(
+            GenerationHandler._classify_failure_category(
+                503, {"error": "curl: (56) CONNECT tunnel failed, response 502"}
+            ),
+            "proxy_transport",
+        )
+        self.assertEqual(
+            GenerationHandler._classify_failure_category(
+                500, {"error": "Flow 登录认证失败：Google Cookie 已失效 (rpc=as29s, code=401)"}
+            ),
+            "auth_expired",
+        )
+
+        # Omni 1.2 Flash 1080p & 4K upsample models registered
+        self.assertIn("omni-1.2-flash-1080p", MODEL_CONFIG)
+        self.assertIn("omni-1.2-flash-4k", MODEL_CONFIG)
+        self.assertIn("omni-1.2-flash-8s-portrait-1080p", MODEL_CONFIG)
+        self.assertIn("omni-1.2-flash-8s-landscape-4k", MODEL_CONFIG)
+        self.assertEqual(
+            MODEL_CONFIG["omni-1.2-flash-8s-portrait-1080p"]["upsample"]["resolution"],
+            "VIDEO_RESOLUTION_1080P",
+        )
+        self.assertEqual(
+            MODEL_CONFIG["omni-1.2-flash-8s-landscape-4k"]["upsample"]["resolution"],
+            "VIDEO_RESOLUTION_4K",
+        )
+
+    async def test_openai_images_generations_endpoint(self):
+        from src.api.routes import OpenAIImageGenerationRequest, create_image_generation
+
+        fake_raw_request = MagicMock()
+        fake_raw_request.headers = {}
+        fake_raw_request.url = MagicMock(scheme="http", netloc="localhost:8000")
+
+        fake_payload = json.dumps(
+            {
+                "choices": [
+                    {"message": {"content": "![img](https://cdn.example.com/gen1.png)"}}
+                ]
+            }
+        )
+        with patch("src.api.routes._check_generation_drain", return_value=None), patch(
+            "src.api.routes._collect_non_stream_result",
+            new=AsyncMock(return_value=fake_payload),
+        ) as mock_collect:
+            resp = await create_image_generation(
+                OpenAIImageGenerationRequest(
+                    prompt="minimalist ceramic sphere",
+                    model="nano-banana-3",
+                    size="1792x1024",
+                    quality="hd",
+                    n=1,
+                    response_format="url",
+                ),
+                fake_raw_request,
+                api_key="k",
+            )
+            self.assertEqual(resp.status_code, 200)
+            body = json.loads(resp.body.decode("utf-8"))
+            self.assertEqual(len(body["data"]), 1)
+            self.assertEqual(body["data"][0]["url"], "https://cdn.example.com/gen1.png")
+            # Verified size -> landscape aspect ratio & quality="hd" -> -2k upgrade
+            called_model = mock_collect.await_args.args[0]
+            self.assertTrue(called_model.endswith("-2k"))
+            self.assertEqual(
+                mock_collect.await_args.kwargs["aspect_ratio_override"],
+                "IMAGE_ASPECT_RATIO_LANDSCAPE",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

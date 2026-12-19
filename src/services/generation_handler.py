@@ -1600,24 +1600,50 @@ def _apply_current_flow_model_catalog():
     # macaron_cookie_t2v_8s. Both orientations support 3s-15s; 11s-15s require
     # a Google AI Plus, Pro, or Ultra subscription. Flow defaults to 720p; GetModels
     # (2026-12-15) lists a *_360p key for every variant, exposed as "-360p" models.
-    for model_suffix, key_suffix, label in (("", "", ""), ("-360p", "_360p", " · 360p")):
+    # "-1080p" and "-4k" variants chain the p0UkFb video upsampler after generation
+    # (gracefully falling back to the 720p clip if upstream rejects upsampling).
+    for model_suffix, key_suffix, label, upsample_cfg in (
+        ("", "", "", None),
+        ("-360p", "_360p", " · 360p", None),
+        (
+            "-1080p",
+            "",
+            " · 1080p",
+            {
+                "resolution": "VIDEO_RESOLUTION_1080P",
+                "model_key": "veo_3_1_upsampler_1080p",
+            },
+        ),
+        (
+            "-4k",
+            "",
+            " · 4K",
+            {
+                "resolution": "VIDEO_RESOLUTION_4K",
+                "model_key": "veo_3_1_upsampler_4k",
+            },
+        ),
+    ):
         for seconds in range(3, 16):
             for orientation, ratio in (("landscape", landscape), ("portrait", portrait)):
+                cfg = {
+                    "type": "video",
+                    "video_type": "omni",
+                    "model_key": f"macaron_cookie_t2v_{seconds}s{key_suffix}",
+                    "reference_model_key": f"macaron_cookie_r2v_{seconds}s{key_suffix}",
+                    "reference_duration": seconds,
+                    "aspect_ratio": ratio,
+                    "supports_images": True,
+                    "min_images": 0,
+                    "max_images": 3,
+                    "use_v2_model_config": True,
+                    "allow_tier_upgrade": False,
+                }
+                if upsample_cfg is not None:
+                    cfg["upsample"] = dict(upsample_cfg)
                 register(
                     f"omni-1.2-flash-{seconds}s-{orientation}{model_suffix}",
-                    {
-                        "type": "video",
-                        "video_type": "omni",
-                        "model_key": f"macaron_cookie_t2v_{seconds}s{key_suffix}",
-                        "reference_model_key": f"macaron_cookie_r2v_{seconds}s{key_suffix}",
-                        "reference_duration": seconds,
-                        "aspect_ratio": ratio,
-                        "supports_images": True,
-                        "min_images": 0,
-                        "max_images": 3,
-                        "use_v2_model_config": True,
-                        "allow_tier_upgrade": False,
-                    },
+                    cfg,
                     f"Omni 1.2 Flash · {seconds}s · {orientation}{label}",
                 )
     # Current image-to-video and reference-video variants.
@@ -1740,6 +1766,48 @@ def _apply_current_flow_model_catalog():
         },
         "Omni 1.2 Flash",
         listed=True,
+    )
+    register(
+        "omni-1.2-flash-1080p",
+        {
+            "type": "video",
+            "video_type": "omni",
+            "model_key": "macaron_cookie_t2v_8s",
+            "reference_model_key": "macaron_cookie_r2v_8s",
+            "reference_duration": 8,
+            "aspect_ratio": landscape,
+            "supports_images": True,
+            "min_images": 0,
+            "max_images": 3,
+            "use_v2_model_config": True,
+            "allow_tier_upgrade": False,
+            "upsample": {
+                "resolution": "VIDEO_RESOLUTION_1080P",
+                "model_key": "veo_3_1_upsampler_1080p",
+            },
+        },
+        "Omni 1.2 Flash · 1080p",
+    )
+    register(
+        "omni-1.2-flash-4k",
+        {
+            "type": "video",
+            "video_type": "omni",
+            "model_key": "macaron_cookie_t2v_8s",
+            "reference_model_key": "macaron_cookie_r2v_8s",
+            "reference_duration": 8,
+            "aspect_ratio": landscape,
+            "supports_images": True,
+            "min_images": 0,
+            "max_images": 3,
+            "use_v2_model_config": True,
+            "allow_tier_upgrade": False,
+            "upsample": {
+                "resolution": "VIDEO_RESOLUTION_4K",
+                "model_key": "veo_3_1_upsampler_4k",
+            },
+        },
+        "Omni 1.2 Flash · 4K",
     )
     register(
         "omni-1.2-flash-extend",
@@ -2427,6 +2495,49 @@ class GenerationHandler:
         queue_lane = "video" if generation_type == "video" else "image"
         queue_manager = getattr(self, "generation_queue", None)
         queue_ticket = None
+        # Pre-queue fast-fail: if every eligible token is already in cooldown (and no probe is due),
+        # reject immediately with 503 + Retry-After instead of making clients wait 300s in queue.
+        if self.load_balancer is not None and hasattr(
+            self.load_balancer, "check_pre_queue_fast_fail"
+        ):
+            try:
+                fast_fail_msg, fast_fail_retry = (
+                    await self.load_balancer.check_pre_queue_fast_fail(
+                        for_image_generation=(generation_type != "video"),
+                        for_video_generation=(generation_type == "video"),
+                        model=model,
+                    )
+                )
+            except Exception:
+                fast_fail_msg, fast_fail_retry = None, 0
+            if fast_fail_msg:
+                duration = time.time() - start_time
+                perf_trace["status"] = "failed"
+                perf_trace["total_ms"] = int(duration * 1000)
+                perf_trace["error"] = fast_fail_msg
+                perf_trace["fast_failed_pre_queue"] = True
+                debug_logger.log_warning(
+                    f"[GENERATION] 队列前快速失败 (all tokens in cooldown): {fast_fail_msg}"
+                )
+                record_generation_result(generation_type, "failed", duration)
+                await self._log_request(
+                    token_id=None,
+                    operation=request_operation,
+                    request_data=request_payload,
+                    response_data={"error": fast_fail_msg, "performance": perf_trace},
+                    status_code=503,
+                    duration=duration,
+                    log_id=request_log_state.get("id"),
+                    status_text="failed",
+                    progress=request_log_state.get("progress", 0),
+                )
+                if stream:
+                    yield self._create_stream_chunk(f"错误: {fast_fail_msg}\n")
+                yield self._create_error_response(
+                    fast_fail_msg, status_code=503, retry_after=fast_fail_retry
+                )
+                return
+
         queue_ctx = None
         queue_lease = None
         if queue_manager is not None:
@@ -2598,7 +2709,7 @@ class GenerationHandler:
         ):
             extend_origin = await self._get_video_media_origin(video_media_id)
         image_sha256s: Optional[set[str]] = None
-        if generation_type != "video" and images:
+        if images:
             image_sha256s = {hashlib.sha256(img).hexdigest() for img in images if img}
         for token_attempt in range(MAX_TOKEN_FAILOVER_ATTEMPTS):
             token = None
@@ -2636,17 +2747,29 @@ class GenerationHandler:
                     )
                 token = await self.load_balancer.select_token(**select_kwargs)
             else:
-                token = await self.load_balancer.select_token(
-                    for_video_generation=True,
-                    model=model,
-                    reserve=False,
-                    enforce_concurrency_filter=False,
-                    track_pending=True,
-                    exclude_token_ids=failed_token_ids,
-                    preferred_token_id=extend_origin[0] if extend_origin else None,
-                    skip_quota_exhausted=True,
-                    allow_quota_probe=(token_attempt == 0),
+                video_preferred_tiebreak_id = (
+                    self._find_upload_cache_affinity_token_id(
+                        image_sha256s, exclude_token_ids=failed_token_ids
+                    )
+                    if (image_sha256s and not extend_origin)
+                    else None
                 )
+                video_select_kwargs: Dict[str, Any] = {
+                    "for_video_generation": True,
+                    "model": model,
+                    "reserve": False,
+                    "enforce_concurrency_filter": False,
+                    "track_pending": True,
+                    "exclude_token_ids": failed_token_ids,
+                    "preferred_token_id": extend_origin[0] if extend_origin else None,
+                    "skip_quota_exhausted": True,
+                    "allow_quota_probe": (token_attempt == 0),
+                }
+                if video_preferred_tiebreak_id is not None:
+                    video_select_kwargs["preferred_tiebreak_token_id"] = (
+                        video_preferred_tiebreak_id
+                    )
+                token = await self.load_balancer.select_token(**video_select_kwargs)
             perf_trace["token_select_ms"] = int(
                 (time.time() - token_select_started_at) * 1000
             )
@@ -3156,6 +3279,42 @@ class GenerationHandler:
                             f"{', '.join(failover_summary)}）"
                         )
                 else:
+                    is_auth_failover_err = bool(
+                        token
+                        and (
+                            is_fatal_session_auth_error(e)
+                            or ("rpc=as29s" in str(e or "").lower() and "401" in str(e or ""))
+                        )
+                        and not getattr(e, "submission_uncertain", False)
+                        and not getattr(e, "outcome_unknown", False)
+                        and token_attempt < MAX_TOKEN_FAILOVER_ATTEMPTS - 1
+                    )
+                    if is_auth_failover_err:
+                        quarantined = await self._maybe_quarantine_expired_token(
+                            token, e
+                        )
+                        if not quarantined:
+                            await self.token_manager.record_error(token.id)
+                        failed_token_ids.add(token.id)
+                        failover_reason = "登录态失效(401)"
+                        last_failover_error = error_msg
+                        failover_summary.append(f"#{token.id} {failover_reason}")
+                        perf_trace.setdefault("token_failovers", []).append(
+                            {
+                                "token_id": token.id,
+                                "reason": "auth_expired",
+                                "error": str(e)[:200],
+                            }
+                        )
+                        debug_logger.log_warning(
+                            f"[GENERATION] Token {token.id} {failover_reason}，切换账号重试 "
+                            f"({token_attempt + 2}/{MAX_TOKEN_FAILOVER_ATTEMPTS})"
+                        )
+                        if stream:
+                            yield self._create_stream_chunk(
+                                "当前账号登录态异常，正在切换其他账号重试...\n"
+                            )
+                        continue
                     if (
                         token
                         and (is_proxy_err or is_captcha_queue_err)
@@ -3610,17 +3769,22 @@ class GenerationHandler:
             }
 
     async def _notify_browser_unusual_activity(self, token_id: int, reason: str) -> None:
-        """Trigger surgical origin storage & _GRECAPTCHA cleanup on personal browser captcha on WAF hit."""
-        try:
-            from .browser_captcha_personal import BrowserCaptchaService
-
-            inst = getattr(BrowserCaptchaService, "_instance", None)
-            if inst is not None and hasattr(inst, "handle_unusual_activity_for_token"):
-                await inst.handle_unusual_activity_for_token(token_id, reason=reason)
-        except Exception as exc:
-            debug_logger.log_warning(
-                f"[WAF_RECOVERY] browser cleanup hook failed for token {token_id}: {exc}"
-            )
+        """Trigger surgical origin storage & _GRECAPTCHA cleanup on active browser captcha service(s) on WAF hit."""
+        for module_path in (".browser_captcha", ".browser_captcha_personal"):
+            try:
+                if module_path == ".browser_captcha":
+                    from .browser_captcha import BrowserCaptchaService as ServiceCls
+                else:
+                    from .browser_captcha_personal import (
+                        BrowserCaptchaService as ServiceCls,
+                    )
+                inst = getattr(ServiceCls, "_instance", None)
+                if inst is not None and hasattr(inst, "handle_unusual_activity_for_token"):
+                    await inst.handle_unusual_activity_for_token(token_id, reason=reason)
+            except Exception as exc:
+                debug_logger.log_warning(
+                    f"[WAF_RECOVERY] browser cleanup hook ({module_path}) failed for token {token_id}: {exc}"
+                )
 
     @staticmethod
     def _classify_failure_category(
@@ -3637,19 +3801,37 @@ class GenerationHandler:
         else:
             text = str(response_data or "")
         lower = text.lower()
+        if "generation queue" in lower or "排队超时" in text or "draining" in lower:
+            return "queue_timeout"
         if "per_model_daily_quota" in lower or "daily_quota_reached" in lower or "每日模型限额" in text:
             return "quota_daily"
         if "user_quota_reached" in lower or "配额耗尽" in text:
             return "quota_user"
+        if (
+            "配额/每日限额冷却期" in text
+            or "配额冷却期" in text
+            or "风控冷却期" in text
+        ):
+            return "pool_exhausted"
         if "user_requests_throttled" in lower or "concurrent_limit" in lower or "软限速" in text:
             return "soft_throttle"
         if "unusual_activity" in lower or "触发风控" in text:
             return "risk_waf"
-        if "queue wait timeout" in lower or "打码队列" in text:
+        if "browser captcha queue" in lower or "queue wait timeout" in lower or "打码队列" in text:
             return "captcha_timeout"
-        if "proxy" in lower or "代理连接" in text or "connect tunnel failed" in lower:
+        if "failed to obtain recaptcha" in lower or "recaptcha" in lower or "验证码" in text:
+            return "captcha_error"
+        if "proxy" in lower or "代理连接" in text or "connect tunnel failed" in lower or "curl: (56)" in lower:
             return "proxy_transport"
-        if "identity_recheck" in lower or "unauthorized" in lower or "401" in lower or "at无效" in lower:
+        if (
+            "identity_recheck" in lower
+            or "unauthorized" in lower
+            or "code=401" in lower
+            or "401" in lower
+            or "登录认证失败" in text
+            or "google cookie" in lower
+            or "at无效" in lower
+        ):
             return "auth_expired"
         if status_code == 503:
             return "pool_unavailable"
