@@ -48,6 +48,9 @@ NON_TOKEN_FAULT_MARKERS: Tuple[str, ...] = tuple(
             "public_error_user_quota_reached",
             "public_error_per_model_daily_quota_reached",
             "public_error_daily_quota_reached",
+            "public_error_unsafe_generation",
+            "public_error_prominent_people_filter_failed",
+            "invalid_argument",
             "too much traffic",
             "error_no_slot_available",
             "打码服务资源不足",
@@ -2223,7 +2226,8 @@ class GenerationHandler:
 
         if last_poll_error is not None:
             raise last_poll_error
-        raise TimeoutError(f"Flow video operation timed out after {int(config.video_timeout)}s")
+        effective_timeout = int(round(max_attempts * poll_interval))
+        raise TimeoutError(f"Flow video operation timed out after {effective_timeout}s")
 
     def _normalize_error_message(self, error_message: Any, max_length: int = 1000) -> str:
         """归一化错误文本，避免写入超长内容。"""
@@ -4408,7 +4412,8 @@ class GenerationHandler:
                 if not video_media_id:
                     error_msg = (
                         "视频编辑需要提供源视频的 mediaGenerationId，"
-                        "请在 image_url 中传入 extend://VIDEO_MEDIA_ID 或调用 POST /v1/flow/videos/edit"
+                        "请在 image_url 中传入 edit://VIDEO_MEDIA_ID（或 extend://VIDEO_MEDIA_ID）"
+                        "或调用 POST /v1/flow/videos/edit"
                     )
                     if stream:
                         yield self._create_stream_chunk(f"{error_msg}\n")

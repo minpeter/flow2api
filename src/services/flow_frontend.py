@@ -253,6 +253,29 @@ class FlowFrontendMixin:
         return cls._find_uuid_value(payload, excluded=excluded)
 
     @classmethod
+    def _is_trusted_google_media_host(cls, url: Any) -> bool:
+        if not isinstance(url, str):
+            return False
+        cleaned = url.strip()
+        if not cleaned.startswith("https://"):
+            return False
+        parsed = urlparse(cleaned)
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            return False
+        if re.match(r"^lh\d*\.googleusercontent\.com$", host):
+            return False
+        return (
+            host == "flow.google.com"
+            or host == "flow-content.google"
+            or host.endswith(".flow-content.google")
+            or host == "storage.googleapis.com"
+            or host == "storage.cloud.google.com"
+            or host.endswith(".googleapis.com")
+            or host.endswith(".googleusercontent.com")
+        )
+
+    @classmethod
     def _is_candidate_audio_url(cls, value: Any) -> bool:
         if not isinstance(value, str):
             return False
@@ -260,23 +283,30 @@ class FlowFrontendMixin:
         if not url.startswith("https://"):
             return False
         lowered = url.lower()
-        if lowered.startswith("https://flow.google.com/") and "/audio/" not in lowered:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").strip().lower()
+        path = (parsed.path or "").lower()
+        if not host:
             return False
-        if "/audio/" in lowered:
+        if re.match(r"^lh\d*\.googleusercontent\.com$", host):
+            return False
+        if lowered.startswith("https://flow.google.com/project"):
+            return False
+        if "/image/" in path or "/video/" in path:
+            return False
+        if host == "flow.google.com" and "/audio/" not in path:
+            return False
+        if not cls._is_trusted_google_media_host(url):
+            return False
+        if "/audio/" in path:
             return True
         if any(
-            ext in lowered
+            path.endswith(ext)
             for ext in (".wav", ".mp3", ".ogg", ".opus", ".flac", ".aac", ".m4a")
         ):
             return True
-        if any(
-            host in lowered
-            for host in (
-                "flow-content.google",
-                "storage.googleapis.com",
-                "storage.cloud.google.com",
-                "googleusercontent.com",
-            )
+        if host in {"storage.googleapis.com", "storage.cloud.google.com"} or host.endswith(
+            ".googleusercontent.com"
         ):
             return True
         if any(
@@ -295,14 +325,14 @@ class FlowFrontendMixin:
                 generated_audio = audio.get("generatedAudio")
                 if isinstance(generated_audio, dict):
                     url = str(generated_audio.get("fifeUrl") or "").strip()
-                    if url:
+                    if cls._is_candidate_audio_url(url):
                         return url
                 url = str(audio.get("fifeUrl") or audio.get("url") or "").strip()
-                if url:
+                if cls._is_candidate_audio_url(url):
                     return url
             for key in ("audio_url", "audioUrl", "fifeUrl"):
                 direct = str(payload.get(key) or "").strip()
-                if direct.startswith("https://"):
+                if cls._is_candidate_audio_url(direct):
                     return direct
             if "raw" in payload:
                 nested = cls._extract_frontend_audio_url(payload["raw"])
@@ -310,7 +340,7 @@ class FlowFrontendMixin:
                     return nested
 
         explicit_audio = cls._find_flow_content_url(payload, "audio")
-        if explicit_audio:
+        if explicit_audio and cls._is_candidate_audio_url(explicit_audio):
             return explicit_audio
 
         # Flow as29s _.Ur case 11 audio URL slots: field 11 (idx 10) -> [url_or_none, ...]
@@ -320,17 +350,13 @@ class FlowFrontendMixin:
                     for slot in node[10]:
                         if isinstance(slot, str):
                             candidate = slot.strip()
-                            if candidate.startswith("https://") and not candidate.lower().startswith(
-                                "https://flow.google.com/project"
-                            ):
+                            if cls._is_candidate_audio_url(candidate):
                                 return candidate
                         elif isinstance(slot, list):
                             for inner in slot:
                                 if isinstance(inner, str):
                                     candidate = inner.strip()
-                                    if candidate.startswith("https://") and not candidate.lower().startswith(
-                                        "https://flow.google.com/project"
-                                    ):
+                                    if cls._is_candidate_audio_url(candidate):
                                         return candidate
                 for item in node:
                     found = _scan_ur_audio_slots(item)
@@ -1377,6 +1403,7 @@ class FlowFrontendMixin:
         aspect_ratio: str,
         model_key: str,
         rpc_id: str = "YhhmEf",
+        exclude_video_media_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         records = cls._extract_frontend_video_records(payload, project_id)
         operations: List[Dict[str, Any]] = []
@@ -1400,7 +1427,10 @@ class FlowFrontendMixin:
                 }
             )
         video_url = cls._find_flow_content_url(payload, "video")
-        if video_url:
+        excluded_id = str(exclude_video_media_id or "").strip().lower()
+        if video_url and excluded_id and excluded_id in video_url.lower():
+            video_url = ""
+        if video_url and not operations:
             return {
                 "direct_media": True,
                 "video_url": video_url,

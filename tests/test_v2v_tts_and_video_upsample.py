@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import sys
@@ -555,9 +556,11 @@ class GeminiTtsTests(unittest.IsolatedAsyncioTestCase):
             ("mp3", "audio/mpeg"),
         )
         self.assertEqual(
-            self.client._detect_audio_format(b"\x00\x01\x02", ""),
+            self.client._detect_audio_format(b"\x00\x01\x02", "application/octet-stream"),
             ("wav", "audio/wav"),
         )
+        with self.assertRaises(RuntimeError):
+            self.client._detect_audio_format(b"\x00\x01\x02", "")
 
     async def test_generate_audio_calls_no0p6_as29s_and_downloads_bytes(self):
         proj_id = "55555555-5555-5555-5555-555555555555"
@@ -1059,6 +1062,134 @@ class ScottyUploadAndV2VEditTests(unittest.IsolatedAsyncioTestCase):
                 await self.db.get_video_media_origin(edited_id),
                 (9, "proj-default-9"),
             )
+
+    async def test_security_and_hardening_guards(self):
+        # 1. Path traversal & SSRF & invalid base64 rejected with 400 before token selection
+        flow_client = types.SimpleNamespace(
+            clear_request_fingerprint=MagicMock(),
+            upload_video=AsyncMock(),
+            generate_video_edit=AsyncMock(),
+            generate_audio=AsyncMock(),
+        )
+        load_balancer = types.SimpleNamespace(select_token=AsyncMock())
+        token_manager = types.SimpleNamespace(
+            ensure_valid_token=AsyncMock(),
+            ensure_project_exists=AsyncMock(),
+            persist_rotated_cookies=AsyncMock(),
+        )
+        handler = types.SimpleNamespace(
+            flow_client=flow_client,
+            load_balancer=load_balancer,
+            token_manager=token_manager,
+            file_cache=types.SimpleNamespace(cache_dir=Path(self.tmpdir.name)),
+        )
+        with patch.object(api_routes, "generation_handler", handler):
+            for bad_payload in (
+                {"prompt": "edit", "mediaId": "edit://"},
+                {"prompt": "edit", "video": "not-valid-base64!!!"},
+                {"prompt": "edit", "video": "/tmp/../../../etc/passwd"},
+                {"prompt": "edit", "video": "/tmp//etc/passwd"},
+                {"prompt": "edit", "video": "http://127.0.0.1:8000/secret.mp4"},
+                {"prompt": "edit", "video": "http://169.254.169.254/latest/meta-data/"},
+                {"prompt": "edit", "video": "http://10.0.0.1/internal.mp4"},
+            ):
+                resp = self.http_client.post("/v1/flow/videos/edit", json=bad_payload)
+                self.assertEqual(resp.status_code, 400, msg=f"{bad_payload}: {resp.text}")
+            load_balancer.select_token.assert_not_awaited()
+
+            # 2. Unsupported response_format on /v1/audio/speech -> 400
+            r_fmt = self.http_client.post(
+                "/v1/audio/speech",
+                json={"model": "gemini-tts", "input": "hello", "response_format": "bogus"},
+            )
+            self.assertEqual(r_fmt.status_code, 400)
+
+            # 3. gemini-tts excluded from /v1beta/models and rejected with 400 on streaming chat
+            api_routes._MODEL_CATALOG_CACHE.clear()
+            r_gemini_models = self.http_client.get("/v1beta/models")
+            self.assertEqual(r_gemini_models.status_code, 200)
+            gemini_names = {m["name"] for m in r_gemini_models.json().get("models", [])}
+            self.assertNotIn("models/gemini-tts", gemini_names)
+
+            r_stream_tts = self.http_client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "gemini-tts",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": True,
+                },
+            )
+            self.assertEqual(r_stream_tts.status_code, 400)
+
+        # 4. Audio URL extractor ignores Google avatars & video/image URLs; format detector rejects HTML/PNG
+        dummy_client = FlowClient(proxy_manager=None)
+        avatar_payload = [
+            None, None, None, None, None, None, None, None, None, None,
+            [
+                "https://lh3.googleusercontent.com/a/ACg8ocAvatar",
+                "https://flow.google.com/fx/api/trpc/video/11111111-1111-4111-8111-111111111111",
+                "https://flow-content.google/image/22222222-2222-4222-8222-222222222222",
+                "https://storage.googleapis.com/flow-tts-bucket/out.wav?Signature=abc",
+            ],
+        ]
+        self.assertEqual(
+            dummy_client._extract_frontend_audio_url(avatar_payload),
+            "https://storage.googleapis.com/flow-tts-bucket/out.wav?Signature=abc",
+        )
+        with self.assertRaises(RuntimeError):
+            dummy_client._detect_audio_format(b"<!DOCTYPE html><html>login</html>", "audio/wav")
+        with self.assertRaises(RuntimeError):
+            dummy_client._detect_audio_format(b"\x89PNG\r\n\x1a\nfake", "")
+
+        # 5. _normalize_frontend_video_submission ignores echoed source video URL when operations exist
+        src_uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        op_uuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        echo_payload = [
+            [
+                [op_uuid, "proj-1", "cccccccc-cccc-4ccc-8ccc-cccccccccccc"],
+                f"https://flow.google.com/video/{src_uuid}",
+            ]
+        ]
+        normalized = dummy_client._normalize_frontend_video_submission(
+            echo_payload,
+            project_id="proj-1",
+            aspect_ratio="VIDEO_ASPECT_RATIO_LANDSCAPE",
+            model_key="macaron_cookie_edit",
+            rpc_id="jIps6",
+            exclude_video_media_id=src_uuid,
+        )
+        self.assertNotIn("direct_media", normalized)
+        self.assertEqual(normalized["operations"][0]["name"], op_uuid)
+
+        # 6. ffmpeg timeout kills and reaps subprocess
+        fake_proc = types.SimpleNamespace(
+            returncode=None,
+            communicate=AsyncMock(side_effect=asyncio.TimeoutError()),
+            kill=MagicMock(),
+            wait=AsyncMock(return_value=-9),
+        )
+        with patch.object(api_routes.shutil, "which", return_value="/usr/bin/ffmpeg"), patch.object(
+            api_routes.asyncio, "create_subprocess_exec", new=AsyncMock(return_value=fake_proc)
+        ):
+            out_bytes, out_ct = await api_routes._maybe_transcode_audio_bytes(
+                b"RIFF\x00\x00\x00\x00WAVE", "wav", "audio/wav", "mp3"
+            )
+            self.assertEqual(out_ct, "audio/wav")
+            fake_proc.kill.assert_called_once()
+            fake_proc.wait.assert_awaited_once()
+
+        # 7. Scotty upload URL host check
+        self.assertTrue(
+            dummy_client._is_trusted_scotty_upload_url(
+                "https://flow.google.com/upload/v1/flow/upload/video/p1?upload_id=123"
+            )
+        )
+        self.assertFalse(
+            dummy_client._is_trusted_scotty_upload_url("https://evil.example.com/upload")
+        )
+        self.assertFalse(
+            dummy_client._is_trusted_scotty_upload_url("http://flow.google.com/upload")
+        )
 
 
 if __name__ == "__main__":

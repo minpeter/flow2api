@@ -1,13 +1,17 @@
 """API routes for OpenAI-compatible and Gemini generateContent endpoints."""
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 import asyncio
 import base64
+import binascii
+import ipaddress
 import json
 import mimetypes
 import re
 import shutil
+import socket
 from urllib.parse import urlparse
 
 from curl_cffi.requests import AsyncSession
@@ -147,7 +151,8 @@ def _ensure_model_catalog_cache() -> Dict[str, Any]:
             continue
         description = _build_model_description(model_config)
         openai_catalog.append({"id": model_id, "description": description})
-        gemini_catalog.setdefault(model_id, description)
+        if model_config.get("type") != "audio":
+            gemini_catalog.setdefault(model_id, description)
 
     openai_payload = {
         "object": "list",
@@ -269,11 +274,166 @@ def _build_gemini_model_resource(model_id: str, description: str) -> Dict[str, A
     }
 
 
-def _decode_data_url(data_url: str) -> tuple[str, bytes]:
+MAX_IMAGE_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_VIDEO_UPLOAD_BYTES = 100 * 1024 * 1024
+
+
+def _get_audio_model_error(model_name: Optional[str]) -> Optional[str]:
+    cleaned = str(model_name or "").strip()
+    if not cleaned:
+        return None
+    cfg = MODEL_CONFIG.get(cleaned)
+    if isinstance(cfg, dict) and cfg.get("type") == "audio":
+        return (
+            f"Model '{cleaned}' is an audio/TTS model. "
+            "Use POST /v1/audio/speech instead."
+        )
+    return None
+
+
+def _decode_base64_payload(
+    raw_b64: str,
+    *,
+    max_bytes: Optional[int] = None,
+    label: str = "payload",
+) -> bytes:
+    compact = re.sub(r"\s+", "", str(raw_b64 or ""))
+    if not compact:
+        raise HTTPException(status_code=400, detail=f"Empty base64 {label}")
+    if max_bytes is not None and len(compact) > ((max_bytes * 4) // 3) + 16:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{label.capitalize()} exceeds maximum allowed size of {max_bytes} bytes",
+        )
+    try:
+        decoded = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid base64 {label}: {exc}"
+        ) from exc
+    if not decoded:
+        raise HTTPException(status_code=400, detail=f"Decoded {label} is empty")
+    if max_bytes is not None and len(decoded) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{label.capitalize()} exceeds maximum allowed size of {max_bytes} bytes",
+        )
+    return decoded
+
+
+def _decode_data_url(
+    data_url: str,
+    *,
+    max_bytes: Optional[int] = None,
+) -> tuple[str, bytes]:
     match = DATA_URL_RE.match(data_url)
     if not match:
         raise HTTPException(status_code=400, detail="Invalid data URL")
-    return match.group("mime"), base64.b64decode(match.group("data"))
+    return match.group("mime"), _decode_base64_payload(
+        match.group("data"),
+        max_bytes=max_bytes,
+        label="data URL",
+    )
+
+
+def _is_disallowed_remote_ip(ip_str: str) -> bool:
+    ip = ipaddress.ip_address(ip_str)
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+async def _validate_remote_media_url(url: str) -> None:
+    parsed = urlparse(str(url or "").strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise HTTPException(
+            status_code=400,
+            detail="Media URL must use http:// or https:// with a valid hostname",
+        )
+    host = parsed.hostname.strip().lower()
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(".localhost"):
+        raise HTTPException(
+            status_code=400,
+            detail="Refusing to fetch media from local/private host",
+        )
+    try:
+        if _is_disallowed_remote_ip(host):
+            raise HTTPException(
+                status_code=400,
+                detail="Refusing to fetch media from private or loopback IP",
+            )
+        return
+    except ValueError:
+        pass
+
+    try:
+        addrinfos = await asyncio.to_thread(
+            socket.getaddrinfo,
+            host,
+            parsed.port or (443 if parsed.scheme == "https" else 80),
+            type=socket.SOCK_STREAM,
+        )
+    except OSError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to resolve media host '{host}': {exc}",
+        ) from exc
+    if not addrinfos:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to resolve media host '{host}'",
+        )
+    for info in addrinfos:
+        resolved_ip = info[4][0]
+        if _is_disallowed_remote_ip(resolved_ip):
+            raise HTTPException(
+                status_code=400,
+                detail="Refusing to fetch media from private or loopback network",
+            )
+
+
+async def _read_local_tmp_cache_bytes(
+    url: str,
+    *,
+    max_bytes: Optional[int] = None,
+) -> Optional[bytes]:
+    file_cache = getattr(generation_handler, "file_cache", None)
+    if not file_cache or "/tmp/" not in str(url or ""):
+        return None
+    path = urlparse(url).path
+    if "/tmp/" not in path:
+        return None
+    rel = path.split("/tmp/", 1)[-1]
+    if (
+        not rel
+        or "/" in rel
+        or "\\" in rel
+        or rel in {".", ".."}
+        or Path(rel).name != rel
+    ):
+        raise HTTPException(status_code=400, detail="Invalid cached media path")
+
+    cache_root = Path(file_cache.cache_dir).resolve()
+    candidate = cache_root / rel
+    if candidate.is_symlink():
+        raise HTTPException(status_code=400, detail="Invalid cached media path")
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(cache_root):
+        raise HTTPException(status_code=400, detail="Invalid cached media path")
+    if not resolved.exists() or not resolved.is_file():
+        return None
+    if max_bytes is not None and resolved.stat().st_size > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Cached media exceeds maximum allowed size of {max_bytes} bytes",
+        )
+    data = await asyncio.to_thread(resolved.read_bytes)
+    return data or None
 
 
 def _detect_image_mime_type(image_bytes: bytes, fallback: str = "image/png") -> str:
@@ -293,22 +453,23 @@ def _guess_mime_type(uri: str, fallback: str) -> str:
     return guessed or fallback
 
 
-async def retrieve_image_data(url: str) -> Optional[bytes]:
-    """Read image bytes from local /tmp cache or remote URL."""
+async def retrieve_image_data(
+    url: str,
+    *,
+    max_bytes: Optional[int] = None,
+) -> Optional[bytes]:
+    """Read media bytes from local /tmp cache or a validated remote URL."""
+    cleaned = str(url or "").strip()
+    if "/tmp/" in cleaned:
+        cached = await _read_local_tmp_cache_bytes(cleaned, max_bytes=max_bytes)
+        if cached is not None:
+            return cached
+        if not cleaned.startswith(("http://", "https://")):
+            return None
+
+    await _validate_remote_media_url(cleaned)
+
     file_cache = getattr(generation_handler, "file_cache", None)
-    try:
-        if "/tmp/" in url and file_cache:
-            path = urlparse(url).path
-            filename = path.split("/tmp/")[-1]
-            local_file_path = file_cache.cache_dir / filename
-
-            if local_file_path.exists() and local_file_path.is_file():
-                data = await asyncio.to_thread(local_file_path.read_bytes)
-                if data:
-                    return data
-    except Exception as exc:
-        debug_logger.log_warning(f"[CONTEXT] 本地缓存读取失败: {str(exc)}")
-
     proxy_url = None
     try:
         if file_cache and hasattr(file_cache, "_resolve_download_proxy"):
@@ -319,7 +480,7 @@ async def retrieve_image_data(url: str) -> Optional[bytes]:
     try:
         session = _get_shared_media_session()
         response = await session.get(
-            url,
+            cleaned,
             timeout=60,
             proxies={"http": proxy_url, "https": proxy_url} if proxy_url else None,
             headers={
@@ -330,13 +491,59 @@ async def retrieve_image_data(url: str) -> Optional[bytes]:
                 "Referer": "https://flow.google.com/",
             },
             impersonate="chrome120",
-            verify=False,
+            verify=True,
+            stream=True if max_bytes is not None else False,
         )
-        if response.status_code == 200 and response.content:
-            return response.content
-        debug_logger.log_warning(
-            f"[CONTEXT] 图片下载失败，状态码: {response.status_code}"
-        )
+        if response.status_code != 200:
+            if hasattr(response, "aclose"):
+                await response.aclose()
+            debug_logger.log_warning(
+                f"[CONTEXT] 图片下载失败，状态码: {response.status_code}"
+            )
+            return None
+        if max_bytes is not None:
+            content_length_raw = (getattr(response, "headers", None) or {}).get(
+                "content-length"
+            )
+            if content_length_raw is not None:
+                try:
+                    if int(content_length_raw) > max_bytes:
+                        if hasattr(response, "aclose"):
+                            await response.aclose()
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Remote media exceeds maximum allowed size of {max_bytes} bytes",
+                        )
+                except ValueError:
+                    pass
+            if hasattr(response, "aiter_content"):
+                chunks: List[bytes] = []
+                total = 0
+                try:
+                    async for chunk in response.aiter_content():
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise HTTPException(
+                                status_code=413,
+                                detail=f"Remote media exceeds maximum allowed size of {max_bytes} bytes",
+                            )
+                        chunks.append(bytes(chunk))
+                finally:
+                    if hasattr(response, "aclose"):
+                        await response.aclose()
+                data = b"".join(chunks)
+                return data or None
+        data = bytes(getattr(response, "content", b"") or b"")
+        if max_bytes is not None and len(data) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Remote media exceeds maximum allowed size of {max_bytes} bytes",
+            )
+        return data or None
+    except HTTPException:
+        raise
     except Exception as exc:
         debug_logger.log_error(f"[CONTEXT] 图片下载异常: {str(exc)}")
 
@@ -348,11 +555,11 @@ async def _load_image_bytes_from_uri(uri: str) -> bytes:
         raise HTTPException(status_code=400, detail="Image URI cannot be empty")
 
     if uri.startswith("data:image"):
-        _, image_bytes = _decode_data_url(uri)
+        _, image_bytes = _decode_data_url(uri, max_bytes=MAX_IMAGE_UPLOAD_BYTES)
         return image_bytes
 
     if uri.startswith("http://") or uri.startswith("https://") or "/tmp/" in uri:
-        image_bytes = await retrieve_image_data(uri)
+        image_bytes = await retrieve_image_data(uri, max_bytes=MAX_IMAGE_UPLOAD_BYTES)
         if image_bytes:
             return image_bytes
         raise HTTPException(status_code=400, detail=f"Failed to load image from {uri}")
@@ -1152,6 +1359,12 @@ async def create_chat_completion(
                     }
                 },
             )
+        audio_msg = (
+            _get_audio_model_error(normalized.model)
+            or _get_audio_model_error(request.model)
+        )
+        if audio_msg:
+            raise HTTPException(status_code=400, detail=audio_msg)
         if not normalized.prompt and not _allow_empty_prompt(normalized):
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
@@ -1208,6 +1421,12 @@ async def generate_content(
                 status_code=410,
                 content=_build_gemini_error_payload(410, deprecated_msg),
             )
+        audio_msg = (
+            _get_audio_model_error(normalized.model)
+            or _get_audio_model_error(model)
+        )
+        if audio_msg:
+            raise HTTPException(status_code=400, detail=audio_msg)
         if not normalized.prompt and not _allow_empty_prompt(normalized):
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
@@ -1267,6 +1486,12 @@ async def stream_generate_content(
                 status_code=410,
                 content=_build_gemini_error_payload(410, deprecated_msg),
             )
+        audio_msg = (
+            _get_audio_model_error(normalized.model)
+            or _get_audio_model_error(model)
+        )
+        if audio_msg:
+            raise HTTPException(status_code=400, detail=audio_msg)
         if not normalized.prompt and not _allow_empty_prompt(normalized):
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
@@ -1391,7 +1616,9 @@ async def _load_flow_tool_video_bytes(video_str: str) -> tuple[bytes, str, str]:
     if not cleaned:
         raise HTTPException(status_code=400, detail="video cannot be empty")
     if cleaned.startswith("data:"):
-        mime_type, video_bytes = _decode_data_url(cleaned)
+        mime_type, video_bytes = _decode_data_url(
+            cleaned, max_bytes=MAX_VIDEO_UPLOAD_BYTES
+        )
         ext = mimetypes.guess_extension(mime_type or "video/mp4") or ".mp4"
         return video_bytes, mime_type or "video/mp4", f"input{ext}"
     if (
@@ -1399,7 +1626,9 @@ async def _load_flow_tool_video_bytes(video_str: str) -> tuple[bytes, str, str]:
         or cleaned.startswith("https://")
         or "/tmp/" in cleaned
     ):
-        video_bytes = await retrieve_image_data(cleaned)
+        video_bytes = await retrieve_image_data(
+            cleaned, max_bytes=MAX_VIDEO_UPLOAD_BYTES
+        )
         if not video_bytes:
             raise HTTPException(
                 status_code=400, detail=f"Failed to load video from {cleaned}"
@@ -1410,14 +1639,9 @@ async def _load_flow_tool_video_bytes(video_str: str) -> tuple[bytes, str, str]:
             ext = mimetypes.guess_extension(mime_type) or ".mp4"
             path_name = f"{path_name}{ext}"
         return video_bytes, mime_type, path_name
-    try:
-        video_bytes = base64.b64decode(cleaned)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=400, detail=f"Invalid video payload: {exc}"
-        ) from exc
-    if not video_bytes:
-        raise HTTPException(status_code=400, detail="Decoded video payload is empty")
+    video_bytes = _decode_base64_payload(
+        cleaned, max_bytes=MAX_VIDEO_UPLOAD_BYTES, label="video payload"
+    )
     return video_bytes, "video/mp4", "input.mp4"
 
 
@@ -1434,6 +1658,7 @@ async def _maybe_transcode_audio_bytes(
     if not ffmpeg_bin:
         return audio_bytes, native_content_type
     ffmpeg_args, target_mime = AUDIO_TRANSCODE_FORMATS[target]
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             ffmpeg_bin,
@@ -1459,12 +1684,23 @@ async def _maybe_transcode_audio_bytes(
         debug_logger.log_warning(
             f"[TTS] ffmpeg transcode {native_format}->{target} error: {exc}"
         )
+    finally:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
     return audio_bytes, native_content_type
 
 
 async def _select_flow_video_tool_context(
     *,
     source_media_id: Optional[str] = None,
+    model: Optional[str] = None,
 ):
     handler = _ensure_generation_handler()
     origin = (
@@ -1473,19 +1709,23 @@ async def _select_flow_video_tool_context(
         else None
     )
     preferred_token_id = origin[0] if origin else None
-    token = await handler.load_balancer.select_token(
-        for_video_generation=True,
-        preferred_token_id=preferred_token_id,
-        reserve=False,
-        enforce_concurrency_filter=False,
-        track_pending=False,
-    )
+    select_kwargs: Dict[str, Any] = {
+        "for_video_generation": True,
+        "preferred_token_id": preferred_token_id,
+        "reserve": False,
+        "enforce_concurrency_filter": False,
+        "track_pending": False,
+    }
+    if model:
+        select_kwargs["model"] = model
+    token = await handler.load_balancer.select_token(**select_kwargs)
     if not token:
         reason = None
         if hasattr(handler.load_balancer, "get_unavailable_reason"):
-            reason = await handler.load_balancer.get_unavailable_reason(
-                for_video_generation=True,
-            )
+            reason_kwargs: Dict[str, Any] = {"for_video_generation": True}
+            if model:
+                reason_kwargs["model"] = model
+            reason = await handler.load_balancer.get_unavailable_reason(**reason_kwargs)
         raise HTTPException(
             status_code=503,
             detail=reason or "No available video-enabled Flow token",
@@ -1518,10 +1758,9 @@ async def _load_flow_tool_image_bytes(image_str: str) -> bytes:
         or "/tmp/" in cleaned
     ):
         return await _load_image_bytes_from_uri(cleaned)
-    try:
-        return base64.b64decode(cleaned)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid image payload: {exc}") from exc
+    return _decode_base64_payload(
+        cleaned, max_bytes=MAX_IMAGE_UPLOAD_BYTES, label="image payload"
+    )
 
 
 def _normalize_tool_aspect_ratio(aspect_ratio: Optional[str]) -> Optional[str]:
@@ -1625,9 +1864,12 @@ def _raise_flow_image_tool_error(exc: Exception) -> None:
         raise HTTPException(status_code=422, detail=msg) from exc
     if "INVALID_ARGUMENT" in upper or FLOW_RPC_INVALID_ARGUMENT_CODE_RE.search(msg):
         raise HTTPException(status_code=400, detail=msg) from exc
+    if "UNAUTHENTICATED" in upper or "HTTP 401" in upper:
+        raise HTTPException(status_code=401, detail=msg) from exc
     if (
         "PERMISSION_DENIED" in upper
         or "MODEL_ACCESS_DENIED" in upper
+        or "HTTP 403" in upper
         or FLOW_RPC_PERMISSION_DENIED_CODE_RE.search(msg)
     ):
         raise HTTPException(status_code=403, detail=msg) from exc
@@ -1856,7 +2098,10 @@ async def flow_upsample_video(
 
     handler, token, project_id = await _select_flow_video_tool_context(
         source_media_id=source_media_id,
+        model=model_key,
     )
+    if hasattr(handler.flow_client, "clear_request_fingerprint"):
+        handler.flow_client.clear_request_fingerprint()
     try:
         if hasattr(handler, "_refresh_token_credentials_snapshot"):
             await handler._refresh_token_credentials_snapshot(token)
@@ -1883,6 +2128,12 @@ async def flow_upsample_video(
         raise
     except Exception as exc:
         _raise_flow_image_tool_error(exc)
+    finally:
+        if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
+            try:
+                await handler.token_manager.persist_rotated_cookies(token)
+            except Exception:
+                pass
 
     return {
         "mediaId": completed["media_id"],
@@ -1904,7 +2155,8 @@ async def flow_edit_video(
     prompt = str(request.prompt or "").strip()
     if not prompt:
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
-    if not str(request.mediaId or "").strip() and not str(request.video or "").strip():
+    source_media_id = _normalize_flow_video_media_id(request.mediaId)
+    if not source_media_id and not str(request.video or "").strip():
         raise HTTPException(
             status_code=400,
             detail="Either mediaId or video must be provided",
@@ -1962,16 +2214,24 @@ async def flow_edit_video(
         )
 
     aspect_ratio = _normalize_flow_video_aspect_ratio(request.aspectRatio)
-    source_media_id = _normalize_flow_video_media_id(request.mediaId)
+
+    # Validate & decode media inputs up front before touching Flow tokens.
+    video_upload_payload: Optional[tuple[bytes, str, str]] = None
+    if not source_media_id and request.video:
+        video_upload_payload = await _load_flow_tool_video_bytes(request.video)
+    image_upload_payloads: List[bytes] = []
+    for image_item in raw_images:
+        image_upload_payloads.append(await _load_flow_tool_image_bytes(image_item))
 
     handler, token, project_id = await _select_flow_video_tool_context(
         source_media_id=source_media_id or None,
+        model=model_key,
     )
+    if hasattr(handler.flow_client, "clear_request_fingerprint"):
+        handler.flow_client.clear_request_fingerprint()
     try:
-        if not source_media_id and request.video:
-            video_bytes, mime_type, filename = await _load_flow_tool_video_bytes(
-                request.video
-            )
+        if video_upload_payload is not None:
+            video_bytes, mime_type, filename = video_upload_payload
             if hasattr(handler, "_refresh_token_credentials_snapshot"):
                 await handler._refresh_token_credentials_snapshot(token)
             source_media_id = await handler.flow_client.upload_video(
@@ -1993,14 +2253,13 @@ async def flow_edit_video(
                 )
 
         reference_media_ids = list(raw_ref_ids)
-        if raw_images:
+        if image_upload_payloads:
             upload_aspect = (
                 "IMAGE_ASPECT_RATIO_PORTRAIT"
                 if aspect_ratio == "VIDEO_ASPECT_RATIO_PORTRAIT"
                 else "IMAGE_ASPECT_RATIO_LANDSCAPE"
             )
-            for image_item in raw_images:
-                image_bytes = await _load_flow_tool_image_bytes(image_item)
+            for image_bytes in image_upload_payloads:
                 uploaded_ref_id = await handler.flow_client.upload_image(
                     token.at,
                     image_bytes,
@@ -2041,6 +2300,12 @@ async def flow_edit_video(
         raise
     except Exception as exc:
         _raise_flow_image_tool_error(exc)
+    finally:
+        if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
+            try:
+                await handler.token_manager.persist_rotated_cookies(token)
+            except Exception:
+                pass
 
     return {
         "mediaId": completed["media_id"],
@@ -2071,12 +2336,21 @@ async def create_audio_speech(
             detail=f"Unsupported TTS model: {request.model}",
         )
 
+    requested_format = str(request.response_format or "wav").strip().lower()
+    if requested_format not in AUDIO_TRANSCODE_FORMATS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported audio response_format: {request.response_format}",
+        )
+
     handler = _ensure_generation_handler()
     failed_token_ids: set[int] = set()
     last_error: Optional[Exception] = None
     result: Optional[Dict[str, Any]] = None
 
     for _ in range(MAX_TOKEN_FAILOVER_ATTEMPTS):
+        if hasattr(handler.flow_client, "clear_request_fingerprint"):
+            handler.flow_client.clear_request_fingerprint()
         select_kwargs: Dict[str, Any] = {
             "for_image_generation": True,
             "reserve": False,
@@ -2142,6 +2416,14 @@ async def create_audio_speech(
                 failed_token_ids.add(token.id)
                 continue
             _raise_flow_image_tool_error(exc)
+        finally:
+            if token is not None and hasattr(
+                handler.token_manager, "persist_rotated_cookies"
+            ):
+                try:
+                    await handler.token_manager.persist_rotated_cookies(token)
+                except Exception:
+                    pass
 
     if result is None:
         if last_error is not None:
@@ -2154,7 +2436,7 @@ async def create_audio_speech(
         result["audio_bytes"],
         native_format,
         native_ct,
-        request.response_format,
+        requested_format,
     )
     return Response(
         content=audio_bytes,
