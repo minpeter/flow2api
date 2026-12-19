@@ -59,6 +59,7 @@ proxy_manager: ProxyManager = None
 db: Database = None
 concurrency_manager: Optional[ConcurrencyManager] = None
 load_balancer: Optional[Any] = None
+generation_handler: Optional[Any] = None
 captcha_runtime_prepare_tasks: Dict[str, asyncio.Task] = {}
 
 # Store active admin session tokens (in production, use Redis or database)
@@ -715,6 +716,12 @@ def set_load_balancer(lb: Any):
     """Set load balancer instance for quota telemetry & cooldown management."""
     global load_balancer
     load_balancer = lb
+
+
+def set_generation_handler(handler: Any):
+    """Set generation handler instance for single-token quota probes."""
+    global generation_handler
+    generation_handler = handler
 
 
 def set_dependencies(
@@ -1829,6 +1836,18 @@ async def clear_token_cooldown(
     elif db is not None and hasattr(db, "delete_token_quota_cooldown"):
         await db.delete_token_quota_cooldown(token_id)
     return {"success": True, "message": "已清除账号冷却状态"}
+
+
+@router.post("/api/tokens/{token_id}/probe-quota")
+async def probe_token_quota(
+    token_id: int,
+    model: Optional[str] = None,
+    token: str = Depends(verify_admin_token),
+):
+    """Run a single lightweight 1K probe on one token to test live quota recovery."""
+    if generation_handler is None or not hasattr(generation_handler, "probe_token_quota"):
+        raise HTTPException(status_code=503, detail="Generation handler unavailable")
+    return await generation_handler.probe_token_quota(token_id, model=model)
 
 
 @router.get("/api/logs")

@@ -3467,6 +3467,156 @@ class GenerationHandler:
                         )
         return float(QUOTA_COOLDOWN_SECONDS)
 
+    async def probe_token_quota(
+        self,
+        token_id: int,
+        model: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run a single lightweight 1K generation probe on one specific token to verify quota recovery."""
+        family_defaults = {
+            "nano-banana-3": "gemini-3.1-flash-image-thinking-low-square",
+            "nano-banana-2.1": "gemini-3.1-flash-image-square",
+            "nano-banana-2-lite": "gemini-3.1-flash-lite-image-square",
+            "nano-banana-pro": "gemini-3.0-pro-image-square",
+        }
+        requested = str(model or "nano-banana-3").strip()
+        if requested in MODEL_CONFIG:
+            model_key = requested
+        else:
+            norm_fam = normalize_quota_model_family(requested) or requested
+            model_key = family_defaults.get(
+                norm_fam, "gemini-3.1-flash-image-thinking-low-square"
+            )
+        model_config = MODEL_CONFIG.get(model_key)
+        if not model_config or model_config.get("type") != "image":
+            return {
+                "success": False,
+                "recovered": False,
+                "error": f"Unsupported probe model: {requested}",
+            }
+
+        db = getattr(self.token_manager, "db", None)
+        if db is None:
+            return {"success": False, "recovered": False, "error": "Database unavailable"}
+        token = await db.get_token(token_id)
+        if not token:
+            return {"success": False, "recovered": False, "error": f"Token #{token_id} not found"}
+
+        token = await self.token_manager.ensure_valid_token(token)
+        project_id = await self.token_manager.ensure_project_exists(token.id)
+        family = normalize_quota_model_family(model_key) or model_key
+
+        extra_gen_kwargs: Dict[str, Any] = {}
+        thinking_level = model_config.get("thinking_level")
+        if thinking_level:
+            extra_gen_kwargs["thinking_level"] = thinking_level
+
+        started = time.monotonic()
+        try:
+            result, _, _ = await self.flow_client.generate_image(
+                at=token.at,
+                project_id=project_id,
+                prompt="a minimalist white ceramic sphere on a clean desk, soft studio lighting",
+                model_name=model_config["model_name"],
+                aspect_ratio=model_config["aspect_ratio"],
+                image_inputs=None,
+                token_id=token.id,
+                token_image_concurrency=token.image_concurrency,
+                google_cookies=getattr(token, "google_cookies", None),
+                **extra_gen_kwargs,
+            )
+            elapsed_ms = int(round((time.monotonic() - started) * 1000))
+            cleared = False
+            if self.load_balancer is not None:
+                cleared = self.load_balancer.record_generation_success(
+                    token.id, scope="image", model=model_key
+                )
+            media_meta = classify_request_media_type(
+                operation="generate_image", model=model_key
+            )
+            if hasattr(db, "record_quota_usage_event"):
+                await db.record_quota_usage_event(
+                    token.id,
+                    "image",
+                    model_key,
+                    image_type=media_meta.get("image_type"),
+                    resolution=media_meta.get("resolution"),
+                )
+            if cleared and hasattr(self, "_record_quota_telemetry_event"):
+                await self._record_quota_telemetry_event(
+                    token,
+                    "image",
+                    model_key,
+                    "recovered",
+                    credits=getattr(token, "credits", None),
+                    detail="manual quota probe succeeded",
+                )
+            return {
+                "success": True,
+                "recovered": True,
+                "quota_exhausted": False,
+                "token_id": token.id,
+                "email": token.email,
+                "model": model_key,
+                "model_family": family,
+                "cooldown_cleared": bool(cleared),
+                "elapsed_ms": elapsed_ms,
+                "has_result": bool(result),
+            }
+        except Exception as exc:
+            elapsed_ms = int(round((time.monotonic() - started) * 1000))
+            err_text = str(exc)
+            is_quota = self._is_quota_exhausted_error(exc)
+            is_risk = self._is_unusual_activity_error(exc)
+            is_soft = self._is_soft_throttle_error(exc)
+            cooldown_seconds = 0
+            if is_quota:
+                err_lower = err_text.lower()
+                is_per_model_daily = "per_model_daily_quota_reached" in err_lower
+                is_daily_model_quota = (
+                    is_per_model_daily or "daily_quota_reached" in err_lower
+                )
+                cooldown_seconds = int(
+                    await self._compute_smart_quota_cooldown_seconds(
+                        token.id,
+                        "image",
+                        model_key,
+                        exc,
+                        is_daily_model_quota=is_daily_model_quota,
+                        tier=getattr(token, "user_paygate_tier", None),
+                    )
+                )
+                if self.load_balancer is not None:
+                    self.load_balancer.mark_quota_cooldown(
+                        token.id,
+                        "image",
+                        seconds=cooldown_seconds,
+                        model=model_key if is_daily_model_quota else None,
+                    )
+                if hasattr(self, "_record_quota_telemetry_event"):
+                    await self._record_quota_telemetry_event(
+                        token,
+                        "image",
+                        model_key,
+                        "per_model_daily_quota" if is_per_model_daily else "daily_quota",
+                        credits=getattr(token, "credits", None),
+                        detail=f"probe: {err_text[:200]}",
+                    )
+            return {
+                "success": True,
+                "recovered": False,
+                "quota_exhausted": bool(is_quota),
+                "risk_hit": bool(is_risk),
+                "soft_throttle": bool(is_soft),
+                "token_id": token.id,
+                "email": token.email,
+                "model": model_key,
+                "model_family": family,
+                "cooldown_seconds": cooldown_seconds,
+                "elapsed_ms": elapsed_ms,
+                "error": err_text[:300],
+            }
+
     async def _notify_browser_unusual_activity(self, token_id: int, reason: str) -> None:
         """Trigger surgical origin storage & _GRECAPTCHA cleanup on personal browser captcha on WAF hit."""
         try:

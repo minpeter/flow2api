@@ -308,6 +308,7 @@ generation_handler.egress_failover_manager = egress_failover_manager
 generation_handler.model_catalog_sync = model_catalog_sync_manager
 admin.set_dependencies(token_manager, proxy_manager, db, concurrency_manager)
 admin.set_load_balancer(load_balancer)
+admin.set_generation_handler(generation_handler)
 admin.set_egress_failover_manager(egress_failover_manager)
 admin.set_model_catalog_sync_manager(model_catalog_sync_manager)
 admin.set_generation_queue_manager(generation_queue)
