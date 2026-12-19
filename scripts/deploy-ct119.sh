@@ -178,9 +178,9 @@ fi
 ADMIN_TOKEN="${FLOW2API_ADMIN_TOKEN:-}"
 if [[ -z "$ADMIN_TOKEN" ]]; then
   ADMIN_TOKEN="$(
-    curl -sS -X POST "${API_BASE}/api/login" \
+    (curl -sS -X POST "${API_BASE}/api/login" \
       -H 'Content-Type: application/json' \
-      -d '{"username":"admin","password":""}' 2>/dev/null \
+      -d '{"username":"admin","password":""}' 2>/dev/null || true) \
     | "$PYTHON_BIN" -c '
 import json, sys
 try:
@@ -255,7 +255,11 @@ if [[ "$DRAIN_ACTIVE" -eq 1 ]]; then
   START_TS="$(date +%s)"
   LAST_LOG=""
   while true; do
-    STATUS_JSON="$(curl -sS "${auth_headers[@]}" "${API_BASE}/api/queue/status")"
+    STATUS_JSON="$(curl -sS "${auth_headers[@]}" "${API_BASE}/api/queue/status" 2>/dev/null || true)"
+    if [[ -z "$STATUS_JSON" ]]; then
+      sleep 1
+      continue
+    fi
     PARSED="$("$PYTHON_BIN" -c '
 import json, sys
 d = json.loads(sys.argv[1])
@@ -309,9 +313,9 @@ while true; do
   if systemctl is-active --quiet "$SERVICE_NAME"; then
     if [[ -z "${FLOW2API_ADMIN_TOKEN:-}" ]]; then
       POST_TOKEN="$(
-        curl -sS -X POST "${API_BASE}/api/login" \
+        (curl -sS -X POST "${API_BASE}/api/login" \
           -H 'Content-Type: application/json' \
-          -d '{"username":"admin","password":""}' 2>/dev/null \
+          -d '{"username":"admin","password":""}' 2>/dev/null || true) \
         | "$PYTHON_BIN" -c '
 import json, sys
 try:
