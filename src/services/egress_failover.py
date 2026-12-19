@@ -66,9 +66,67 @@ class EgressFailoverManager:
         self._consecutive_failures: Dict[int, int] = {}
         self._consecutive_risk_rejections: Dict[int, int] = {}
         self._last_risk_rotation_mono: Dict[int, float] = {}
+        # Per-egress-slot circuit breaker: policy -> {"level": int, "open_until": float, "reason": str}
+        self._slot_breaker: Dict[str, Dict[str, Any]] = {}
         self._last_check_at: Dict[int, str] = {}
         self._last_status: Dict[int, str] = {}
         self._last_failover: Dict[int, Dict[str, Any]] = {}
+
+    def is_slot_breaker_open(self, policy: str) -> bool:
+        entry = self._slot_breaker.get(str(policy or "").strip())
+        if not entry:
+            return False
+        if time.monotonic() >= float(entry.get("open_until") or 0.0):
+            return False
+        return True
+
+    def trip_slot_breaker(self, policy: str, reason: str) -> float:
+        """Open/escalate per-slot exponential circuit breaker (2m -> 4m -> 8m -> 16m -> 30m)."""
+        key = str(policy or "").strip()
+        if not key:
+            return 0.0
+        now = time.monotonic()
+        prev = self._slot_breaker.get(key) or {}
+        prev_level = int(prev.get("level") or 0)
+        # If previous breaker expired over 30m ago, start fresh at level 1
+        prev_open_until = float(prev.get("open_until") or 0.0)
+        if prev_open_until > 0 and (now - prev_open_until) > 1800:
+            prev_level = 0
+        level = min(5, prev_level + 1)
+        cooldown_s = min(1800.0, 120.0 * (2 ** (level - 1)))
+        self._slot_breaker[key] = {
+            "level": level,
+            "open_until": now + cooldown_s,
+            "tripped_at": datetime.now(timezone.utc).isoformat(),
+            "reason": str(reason or "")[:180],
+        }
+        debug_logger.log_warning(
+            f"[EGRESS_BREAKER] Slot {key} circuit breaker OPEN level={level} "
+            f"for {int(cooldown_s)}s (reason={str(reason)[:140]})"
+        )
+        return cooldown_s
+
+    def reset_slot_breaker(self, policy: str) -> None:
+        key = str(policy or "").strip()
+        if key:
+            self._slot_breaker.pop(key, None)
+
+    def get_open_slot_breakers(self) -> List[Dict[str, Any]]:
+        now = time.monotonic()
+        active: List[Dict[str, Any]] = []
+        for policy, entry in sorted(self._slot_breaker.items()):
+            rem = float(entry.get("open_until") or 0.0) - now
+            if rem > 0:
+                active.append(
+                    {
+                        "policy": policy,
+                        "level": int(entry.get("level") or 1),
+                        "remaining_seconds": int(rem),
+                        "tripped_at": entry.get("tripped_at"),
+                        "reason": entry.get("reason") or "",
+                    }
+                )
+        return active
 
     def _load_config(self) -> Dict[str, Any]:
         if not self.config_path.exists():
@@ -150,6 +208,12 @@ class EgressFailoverManager:
                 continue
             if candidate.startswith("slot=") and candidate in other_in_use:
                 continue
+            if self.is_slot_breaker_open(candidate):
+                debug_logger.log_info(
+                    f"[EGRESS_FAILOVER] Skipping candidate {candidate} for token {token.id}: "
+                    f"slot risk circuit breaker is OPEN"
+                )
+                continue
             cand_url = self._build_proxy_url(candidate, cfg)
             ok, err = await self.probe_proxy(
                 cand_url, probe_url=probe_url, timeout=probe_timeout
@@ -226,9 +290,15 @@ class EgressFailoverManager:
             return None
         return await self._handle_failure(token, cfg, reason)
 
-    def record_generation_success(self, token_id: int) -> None:
-        """Reset consecutive risk-rejection streak once a generation succeeds on this egress."""
+    def record_generation_success(
+        self, token_id: int, *, proxy_url: Optional[str] = None
+    ) -> None:
+        """Reset consecutive risk-rejection streak and close egress slot breaker on clean success."""
         self._consecutive_risk_rejections[token_id] = 0
+        if proxy_url:
+            policy = extract_proxy_policy(proxy_url)
+            if policy:
+                self.reset_slot_breaker(policy)
 
     async def record_risk_rejection(self, token_id: int, reason: str) -> Optional[str]:
         """Rotate to a clean same-region egress slot after repeated risk/TOO_MUCH_TRAFFIC rejections."""
@@ -243,6 +313,10 @@ class EgressFailoverManager:
                 return None
             count = self._consecutive_risk_rejections.get(token_id, 0) + 1
             self._consecutive_risk_rejections[token_id] = count
+            current_policy = extract_proxy_policy(getattr(fresh, "proxy_url", None))
+            is_too_much_traffic = "too_much_traffic" in str(reason or "").lower()
+            if current_policy and (count >= threshold or is_too_much_traffic):
+                self.trip_slot_breaker(current_policy, reason)
             if count < threshold:
                 return None
             now_mono = time.monotonic()
@@ -337,5 +411,6 @@ class EgressFailoverManager:
             "enabled": bool(cfg.get("enabled")),
             "check_interval_seconds": int(cfg.get("check_interval_seconds") or 120),
             "failure_threshold": int(cfg.get("failure_threshold") or 3),
+            "open_slot_breakers": self.get_open_slot_breakers(),
             "tokens": items,
         }

@@ -15,6 +15,7 @@ from ..core.logger import debug_logger
 from .browser_cookie_utils import (
     cookie_pairs_for_url,
     detect_dbsc_bound_session_cookies,
+    is_ephemeral_recaptcha_cookie,
     normalize_cookie_storage_text,
     parse_browser_cookie_payload,
     validate_flow_cookie_storage,
@@ -114,6 +115,8 @@ def _export_cookie_jar(jar: CookieJar, original: str) -> str:
     jar.clear_expired_cookies()
     items = []
     for cookie in jar:
+        if is_ephemeral_recaptcha_cookie(cookie.name):
+            continue
         original_item = original_attributes.get(
             (cookie.name, cookie.domain.lstrip(".").lower(), cookie.path), {}
         )

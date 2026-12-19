@@ -18,7 +18,13 @@ from .account_tiers import (
     get_paygate_tier_rank,
 )
 from .config import DEFAULT_YESCAPTCHA_TASK_TYPE, normalize_yescaptcha_task_type
-from .quota_models import normalize_quota_model_family
+from .quota_models import (
+    classify_request_media_type,
+    compute_chaining_24h_window,
+    extract_model_resolution,
+    get_official_daily_cap,
+    normalize_quota_model_family,
+)
 from .models import (
     Token,
     TokenStats,
@@ -1231,9 +1237,19 @@ class Database:
                     token_id INTEGER NOT NULL,
                     scope TEXT NOT NULL,
                     model TEXT NOT NULL,
-                    model_family TEXT NOT NULL
+                    model_family TEXT NOT NULL,
+                    image_type TEXT NOT NULL DEFAULT '',
+                    resolution TEXT NOT NULL DEFAULT ''
                 )
             """)
+            if not await self._column_exists(db, "quota_usage_events", "image_type"):
+                await db.execute(
+                    "ALTER TABLE quota_usage_events ADD COLUMN image_type TEXT NOT NULL DEFAULT ''"
+                )
+            if not await self._column_exists(db, "quota_usage_events", "resolution"):
+                await db.execute(
+                    "ALTER TABLE quota_usage_events ADD COLUMN resolution TEXT NOT NULL DEFAULT ''"
+                )
 
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS quota_events (
@@ -1377,9 +1393,74 @@ class Database:
                 await db.execute(
                     "ALTER TABLE request_logs ADD COLUMN updated_at TIMESTAMP"
                 )
+            if not await self._column_exists(db, "request_logs", "model_name"):
+                await db.execute(
+                    "ALTER TABLE request_logs ADD COLUMN model_name TEXT DEFAULT ''"
+                )
+            if not await self._column_exists(db, "request_logs", "image_type"):
+                await db.execute(
+                    "ALTER TABLE request_logs ADD COLUMN image_type TEXT DEFAULT ''"
+                )
+            if not await self._column_exists(db, "request_logs", "quota_scope"):
+                await db.execute(
+                    "ALTER TABLE request_logs ADD COLUMN quota_scope TEXT DEFAULT ''"
+                )
+            if not await self._column_exists(db, "request_logs", "failure_category"):
+                await db.execute(
+                    "ALTER TABLE request_logs ADD COLUMN failure_category TEXT DEFAULT ''"
+                )
             await db.execute(
                 "UPDATE request_logs SET updated_at = created_at WHERE updated_at IS NULL"
             )
+            # Backfill structured media/model metadata on legacy rows missing image_type/model_name
+            cur = await db.execute(
+                """
+                SELECT id, operation, request_body, response_body, status_code
+                FROM request_logs
+                WHERE (model_name IS NULL OR model_name = '')
+                  AND (image_type IS NULL OR image_type = '')
+                  AND request_body IS NOT NULL AND request_body != ''
+                ORDER BY id DESC
+                LIMIT 5000
+                """
+            )
+            legacy_rows = await cur.fetchall()
+            if legacy_rows:
+                updates = []
+                for row_id, op, req_body, resp_body, code in legacy_rows:
+                    meta = classify_request_media_type(op, request_body=req_body)
+                    fail_cat = ""
+                    if code is not None and int(code) >= 400 and resp_body:
+                        resp_l = str(resp_body).lower()
+                        if "per_model_daily_quota" in resp_l or "daily_quota_reached" in resp_l:
+                            fail_cat = "quota_daily"
+                        elif "user_quota_reached" in resp_l:
+                            fail_cat = "quota_user"
+                        elif "user_requests_throttled" in resp_l or "concurrent_limit" in resp_l:
+                            fail_cat = "soft_throttle"
+                        elif "unusual_activity" in resp_l:
+                            fail_cat = "risk_waf"
+                        elif int(code) == 499:
+                            fail_cat = "client_cancelled"
+                    if meta["model_name"] or meta["image_type"] or fail_cat:
+                        updates.append(
+                            (
+                                meta["model_name"],
+                                meta["image_type"],
+                                meta["quota_scope"],
+                                fail_cat,
+                                int(row_id),
+                            )
+                        )
+                if updates:
+                    await db.executemany(
+                        """
+                        UPDATE request_logs
+                        SET model_name = ?, image_type = ?, quota_scope = ?, failure_category = ?
+                        WHERE id = ?
+                        """,
+                        updates,
+                    )
         except Exception as e:
             print(f"?? request_logs?????: {e}")
             # Continue even if migration fails
@@ -2077,20 +2158,39 @@ class Database:
         scope_key: str,
         expires_at: float,
         credits: Optional[int] = None,
+        *,
+        preserve_active: bool = False,
     ) -> None:
         now = time.time()
         async with self._connect(write=True) as db:
-            await db.execute(
-                """
-                INSERT INTO token_quota_cooldowns (token_id, scope_key, expires_at, credits, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(token_id, scope_key) DO UPDATE SET
-                    expires_at = excluded.expires_at,
-                    credits = excluded.credits,
-                    updated_at = excluded.updated_at
-                """,
-                (int(token_id), str(scope_key), float(expires_at), credits, now),
-            )
+            if preserve_active:
+                await db.execute(
+                    """
+                    INSERT INTO token_quota_cooldowns (token_id, scope_key, expires_at, credits, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(token_id, scope_key) DO UPDATE SET
+                        expires_at = CASE
+                            WHEN token_quota_cooldowns.expires_at <= ? THEN excluded.expires_at
+                            WHEN excluded.expires_at < token_quota_cooldowns.expires_at THEN excluded.expires_at
+                            ELSE token_quota_cooldowns.expires_at
+                        END,
+                        credits = COALESCE(excluded.credits, token_quota_cooldowns.credits),
+                        updated_at = excluded.updated_at
+                    """,
+                    (int(token_id), str(scope_key), float(expires_at), credits, now, now),
+                )
+            else:
+                await db.execute(
+                    """
+                    INSERT INTO token_quota_cooldowns (token_id, scope_key, expires_at, credits, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(token_id, scope_key) DO UPDATE SET
+                        expires_at = excluded.expires_at,
+                        credits = excluded.credits,
+                        updated_at = excluded.updated_at
+                    """,
+                    (int(token_id), str(scope_key), float(expires_at), credits, now),
+                )
             await db.commit()
 
     async def delete_token_quota_cooldown(
@@ -2165,9 +2265,19 @@ class Database:
         model: str,
         *,
         created_at: Optional[str] = None,
+        image_type: Optional[str] = None,
+        resolution: Optional[str] = None,
     ) -> None:
         model_str = str(model or "unknown").strip() or "unknown"
         family = normalize_quota_model_family(model_str) or model_str
+        meta = classify_request_media_type(
+            "generate_video" if scope == "video" else "generate_image",
+            model_str,
+        )
+        eff_image_type = str(image_type or meta.get("image_type") or "").strip()
+        eff_resolution = str(
+            resolution or meta.get("resolution") or extract_model_resolution(model_str) or ""
+        ).strip()
         ts = created_at or self._utc_now_str()
         prune_before = (datetime.now(timezone.utc) - timedelta(days=30)).strftime(
             "%Y-%m-%d %H:%M:%S"
@@ -2175,10 +2285,12 @@ class Database:
         async with self._connect(write=True) as db:
             await db.execute(
                 """
-                INSERT INTO quota_usage_events (created_at, token_id, scope, model, model_family)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO quota_usage_events (
+                    created_at, token_id, scope, model, model_family, image_type, resolution
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (ts, int(token_id), str(scope), model_str, family),
+                (ts, int(token_id), str(scope), model_str, family, eff_image_type, eff_resolution),
             )
             if (int(time.time()) % 97) == 0:
                 await db.execute(
@@ -2186,6 +2298,80 @@ class Database:
                     (prune_before,),
                 )
             await db.commit()
+
+    @staticmethod
+    def _parse_utc_ts(ts_str: Any) -> Optional[float]:
+        if not ts_str:
+            return None
+        try:
+            dt = datetime.strptime(
+                str(ts_str)[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S"
+            ).replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            return None
+
+    async def get_chaining_window_for_token(
+        self,
+        token_id: int,
+        scope: str,
+        model_or_family: str,
+        *,
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Compute active Google Flow first-gen-anchored 24h chaining window for one (token, family)."""
+        family = normalize_quota_model_family(model_or_family) or str(model_or_family or "")
+        ref_now = float(time.time() if now_ts is None else now_ts)
+        lookback_str = datetime.fromtimestamp(
+            ref_now - 72 * 3600, tz=timezone.utc
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        async with self._connect() as db:
+            cur = await db.execute(
+                """
+                SELECT created_at
+                FROM quota_usage_events
+                WHERE token_id = ? AND scope = ? AND model_family = ? AND created_at >= ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (int(token_id), str(scope), family, lookback_str),
+            )
+            rows = await cur.fetchall()
+        timestamps = [
+            parsed
+            for (raw_ts,) in rows
+            if (parsed := self._parse_utc_ts(raw_ts)) is not None
+        ]
+        return compute_chaining_24h_window(timestamps, now_ts=ref_now)
+
+    async def get_active_window_usage_map(self) -> Dict[tuple[int, str], int]:
+        """Return {(token_id, 'scope:family'): window_used} for load-balancer initialization."""
+        now_ts = time.time()
+        lookback_str = datetime.fromtimestamp(
+            now_ts - 72 * 3600, tz=timezone.utc
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        async with self._connect() as db:
+            cur = await db.execute(
+                """
+                SELECT token_id, scope, model_family, created_at
+                FROM quota_usage_events
+                WHERE created_at >= ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (lookback_str,),
+            )
+            rows = await cur.fetchall()
+        grouped: Dict[tuple[int, str], List[float]] = {}
+        for tid, scope, fam, raw_ts in rows:
+            ts = self._parse_utc_ts(raw_ts)
+            if ts is None:
+                continue
+            grouped.setdefault((int(tid), f"{scope}:{fam}"), []).append(ts)
+        result: Dict[tuple[int, str], int] = {}
+        for key, ts_list in grouped.items():
+            win = compute_chaining_24h_window(ts_list, now_ts=now_ts)
+            if win["active"] and win["window_used"] > 0:
+                result[key] = int(win["window_used"])
+        return result
 
     async def record_quota_event(
         self,
@@ -2376,12 +2562,16 @@ class Database:
             return len(usage_batch)
 
     async def get_quota_telemetry_summary(
-        self, active_cooldowns: Optional[List[Dict[str, Any]]] = None
+        self,
+        active_cooldowns: Optional[List[Dict[str, Any]]] = None,
+        token_runtime_health: Optional[Dict[int, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Compute per-account/per-model rolling usage, observed 24h ceilings, and active cooldowns."""
+        """Compute per-account/per-model rolling usage, chaining 24h windows, observed ceilings, and active cooldowns."""
         now_utc = datetime.now(timezone.utc)
+        now_ts = now_utc.timestamp()
         now_str = self._utc_now_str(now_utc)
         one_h, one_d, utc_start, kst_start = self._window_bounds(now_utc)
+        lookback_72h = (now_utc - timedelta(hours=72)).strftime("%Y-%m-%d %H:%M:%S")
         seven_d = (now_utc - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
 
         async with self._connect() as db:
@@ -2413,6 +2603,18 @@ class Database:
                 )
             ).fetchall()
 
+            window_raw_rows = await (
+                await db.execute(
+                    """
+                    SELECT token_id, scope, model_family, model, image_type, created_at
+                    FROM quota_usage_events
+                    WHERE created_at >= ?
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    (lookback_72h,),
+                )
+            ).fetchall()
+
             ev_rows = await (
                 await db.execute(
                     """
@@ -2436,6 +2638,23 @@ class Database:
                     """
                 )
             ).fetchall()
+
+        window_ts_by_key: Dict[tuple[int, str, str], List[float]] = {}
+        image_types_24h_by_key: Dict[tuple[int, str, str], Dict[str, int]] = {}
+        for wr in window_raw_rows:
+            k = (int(wr["token_id"]), str(wr["scope"]), str(wr["model_family"]))
+            ts_val = self._parse_utc_ts(wr["created_at"])
+            if ts_val is not None:
+                window_ts_by_key.setdefault(k, []).append(ts_val)
+            if str(wr["created_at"] or "") >= one_d:
+                img_t = str(wr["image_type"] or "").strip()
+                if not img_t:
+                    img_t = classify_request_media_type(
+                        "generate_video" if k[1] == "video" else "generate_image",
+                        str(wr["model"] or ""),
+                    ).get("image_type") or k[2]
+                counts_map = image_types_24h_by_key.setdefault(k, {})
+                counts_map[img_t] = counts_map.get(img_t, 0) + 1
 
         cooldown_by_key: Dict[tuple[int, str], Dict[str, Any]] = {}
         for cd in active_cooldowns or ():
@@ -2463,6 +2682,7 @@ class Database:
                 "today_kst_ok": int(r["today_kst_ok"] or 0),
                 "total_7d_ok": int(r["total_7d_ok"] or 0),
                 "quota_hits_7d": 0,
+                "soft_throttle_hits_7d": 0,
                 "risk_hits_7d": 0,
                 "recoveries_7d": 0,
                 "ceiling_samples_24h": [],
@@ -2491,6 +2711,7 @@ class Database:
                     "today_kst_ok": 0,
                     "total_7d_ok": 0,
                     "quota_hits_7d": 0,
+                    "soft_throttle_hits_7d": 0,
                     "risk_hits_7d": 0,
                     "recoveries_7d": 0,
                     "ceiling_samples_24h": [],
@@ -2503,6 +2724,8 @@ class Database:
                     b["last_quota_hit_at"] = r["created_at"]
                 if int(r["rolling_24h"] or 0) > 0:
                     b["ceiling_samples_24h"].append(int(r["rolling_24h"]))
+            elif ev_type == "soft_throttle":
+                b["soft_throttle_hits_7d"] += 1
             elif ev_type == "risk_cooldown":
                 b["risk_hits_7d"] += 1
             elif ev_type == "recovered":
@@ -2528,6 +2751,7 @@ class Database:
                         "today_kst_ok": 0,
                         "total_7d_ok": 0,
                         "quota_hits_7d": 0,
+                        "soft_throttle_hits_7d": 0,
                         "risk_hits_7d": 0,
                         "recoveries_7d": 0,
                         "ceiling_samples_24h": [],
@@ -2554,6 +2778,53 @@ class Database:
                     "max": samples[-1],
                     "samples": len(samples),
                 }
+            win = compute_chaining_24h_window(
+                window_ts_by_key.get((tid, scope, fam), ()), now_ts=now_ts
+            )
+            official_cap = get_official_daily_cap(fam, b["tier"])
+            effective_ceiling = (
+                observed_ceiling["median"]
+                if (observed_ceiling and observed_ceiling["samples"] >= 2)
+                else (
+                    observed_ceiling["median"]
+                    if observed_ceiling
+                    else official_cap
+                )
+            )
+            used_for_pct = max(int(win["window_used"]), int(b["last_24h_ok"]))
+            utilization_pct = (
+                round(min(999.0, 100.0 * used_for_pct / effective_ceiling), 1)
+                if effective_ceiling and effective_ceiling > 0
+                else None
+            )
+            b["window_active"] = bool(win["active"])
+            b["window_used"] = int(win["window_used"])
+            b["window_start_at"] = (
+                datetime.fromtimestamp(win["window_start_ts"], tz=timezone.utc).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                )
+                if win["window_start_ts"] is not None
+                else None
+            )
+            b["window_reset_at"] = (
+                datetime.fromtimestamp(win["window_reset_ts"], tz=timezone.utc).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                )
+                if win["window_reset_ts"] is not None
+                else None
+            )
+            b["window_reset_in_seconds"] = int(win["seconds_until_reset"])
+            b["official_daily_cap"] = official_cap
+            b["effective_ceiling"] = effective_ceiling
+            b["utilization_pct"] = utilization_pct
+            b["image_types_24h"] = image_types_24h_by_key.get((tid, scope, fam), {})
+
+            runtime_h = (token_runtime_health or {}).get(tid) or {}
+            b["health_score"] = runtime_h.get("health_score", 1.0)
+            b["pacing_gear"] = runtime_h.get("pacing_gear", 0)
+            b["pacing_gap_ms"] = runtime_h.get("pacing_gap_ms", 400)
+            b["is_warm"] = runtime_h.get("is_warm", True)
+
             cd = cooldown_by_key.get((tid, f"{scope}:{fam}")) or cooldown_by_key.get(
                 (tid, scope)
             )
@@ -2562,7 +2833,11 @@ class Database:
                 {
                     "active": True,
                     "scope_key": cd["scope_key"],
-                    "type": "quota" if cd.get("is_quota") else "risk",
+                    "type": (
+                        "quota"
+                        if cd.get("is_quota")
+                        else ("soft_throttle" if cd.get("is_soft_throttle") else "risk")
+                    ),
                     "remaining_seconds": int(cd.get("remaining_seconds") or 0),
                     "next_probe_seconds": int(cd.get("next_probe_seconds") or 0),
                     "risk_streak": int(cd.get("risk_streak") or 0),
@@ -2969,21 +3244,35 @@ class Database:
     # Request log operations
     async def add_request_log(self, log: RequestLog) -> int:
         """Add request log and return log id"""
+        meta = classify_request_media_type(
+            log.operation, log.model_name, request_body=log.request_body
+        )
+        model_name = str(log.model_name or meta["model_name"] or "")
+        image_type = str(log.image_type or meta["image_type"] or "")
+        quota_scope = str(log.quota_scope or meta["quota_scope"] or "")
+        failure_category = str(log.failure_category or "")
         async with self._connect(write=True) as db:
             cursor = await db.execute(
                 """
-                INSERT INTO request_logs (token_id, operation, request_body, response_body, status_code, duration, status_text, progress)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO request_logs (
+                    token_id, operation, model_name, image_type, quota_scope, failure_category,
+                    request_body, response_body, status_code, duration, status_text, progress
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 (
-                log.token_id,
-                log.operation,
-                log.request_body,
-                log.response_body,
-                log.status_code,
-                log.duration,
-                log.status_text or "",
-                log.progress,
+                    log.token_id,
+                    log.operation,
+                    model_name,
+                    image_type,
+                    quota_scope,
+                    failure_category,
+                    log.request_body,
+                    log.response_body,
+                    log.status_code,
+                    log.duration,
+                    log.status_text or "",
+                    log.progress,
                 ),
             )
             await db.commit()
@@ -2997,6 +3286,10 @@ class Database:
         allowed_fields = {
             "token_id",
             "operation",
+            "model_name",
+            "image_type",
+            "quota_scope",
+            "failure_category",
             "request_body",
             "response_body",
             "status_code",
@@ -3043,12 +3336,32 @@ class Database:
             )
             has_progress = await self._column_exists(db, "request_logs", "progress")
             has_updated_at = await self._column_exists(db, "request_logs", "updated_at")
+            has_model_name = await self._column_exists(db, "request_logs", "model_name")
+            has_image_type = await self._column_exists(db, "request_logs", "image_type")
+            has_quota_scope = await self._column_exists(
+                db, "request_logs", "quota_scope"
+            )
+            has_failure_category = await self._column_exists(
+                db, "request_logs", "failure_category"
+            )
             status_text_column = (
                 "rl.status_text," if has_status_text else "'' as status_text,"
             )
             progress_column = "rl.progress," if has_progress else "0 as progress,"
             updated_at_column = (
                 "rl.updated_at," if has_updated_at else "rl.created_at as updated_at,"
+            )
+            model_name_col = "rl.model_name" if has_model_name else "''"
+            image_type_col = "rl.image_type" if has_image_type else "''"
+            quota_scope_col = "rl.quota_scope" if has_quota_scope else "''"
+            failure_category_col = (
+                "rl.failure_category" if has_failure_category else "''"
+            )
+            media_columns = (
+                f"{model_name_col} as model_name,"
+                f"{image_type_col} as image_type,"
+                f"{quota_scope_col} as quota_scope,"
+                f"{failure_category_col} as failure_category,"
             )
 
             if token_id:
@@ -3058,6 +3371,7 @@ class Database:
                         rl.id,
                         rl.token_id,
                         rl.operation,
+                        {media_columns}
                         {payload_columns}
                         {response_excerpt_column}
                         rl.status_code,
@@ -3083,6 +3397,7 @@ class Database:
                         rl.id,
                         rl.token_id,
                         rl.operation,
+                        {media_columns}
                         {payload_columns}
                         {response_excerpt_column}
                         rl.status_code,
@@ -3113,6 +3428,14 @@ class Database:
             )
             has_progress = await self._column_exists(db, "request_logs", "progress")
             has_updated_at = await self._column_exists(db, "request_logs", "updated_at")
+            has_model_name = await self._column_exists(db, "request_logs", "model_name")
+            has_image_type = await self._column_exists(db, "request_logs", "image_type")
+            has_quota_scope = await self._column_exists(
+                db, "request_logs", "quota_scope"
+            )
+            has_failure_category = await self._column_exists(
+                db, "request_logs", "failure_category"
+            )
             status_text_column = (
                 "rl.status_text," if has_status_text else "'' as status_text,"
             )
@@ -3120,12 +3443,25 @@ class Database:
             updated_at_column = (
                 "rl.updated_at," if has_updated_at else "rl.created_at as updated_at,"
             )
+            model_name_col = "rl.model_name" if has_model_name else "''"
+            image_type_col = "rl.image_type" if has_image_type else "''"
+            quota_scope_col = "rl.quota_scope" if has_quota_scope else "''"
+            failure_category_col = (
+                "rl.failure_category" if has_failure_category else "''"
+            )
+            media_columns = (
+                f"{model_name_col} as model_name,"
+                f"{image_type_col} as image_type,"
+                f"{quota_scope_col} as quota_scope,"
+                f"{failure_category_col} as failure_category,"
+            )
             cursor = await db.execute(
                 f"""
                 SELECT
                     rl.id,
                     rl.token_id,
                     rl.operation,
+                    {media_columns}
                     rl.request_body,
                     rl.response_body,
                     rl.status_code,

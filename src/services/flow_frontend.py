@@ -1695,7 +1695,18 @@ class FlowFrontendMixin:
                     raise RuntimeError("Flow 登录认证失败：登录态被重定向")
             else:
                 raise RuntimeError("Flow frontend bootstrap exceeded redirect limit")
-        response_host = str(urlparse(str(response.url)).hostname or "").lower()
+        response_parsed = urlparse(str(response.url))
+        response_host = str(response_parsed.hostname or "").lower()
+        response_path = str(response_parsed.path or "").lower()
+        requested_path = str(urlparse(page_url).path or "").lower()
+        if (
+            (response_path == "/about" or response_path.startswith("/about/"))
+            and not (requested_path == "/about" or requested_path.startswith("/about/"))
+        ):
+            raise RuntimeError(
+                "Flow 登录认证失败：identity_recheck_required — 登录态被重定向至 /about "
+                f"(code={response.status_code})"
+            )
         if response.status_code in {401, 403} or (
             response_host and response_host != "flow.google.com"
         ):

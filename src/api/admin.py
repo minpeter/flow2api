@@ -1799,13 +1799,21 @@ async def get_stats(token: str = Depends(verify_admin_token)):
 
 @router.get("/api/stats/quota")
 async def get_quota_stats(token: str = Depends(verify_admin_token)):
-    """Get per-account, per-model-family rolling usage, observed 24h ceilings, and active cooldowns."""
+    """Get per-account, per-model-family chaining-window usage, observed 24h ceilings, runtime health, and active cooldowns."""
     active_cooldowns = (
         load_balancer.get_active_cooldowns_snapshot()
         if load_balancer is not None and hasattr(load_balancer, "get_active_cooldowns_snapshot")
         else []
     )
-    return await db.get_quota_telemetry_summary(active_cooldowns=active_cooldowns)
+    runtime_health = (
+        load_balancer.get_token_runtime_health_snapshot()
+        if load_balancer is not None and hasattr(load_balancer, "get_token_runtime_health_snapshot")
+        else {}
+    )
+    return await db.get_quota_telemetry_summary(
+        active_cooldowns=active_cooldowns,
+        token_runtime_health=runtime_health,
+    )
 
 
 @router.post("/api/tokens/{token_id}/clear-cooldown")
@@ -1838,19 +1846,23 @@ async def get_logs(limit: int = 100, token: str = Depends(verify_admin_token)):
             status_code = None
         result.append(
             {
-            "id": log.get("id"),
-            "token_id": log.get("token_id"),
-            "token_email": log.get("token_email"),
-            "token_username": log.get("token_username"),
-            "operation": log.get("operation"),
+                "id": log.get("id"),
+                "token_id": log.get("token_id"),
+                "token_email": log.get("token_email"),
+                "token_username": log.get("token_username"),
+                "operation": log.get("operation"),
+                "model_name": log.get("model_name") or "",
+                "image_type": log.get("image_type") or "",
+                "quota_scope": log.get("quota_scope") or "",
+                "failure_category": log.get("failure_category") or "",
                 "status_code": status_code
                 if status_code is not None
                 else raw_status_code,
-            "duration": log.get("duration"),
-            "status_text": log.get("status_text") or "",
-            "progress": log.get("progress") or 0,
-            "created_at": log.get("created_at"),
-            "updated_at": log.get("updated_at"),
+                "duration": log.get("duration"),
+                "status_text": log.get("status_text") or "",
+                "progress": log.get("progress") or 0,
+                "created_at": log.get("created_at"),
+                "updated_at": log.get("updated_at"),
                 "error_summary": _extract_error_summary(
                     log.get("response_body_excerpt")
                 )
@@ -1876,6 +1888,10 @@ async def get_log_detail(log_id: int, token: str = Depends(verify_admin_token)):
         "token_email": log.get("token_email"),
         "token_username": log.get("token_username"),
         "operation": log.get("operation"),
+        "model_name": log.get("model_name") or "",
+        "image_type": log.get("image_type") or "",
+        "quota_scope": log.get("quota_scope") or "",
+        "failure_category": log.get("failure_category") or "",
         "status_code": log.get("status_code"),
         "duration": log.get("duration"),
         "status_text": log.get("status_text") or "",

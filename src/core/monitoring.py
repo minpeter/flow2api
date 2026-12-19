@@ -385,6 +385,30 @@ TOKEN_MODEL_COOLDOWN_REMAINING_SECONDS = Gauge(
     ["token_id", "scope_key"],
     registry=MAIN_REGISTRY,
 )
+TOKEN_MODEL_WINDOW_USED = Gauge(
+    "flow2api_token_model_window_used",
+    "Successful generations in the active first-gen-anchored 24h chaining window.",
+    ["token_id", "model_family"],
+    registry=MAIN_REGISTRY,
+)
+TOKEN_MODEL_WINDOW_RESET_SECONDS = Gauge(
+    "flow2api_token_model_window_reset_seconds",
+    "Seconds until the active first-gen-anchored 24h chaining window resets.",
+    ["token_id", "model_family"],
+    registry=MAIN_REGISTRY,
+)
+TOKEN_HEALTH_SCORE = Gauge(
+    "flow2api_token_health_score",
+    "Continuous multiplicative health score (0.15-1.0) per token.",
+    ["token_id"],
+    registry=MAIN_REGISTRY,
+)
+TOKEN_PACING_GEAR = Gauge(
+    "flow2api_token_pacing_gear",
+    "Current AIMD pacing gear (0=fastest..6=slowest) per token.",
+    ["token_id"],
+    registry=MAIN_REGISTRY,
+)
 
 MAIN_UP.set(1.0)
 MAIN_PROCESS_START_TIME.set(_PROCESS_START_TIME)
@@ -572,12 +596,28 @@ async def update_main_runtime_metrics(
     TOKEN_MODEL_OBSERVED_24H_CEILING.clear()
     TOKEN_QUOTA_EVENTS_7D.clear()
     TOKEN_MODEL_COOLDOWN_REMAINING_SECONDS.clear()
+    TOKEN_MODEL_WINDOW_USED.clear()
+    TOKEN_MODEL_WINDOW_RESET_SECONDS.clear()
+    TOKEN_HEALTH_SCORE.clear()
+    TOKEN_PACING_GEAR.clear()
 
     active_cooldowns = (
         load_balancer.get_active_cooldowns_snapshot()
         if load_balancer is not None and hasattr(load_balancer, "get_active_cooldowns_snapshot")
         else []
     )
+    runtime_health = (
+        load_balancer.get_token_runtime_health_snapshot()
+        if load_balancer is not None and hasattr(load_balancer, "get_token_runtime_health_snapshot")
+        else {}
+    )
+    for tid_int, h_info in runtime_health.items():
+        TOKEN_HEALTH_SCORE.labels(token_id=str(tid_int)).set(
+            float(h_info.get("health_score", 1.0))
+        )
+        TOKEN_PACING_GEAR.labels(token_id=str(tid_int)).set(
+            float(h_info.get("pacing_gear", 0))
+        )
     for cd in active_cooldowns:
         TOKEN_MODEL_COOLDOWN_REMAINING_SECONDS.labels(
             token_id=str(cd.get("token_id") or ""),
@@ -587,7 +627,8 @@ async def update_main_runtime_metrics(
     if hasattr(db, "get_quota_telemetry_summary"):
         try:
             quota_summary = await db.get_quota_telemetry_summary(
-                active_cooldowns=active_cooldowns
+                active_cooldowns=active_cooldowns,
+                token_runtime_health=runtime_health,
             )
             for row in quota_summary.get("per_account_models") or ():
                 tid = str(row.get("token_id") or "")
@@ -600,9 +641,18 @@ async def update_main_runtime_metrics(
                 TOKEN_MODEL_ROLLING_24H_SUCCESS.labels(
                     token_id=tid, model_family=fam
                 ).set(float(row.get("last_24h_ok") or 0))
+                TOKEN_MODEL_WINDOW_USED.labels(
+                    token_id=tid, model_family=fam
+                ).set(float(row.get("window_used") or 0))
+                TOKEN_MODEL_WINDOW_RESET_SECONDS.labels(
+                    token_id=tid, model_family=fam
+                ).set(float(row.get("window_reset_in_seconds") or 0))
                 TOKEN_QUOTA_EVENTS_7D.labels(
                     token_id=tid, model_family=fam, event_type="quota"
                 ).set(float(row.get("quota_hits_7d") or 0))
+                TOKEN_QUOTA_EVENTS_7D.labels(
+                    token_id=tid, model_family=fam, event_type="soft_throttle"
+                ).set(float(row.get("soft_throttle_hits_7d") or 0))
                 TOKEN_QUOTA_EVENTS_7D.labels(
                     token_id=tid, model_family=fam, event_type="risk"
                 ).set(float(row.get("risk_hits_7d") or 0))

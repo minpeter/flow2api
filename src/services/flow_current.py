@@ -44,6 +44,26 @@ def _safe_updated_flow_cookies(owner, original) -> str:
         return str(original or "").strip()
 
 
+class ImageResultError(RuntimeError):
+    """Post-acceptance result parse/resolve error: upstream already accepted submission."""
+
+    outcome_unknown = True
+
+
+def _extract_nzlxg_next_refresh_at(values: Any) -> Optional[int]:
+    """Extract next credit refresh Unix timestamp from nzlxg payload slot [6][0] when present."""
+    if not isinstance(values, list) or len(values) <= 6:
+        return None
+    slot = values[6]
+    if isinstance(slot, list) and slot and isinstance(slot[0], (int, float)) and not isinstance(slot[0], bool):
+        ts = int(slot[0])
+        if ts > 1_000_000_000:
+            return ts
+    if isinstance(slot, (int, float)) and not isinstance(slot, bool) and int(slot) > 1_000_000_000:
+        return int(slot)
+    return None
+
+
 class CurrentFlowClientMixin:
     FRONTEND_ACCESS_TOKEN = "flow-frontend-cookie"
     CURRENT_IMAGE_MODELS = frozenset(
@@ -239,11 +259,13 @@ class CurrentFlowClientMixin:
             ),
             0,
         )
+        next_refresh_at = _extract_nzlxg_next_refresh_at(values)
         return {
             "credits": credits,
             "userPaygateTier": (
                 "PAYGATE_TIER_ONE" if credits > 0 else "PAYGATE_TIER_NOT_PAID"
             ),
+            "nextRefreshAt": next_refresh_at,
             "frontendRpc": "nzlxg",
         }
 
@@ -474,12 +496,19 @@ class CurrentFlowClientMixin:
                     ),
                 )
                 submission_accepted = True
-                result = await self._resolve_frontend_image_generation_response(
-                    payload,
-                    google_cookies=cookie_storage,
-                    token_id=token_id,
-                    project_id=project_id,
-                )
+                try:
+                    result = await self._resolve_frontend_image_generation_response(
+                        payload,
+                        google_cookies=cookie_storage,
+                        token_id=token_id,
+                        project_id=project_id,
+                    )
+                except Exception as resolve_err:
+                    if isinstance(resolve_err, ImageResultError) or getattr(
+                        resolve_err, "outcome_unknown", False
+                    ):
+                        raise
+                    raise ImageResultError(str(resolve_err)) from resolve_err
                 attempt["success"] = True
                 attempt["duration_ms"] = int((time.time() - started_at) * 1000)
                 trace["generation_attempts"].append(attempt)

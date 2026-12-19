@@ -27,6 +27,11 @@ from ..core.account_tiers import (
     normalize_user_paygate_tier,
     supports_model_for_tier,
 )
+from ..core.quota_models import (
+    classify_request_media_type,
+    normalize_quota_model_family,
+    parse_upstream_reset_seconds,
+)
 from .file_cache import FileCache
 from .egress_failover import is_proxy_transport_error, PROXY_TRANSPORT_ERROR_MARKERS
 from .flow_client import TRANSPORT_FAULT_MARKERS
@@ -46,8 +51,12 @@ NON_TOKEN_FAULT_MARKERS: Tuple[str, ...] = tuple(
             "recaptcha 验证失败",
             "recaptcha 错误",
             "public_error_unusual_activity",
+            "public_error_unusual_activity_too_much_traffic",
+            "public_error_user_requests_throttled",
+            "public_error_concurrent_limit_reached",
             "public_error_user_quota_reached",
             "public_error_per_model_daily_quota_reached",
+            "public_error_per_model_daily_quota_reached_upgradeable",
             "public_error_daily_quota_reached",
             "public_error_unsafe_generation",
             "public_error_prominent_people_filter_failed",
@@ -2919,7 +2928,11 @@ class GenerationHandler:
                 # 重置错误计数 (请求成功时递增成功计数并清空连续错误计数)
                 await self.token_manager.record_success(token.id)
                 was_quota_recovered = bool(
-                    self.load_balancer.clear_quota_cooldown(
+                    self.load_balancer.record_generation_success(
+                        token.id, usage_scope, model=model
+                    )
+                    if hasattr(self.load_balancer, "record_generation_success")
+                    else self.load_balancer.clear_quota_cooldown(
                         token.id, usage_scope, model=model
                     )
                 )
@@ -2928,7 +2941,12 @@ class GenerationHandler:
                 )
                 egress_mgr = getattr(self, "egress_failover_manager", None)
                 if egress_mgr is not None and hasattr(egress_mgr, "record_generation_success"):
-                    egress_mgr.record_generation_success(token.id)
+                    try:
+                        egress_mgr.record_generation_success(
+                            token.id, proxy_url=getattr(token, "proxy_url", None)
+                        )
+                    except TypeError:
+                        egress_mgr.record_generation_success(token.id)
 
                 debug_logger.log_info(f"[GENERATION] ✅ 生成成功完成")
 
@@ -3018,12 +3036,13 @@ class GenerationHandler:
                 error_msg = f"生成失败: {str(e)}"
                 debug_logger.log_error(f"[GENERATION] 生成失败: {error_msg}")
                 is_quota_error = self._is_quota_exhausted_error(e)
+                is_soft_throttle = self._is_soft_throttle_error(e)
                 is_risk_error = self._is_unusual_activity_error(e)
                 is_proxy_err = is_proxy_transport_error(e)
                 is_captcha_queue_err = self._is_captcha_queue_timeout_error(e)
                 if (
                     token
-                    and (is_quota_error or is_risk_error)
+                    and (is_quota_error or is_soft_throttle or is_risk_error)
                     # 提交结果不确定时换号可能导致重复生成
                     and not getattr(e, "submission_uncertain", False)
                     and not getattr(e, "outcome_unknown", False)
@@ -3041,9 +3060,17 @@ class GenerationHandler:
                             if is_daily_model_quota
                             else await self._refresh_token_credits(token)
                         )
+                        cooldown_seconds = await self._compute_smart_quota_cooldown_seconds(
+                            token.id,
+                            scope,
+                            model,
+                            e,
+                            is_daily_model_quota=is_daily_model_quota,
+                        )
                         self.load_balancer.mark_quota_cooldown(
                             token.id,
                             scope,
+                            seconds=cooldown_seconds,
                             credits=credits,
                             model=model if is_daily_model_quota else None,
                         )
@@ -3062,6 +3089,26 @@ class GenerationHandler:
                         )
                         failover_reason = "每日模型限额" if is_daily_model_quota else "配额耗尽"
                         failover_notice = "当前账号配额已用尽，正在切换其他账号重试...\n"
+                    elif is_soft_throttle:
+                        throttle_s = parse_upstream_reset_seconds(e) or 35.0
+                        if hasattr(self.load_balancer, "mark_soft_throttle"):
+                            self.load_balancer.mark_soft_throttle(
+                                token.id, scope, seconds=throttle_s, model=model
+                            )
+                        else:
+                            self.load_balancer.mark_risk_cooldown(
+                                token.id, scope, seconds=throttle_s
+                            )
+                        await self._record_quota_telemetry_event(
+                            token,
+                            scope,
+                            model,
+                            "soft_throttle",
+                            credits=getattr(token, "credits", None),
+                            detail=str(e)[:240],
+                        )
+                        failover_reason = "触发软限速"
+                        failover_notice = "当前账号请求频率受限，正在切换其他账号重试...\n"
                     else:
                         risk_failures += 1
                         self.load_balancer.mark_risk_cooldown(token.id, scope)
@@ -3073,6 +3120,7 @@ class GenerationHandler:
                             credits=getattr(token, "credits", None),
                             detail=str(e)[:240],
                         )
+                        await self._notify_browser_unusual_activity(token.id, str(e))
                         egress_mgr = getattr(self, "egress_failover_manager", None)
                         if egress_mgr is not None and hasattr(egress_mgr, "record_risk_rejection"):
                             try:
@@ -3183,6 +3231,7 @@ class GenerationHandler:
                     not is_submission_uncertain
                     and (
                         is_quota_error
+                        or is_soft_throttle
                         or is_risk_error
                         or is_proxy_err
                         or is_captcha_queue_err
@@ -3226,6 +3275,12 @@ class GenerationHandler:
                         await self.token_manager.persist_rotated_cookies(token)
                     except Exception:
                         pass
+                if token and self.load_balancer and hasattr(self.load_balancer, "release_probe_lease"):
+                    self.load_balancer.release_probe_lease(
+                        token.id,
+                        scope="video" if generation_type == "video" else "image",
+                        model=model,
+                    )
                 if pending_token_state.get("active") and token and self.load_balancer:
                     await self.load_balancer.release_pending(
                         token.id,
@@ -3324,9 +3379,103 @@ class GenerationHandler:
             for marker in (
                 "public_error_user_quota_reached",
                 "public_error_per_model_daily_quota_reached",
+                "public_error_per_model_daily_quota_reached_upgradeable",
                 "public_error_daily_quota_reached",
             )
         )
+
+    @staticmethod
+    def _is_soft_throttle_error(error: Exception) -> bool:
+        """短期速率软限速：短暂避让并降档 pacing，不计入硬风控或 6h 配额锁。"""
+        text = str(error or "").lower()
+        if "public_error_unusual_activity" in text:
+            return False
+        return any(
+            marker in text
+            for marker in (
+                "public_error_user_requests_throttled",
+                "public_error_concurrent_limit_reached",
+            )
+        )
+
+    async def _compute_smart_quota_cooldown_seconds(
+        self,
+        token_id: int,
+        scope: str,
+        model: str,
+        error: Exception,
+        *,
+        is_daily_model_quota: bool,
+    ) -> float:
+        """Resolve cooldown TTL: upstream reset timestamp -> chaining 24h window t0+24h -> 6h fallback."""
+        from .load_balancer import QUOTA_COOLDOWN_SECONDS
+
+        parsed = parse_upstream_reset_seconds(error)
+        if parsed is not None:
+            return parsed
+
+        if is_daily_model_quota:
+            db = getattr(self.token_manager, "db", None)
+            getter = getattr(db, "get_chaining_window_for_token", None) if db is not None else None
+            if callable(getter):
+                try:
+                    win = await getter(token_id, scope, model)
+                    if isinstance(win, dict) and win.get("active"):
+                        rem = int(win.get("seconds_until_reset") or 0)
+                        if rem > 0:
+                            jitter = random.uniform(120.0, 300.0)
+                            return max(900.0, min(24 * 3600.0 + 300.0, rem + jitter))
+                except Exception as win_err:
+                    debug_logger.log_warning(
+                        f"[QUOTA_WINDOW] failed computing chaining 24h window for token {token_id}: {win_err}"
+                    )
+        return float(QUOTA_COOLDOWN_SECONDS)
+
+    async def _notify_browser_unusual_activity(self, token_id: int, reason: str) -> None:
+        """Trigger surgical origin storage & _GRECAPTCHA cleanup on personal browser captcha on WAF hit."""
+        try:
+            from .browser_captcha_personal import BrowserCaptchaService
+
+            inst = getattr(BrowserCaptchaService, "_instance", None)
+            if inst is not None and hasattr(inst, "handle_unusual_activity_for_token"):
+                await inst.handle_unusual_activity_for_token(token_id, reason=reason)
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[WAF_RECOVERY] browser cleanup hook failed for token {token_id}: {exc}"
+            )
+
+    @staticmethod
+    def _classify_failure_category(
+        status_code: int,
+        response_data: Any,
+    ) -> str:
+        if status_code < 400:
+            return ""
+        if status_code == 499:
+            return "client_cancelled"
+        text = ""
+        if isinstance(response_data, dict):
+            text = str(response_data.get("error") or response_data)
+        else:
+            text = str(response_data or "")
+        lower = text.lower()
+        if "per_model_daily_quota" in lower or "daily_quota_reached" in lower or "每日模型限额" in text:
+            return "quota_daily"
+        if "user_quota_reached" in lower or "配额耗尽" in text:
+            return "quota_user"
+        if "user_requests_throttled" in lower or "concurrent_limit" in lower or "软限速" in text:
+            return "soft_throttle"
+        if "unusual_activity" in lower or "触发风控" in text:
+            return "risk_waf"
+        if "queue wait timeout" in lower or "打码队列" in text:
+            return "captcha_timeout"
+        if "proxy" in lower or "代理连接" in text or "connect tunnel failed" in lower:
+            return "proxy_transport"
+        if "identity_recheck" in lower or "unauthorized" in lower or "401" in lower or "at无效" in lower:
+            return "auth_expired"
+        if status_code == 503:
+            return "pool_unavailable"
+        return "upstream_error"
 
     async def _refresh_token_credentials_snapshot(self, token) -> bool:
         """Reload fresh cookies/AT from token_manager before RPC submission so a
@@ -3860,63 +4009,83 @@ class GenerationHandler:
             ):
                 nonlocal native_2k_used, upsample_resolution
                 await self._refresh_token_credentials_snapshot(token)
-                if use_native_2k:
-                    try:
-                        res, sess_id, trace_data = await self.flow_client.generate_image(
-                            at=token.at,
-                            project_id=project_id,
-                            prompt=prompt,
-                            model_name=model_config["model_name"],
-                            aspect_ratio=model_config["aspect_ratio"],
-                            image_inputs=current_image_inputs,
-                            token_id=token.id,
-                            token_image_concurrency=token.image_concurrency,
-                            progress_callback=_image_progress_callback,
-                            google_cookies=getattr(token, "google_cookies", None),
-                            image_resolution="2k",
-                            **extra_gen_kwargs,
+                lb = getattr(self, "load_balancer", None)
+                if lb is not None and hasattr(lb, "pace_account_start"):
+                    pace_ms = await lb.pace_account_start(token.id)
+                    if image_trace is not None and pace_ms:
+                        image_trace["account_pace_ms"] = (
+                            int(image_trace.get("account_pace_ms") or 0) + pace_ms
                         )
-                        native_2k_used = True
-                        upsample_resolution = None
-                        return res, sess_id, trace_data
-                    except Exception as native_err:
-                        if getattr(native_err, "outcome_unknown", False) or getattr(
-                            native_err, "submission_uncertain", False
-                        ):
-                            raise
-                        if allow_stale_fast_fail and _is_stale_uploaded_media_error(
-                            native_err
-                        ):
-                            raise
-                        debug_logger.log_warning(
-                            f"[GENERATION] 原生 2K 生图失败，回退默认生图 + SPrCad 2K 放大: {native_err}"
-                        )
-                        return await self.flow_client.generate_image(
-                            at=token.at,
-                            project_id=project_id,
-                            prompt=prompt,
-                            model_name=model_config["model_name"],
-                            aspect_ratio=model_config["aspect_ratio"],
-                            image_inputs=current_image_inputs,
-                            token_id=token.id,
-                            token_image_concurrency=token.image_concurrency,
-                            progress_callback=_image_progress_callback,
-                            google_cookies=getattr(token, "google_cookies", None),
-                            **extra_gen_kwargs,
-                        )
-                return await self.flow_client.generate_image(
-                    at=token.at,
-                    project_id=project_id,
-                    prompt=prompt,
-                    model_name=model_config["model_name"],
-                    aspect_ratio=model_config["aspect_ratio"],
-                    image_inputs=current_image_inputs,
-                    token_id=token.id,
-                    token_image_concurrency=token.image_concurrency,
-                    progress_callback=_image_progress_callback,
-                    google_cookies=getattr(token, "google_cookies", None),
-                    **extra_gen_kwargs,
+                warmup_ctx = (
+                    lb.warmup_gate(token.id)
+                    if (lb is not None and hasattr(lb, "warmup_gate"))
+                    else None
                 )
+
+                async def _do_call():
+                    nonlocal native_2k_used, upsample_resolution
+                    if use_native_2k:
+                        try:
+                            res, sess_id, trace_data = await self.flow_client.generate_image(
+                                at=token.at,
+                                project_id=project_id,
+                                prompt=prompt,
+                                model_name=model_config["model_name"],
+                                aspect_ratio=model_config["aspect_ratio"],
+                                image_inputs=current_image_inputs,
+                                token_id=token.id,
+                                token_image_concurrency=token.image_concurrency,
+                                progress_callback=_image_progress_callback,
+                                google_cookies=getattr(token, "google_cookies", None),
+                                image_resolution="2k",
+                                **extra_gen_kwargs,
+                            )
+                            native_2k_used = True
+                            upsample_resolution = None
+                            return res, sess_id, trace_data
+                        except Exception as native_err:
+                            if getattr(native_err, "outcome_unknown", False) or getattr(
+                                native_err, "submission_uncertain", False
+                            ):
+                                raise
+                            if allow_stale_fast_fail and _is_stale_uploaded_media_error(
+                                native_err
+                            ):
+                                raise
+                            debug_logger.log_warning(
+                                f"[GENERATION] 原生 2K 生图失败，回退默认生图 + SPrCad 2K 放大: {native_err}"
+                            )
+                            return await self.flow_client.generate_image(
+                                at=token.at,
+                                project_id=project_id,
+                                prompt=prompt,
+                                model_name=model_config["model_name"],
+                                aspect_ratio=model_config["aspect_ratio"],
+                                image_inputs=current_image_inputs,
+                                token_id=token.id,
+                                token_image_concurrency=token.image_concurrency,
+                                progress_callback=_image_progress_callback,
+                                google_cookies=getattr(token, "google_cookies", None),
+                                **extra_gen_kwargs,
+                            )
+                    return await self.flow_client.generate_image(
+                        at=token.at,
+                        project_id=project_id,
+                        prompt=prompt,
+                        model_name=model_config["model_name"],
+                        aspect_ratio=model_config["aspect_ratio"],
+                        image_inputs=current_image_inputs,
+                        token_id=token.id,
+                        token_image_concurrency=token.image_concurrency,
+                        progress_callback=_image_progress_callback,
+                        google_cookies=getattr(token, "google_cookies", None),
+                        **extra_gen_kwargs,
+                    )
+
+                if warmup_ctx is not None:
+                    async with warmup_ctx:
+                        return await _do_call()
+                return await _do_call()
 
             generate_started_at = time.time()
             try:
@@ -4036,6 +4205,12 @@ class GenerationHandler:
                 max_retries = config.flow_max_retries
                 for retry_attempt in range(max_retries):
                     try:
+                        lb = getattr(self, "load_balancer", None)
+                        if lb is not None and hasattr(lb, "pace_account_start"):
+                            await lb.pace_account_start(
+                                token.id,
+                                is_upscale_2k=(resolution_name == "2K"),
+                            )
                         # 调用 upsample API
                         encoded_image = await self.flow_client.upsample_image(
                             at=token.at,
@@ -5753,12 +5928,24 @@ class GenerationHandler:
 
             request_body = json.dumps(request_data, ensure_ascii=False)
             response_body = json.dumps(response_data, ensure_ascii=False)
+            media_meta = classify_request_media_type(
+                operation,
+                request_data.get("model") if isinstance(request_data, dict) else None,
+                request_body=request_data,
+            )
+            failure_category = self._classify_failure_category(
+                status_code, response_data
+            )
 
             if log_id:
                 await self.db.update_request_log(
                     log_id,
                     token_id=token_id,
                     operation=operation,
+                    model_name=media_meta["model_name"],
+                    image_type=media_meta["image_type"],
+                    quota_scope=media_meta["quota_scope"],
+                    failure_category=failure_category,
                     request_body=request_body,
                     response_body=response_body,
                     status_code=status_code,
@@ -5771,6 +5958,10 @@ class GenerationHandler:
             log = RequestLog(
                 token_id=token_id,
                 operation=operation,
+                model_name=media_meta["model_name"],
+                image_type=media_meta["image_type"],
+                quota_scope=media_meta["quota_scope"],
+                failure_category=failure_category,
                 request_body=request_body,
                 response_body=response_body,
                 status_code=status_code,

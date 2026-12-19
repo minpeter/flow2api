@@ -7,7 +7,11 @@ from http.cookies import CookieError, SimpleCookie
 from http.cookiejar import CookieJar
 from urllib.parse import urlparse
 
-from .browser_cookie_utils import cookie_pairs_for_url, parse_browser_cookie_payload
+from .browser_cookie_utils import (
+    cookie_pairs_for_url,
+    is_ephemeral_recaptcha_cookie,
+    parse_browser_cookie_payload,
+)
 from .protocol_login import _cookie_jar, _export_cookie_jar
 
 
@@ -18,6 +22,8 @@ class FlowCookieJar(CookieJar):
         self._runtime_added = False
         self._duplicates = {}
         for cookie in _cookie_jar(storage):
+            if is_ephemeral_recaptcha_cookie(cookie.name):
+                continue
             if cookie_pairs_for_url({cookie.name: cookie.value}):
                 self.set_cookie(cookie)
 
@@ -46,6 +52,8 @@ class FlowCookieJar(CookieJar):
         entries = json.loads(_export_cookie_jar(self, self._original))
         expanded = []
         for entry in entries:
+            if is_ephemeral_recaptcha_cookie(entry.get("name")):
+                continue
             key = entry["domain"], entry["path"], entry["name"]
             for value in self._duplicates.get(key, [entry["value"]]):
                 expanded.append({**entry, "value": value})
@@ -69,7 +77,7 @@ class FlowCookieJar(CookieJar):
             return
         present = {name for name, _ in cookie_pairs_for_url(self.export_storage(), url)}
         for name, value in cookie_pairs_for_url(runtime_cookies):
-            if name in present:
+            if is_ephemeral_recaptcha_cookie(name) or name in present:
                 continue
             for cookie in _cookie_jar(
                 json.dumps(
@@ -122,4 +130,6 @@ class FlowCookieJar(CookieJar):
         }
         self.clear()
         for cookie in refreshed:
+            if is_ephemeral_recaptcha_cookie(cookie.name):
+                continue
             self.set_cookie(copy.copy(cookie))

@@ -16644,3 +16644,66 @@ class _PersonalBrowserPoolService:
         if result.get("token"):
             self._last_successful_worker_index = worker_index
         return result
+
+    async def handle_unusual_activity_for_token(
+        self, token_id: int, reason: str = ""
+    ) -> int:
+        """Surgical WAF recovery: wipe Flow localStorage/sessionStorage & _GRECAPTCHA
+        and close tainted resident tab(s) for token_id while preserving Google login cookies."""
+        token_key = str(token_id).strip()
+        if not token_key or not self._workers:
+            return 0
+        cleaned = 0
+        for worker in list(self._workers):
+            if not getattr(worker, "browser", None):
+                continue
+            try:
+                matching_slots = []
+                async with worker._resident_lock:
+                    aff_slot = worker._token_resident_affinity.get(token_key)
+                    if aff_slot and aff_slot in worker._resident_tabs:
+                        matching_slots.append(aff_slot)
+                    for sid, info in list(worker._resident_tabs.items()):
+                        if (
+                            sid not in matching_slots
+                            and str(getattr(info, "token_key", "") or "").strip() == token_key
+                        ):
+                            matching_slots.append(sid)
+                for sid in matching_slots:
+                    info = worker._resident_tabs.get(sid)
+                    if info is None or getattr(info, "busy", False):
+                        continue
+                    tab = getattr(info, "tab", None)
+                    if tab is not None:
+                        try:
+                            await asyncio.wait_for(
+                                worker._clear_tab_site_storage(tab), timeout=5.0
+                            )
+                        except Exception:
+                            pass
+                        try:
+                            await tab.send(
+                                cdp.network.delete_cookies(
+                                    name="_GRECAPTCHA",
+                                    url="https://www.google.com/recaptcha/",
+                                )
+                            )
+                        except Exception:
+                            pass
+                    try:
+                        await asyncio.wait_for(
+                            worker._close_resident_tab(sid), timeout=5.0
+                        )
+                        cleaned += 1
+                    except Exception:
+                        pass
+            except Exception as exc:
+                debug_logger.log_warning(
+                    f"[WAF_RECOVERY] worker cleanup failed for token={token_key}: {exc}"
+                )
+        if cleaned:
+            debug_logger.log_info(
+                f"[WAF_RECOVERY] Cleared origin storage/_GRECAPTCHA and recycled {cleaned} "
+                f"resident tab(s) for token #{token_key} (reason={str(reason)[:120]})"
+            )
+        return cleaned

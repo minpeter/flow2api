@@ -1,0 +1,556 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import sqlite3
+import tempfile
+import time
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from src.core.account_tiers import get_required_paygate_tier_for_model
+from src.core.database import Database
+from src.core.models import RequestLog, Token
+from src.core.quota_models import (
+    classify_request_media_type,
+    compute_chaining_24h_window,
+    extract_model_resolution,
+    get_official_daily_cap,
+    parse_upstream_reset_seconds,
+)
+from src.services.alert_notifier import AlertNotifier
+from src.services.browser_cookie_utils import parse_browser_cookie_payload
+from src.services.egress_failover import EgressFailoverManager
+from src.services.flow_cookies import FlowCookieJar
+from src.services.flow_current import ImageResultError, _extract_nzlxg_next_refresh_at
+from src.services.load_balancer import (
+    QUOTA_PROBE_INTERVAL_SECONDS,
+    RISK_COOLDOWN_SECONDS,
+    LoadBalancer,
+)
+
+
+class TestQuotaModelsAndChainingWindow(unittest.TestCase):
+    def test_classify_request_media_type_variants(self):
+        nb3_1k = classify_request_media_type(
+            operation="generate_image",
+            model="nano-banana-3-landscape",
+        )
+        self.assertEqual(nb3_1k["model_family"], "nano-banana-3")
+        self.assertEqual(nb3_1k["image_type"], "NB3 · 1K")
+        self.assertEqual(nb3_1k["resolution"], "1K")
+        self.assertEqual(nb3_1k["quota_scope"], "image:nano-banana-3")
+
+        nb3_2k = classify_request_media_type(
+            operation="generate_image",
+            model="gemini-3.1-flash-image-thinking-landscape-2k",
+        )
+        self.assertEqual(nb3_2k["model_family"], "nano-banana-3")
+        self.assertEqual(nb3_2k["image_type"], "NB3 · 2K")
+        self.assertEqual(nb3_2k["resolution"], "2K")
+
+        nb3_native_2k = classify_request_media_type(
+            operation="generate_image",
+            model="nano-banana-3-landscape-2k",
+            native_2k=True,
+        )
+        self.assertEqual(nb3_native_2k["image_type"], "NB3 · 2K*")
+
+        nb21_json_4k = classify_request_media_type(
+            operation="gemini_generate_content",
+            request_body=json.dumps(
+                {
+                    "model": "gemini-3.1-flash-image",
+                    "generationConfig": {"imageConfig": {"imageSize": "4K"}},
+                }
+            ),
+        )
+        self.assertEqual(nb21_json_4k["model_family"], "nano-banana-2.1")
+        self.assertEqual(nb21_json_4k["image_type"], "NB2.1 · 4K")
+        self.assertEqual(nb21_json_4k["resolution"], "4K")
+
+        nb_pro = classify_request_media_type(
+            operation="generate_image",
+            model="gemini-3.0-pro-image-landscape",
+        )
+        self.assertEqual(nb_pro["model_family"], "nano-banana-pro")
+        self.assertEqual(nb_pro["image_type"], "NB Pro · 1K")
+
+        veo = classify_request_media_type(
+            operation="generate_video",
+            model="veo_3_1_t2v_fast_landscape",
+        )
+        self.assertEqual(veo["quota_scope"], "video:veo")
+        self.assertIn("Veo 3.1", veo["image_type"])
+
+    def test_extract_model_resolution_and_official_caps(self):
+        self.assertEqual(extract_model_resolution("nano-banana-3-2k"), "2K")
+        self.assertEqual(extract_model_resolution("nano-banana-3-4k"), "4K")
+        self.assertEqual(extract_model_resolution("nano-banana-3"), "1K")
+
+        self.assertEqual(
+            get_official_daily_cap("nano-banana-3", "PAYGATE_TIER_TWO", resolution="1K"),
+            600,
+        )
+        self.assertEqual(
+            get_official_daily_cap("nano-banana-3", "PAYGATE_TIER_TWO", resolution="2K"),
+            300,
+        )
+        self.assertEqual(
+            get_official_daily_cap("nano-banana-2.1", "PAYGATE_TIER_TWO", resolution="1K"),
+            1000,
+        )
+        self.assertEqual(
+            get_official_daily_cap("nano-banana-pro", "PAYGATE_TIER_TWO", resolution="1K"),
+            500,
+        )
+
+    def test_nb_pro_requires_paid_tier(self):
+        self.assertEqual(
+            get_required_paygate_tier_for_model("gemini-3.0-pro-image-landscape"),
+            "PAYGATE_TIER_ONE",
+        )
+        self.assertEqual(
+            get_required_paygate_tier_for_model("nano-banana-pro"),
+            "PAYGATE_TIER_ONE",
+        )
+        self.assertEqual(
+            get_required_paygate_tier_for_model("gemini-3.0-pro-image-landscape-4k"),
+            "PAYGATE_TIER_TWO",
+        )
+
+    def test_compute_chaining_24h_window(self):
+        now = 1_800_000_000.0
+        empty = compute_chaining_24h_window([], now_ts=now)
+        self.assertFalse(empty["active"])
+        self.assertEqual(empty["window_used"], 0)
+
+        # Single active window starting 2 hours ago
+        t0 = now - 7200
+        single = compute_chaining_24h_window([t0, t0 + 60, t0 + 300], now_ts=now)
+        self.assertTrue(single["active"])
+        self.assertEqual(single["window_used"], 3)
+        self.assertAlmostEqual(single["seconds_until_reset"], 86400 - 7200, delta=2)
+
+        # Two chained windows: first at now-30h (expired at now-6h), second anchored at now-3h
+        w1_a = now - 30 * 3600
+        w1_b = now - 28 * 3600
+        w2_a = now - 3 * 3600
+        w2_b = now - 1 * 3600
+        chained = compute_chaining_24h_window([w1_a, w1_b, w2_a, w2_b], now_ts=now)
+        self.assertTrue(chained["active"])
+        self.assertEqual(chained["window_used"], 2)
+        self.assertAlmostEqual(chained["seconds_until_reset"], 21 * 3600, delta=2)
+
+        # Fully expired window
+        expired = compute_chaining_24h_window([now - 26 * 3600], now_ts=now)
+        self.assertFalse(expired["active"])
+        self.assertEqual(expired["window_used"], 0)
+
+    def test_parse_upstream_reset_seconds(self):
+        now = 1_800_000_000.0
+        future_iso = datetime.fromtimestamp(now + 1800, tz=timezone.utc).isoformat()
+        payload = json.dumps(
+            {"error": {"details": [{"metadata": {"quotaResetTimeStamp": future_iso}}]}}
+        )
+        parsed = parse_upstream_reset_seconds(payload, now_ts=now)
+        self.assertIsNotNone(parsed)
+        self.assertAlmostEqual(parsed, 1800, delta=2)
+
+        delay_payload = json.dumps({"quotaResetDelay": "1h30m15s"})
+        self.assertEqual(
+            parse_upstream_reset_seconds(delay_payload, now_ts=now),
+            5415.0,
+        )
+
+        self.assertEqual(
+            parse_upstream_reset_seconds("HTTP 429 Retry-After: 45", now_ts=now),
+            45.0,
+        )
+        self.assertIsNone(parse_upstream_reset_seconds("no reset hint", now_ts=now))
+
+
+class TestDatabaseMigrationsAndTelemetry(unittest.IsolatedAsyncioTestCase):
+    async def test_request_logs_migration_backfill_and_telemetry(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.db")
+            # Create a legacy request_logs table without the 4 new columns
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """
+                CREATE TABLE request_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    token_id INTEGER,
+                    operation TEXT NOT NULL,
+                    request_body TEXT,
+                    response_body TEXT,
+                    status_code INTEGER NOT NULL,
+                    duration REAL NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO request_logs (token_id, operation, request_body, response_body, status_code, duration)
+                VALUES (1, 'generate_image', ?, '{"ok":true}', 200, 3.2)
+                """,
+                (json.dumps({"model": "nano-banana-3-landscape-2k"}),),
+            )
+            conn.commit()
+            conn.close()
+
+            db = Database(db_path=db_path)
+            await db.init_db()
+
+            logs = await db.get_logs(limit=10)
+            self.assertEqual(len(logs), 1)
+            self.assertEqual(logs[0]["model_name"], "nano-banana-3-landscape-2k")
+            self.assertEqual(logs[0]["image_type"], "NB3 · 2K")
+            self.assertEqual(logs[0]["quota_scope"], "image:nano-banana-3")
+
+            # Insert new log with explicit failure_category and verify get_log_detail
+            log_id = await db.add_request_log(
+                RequestLog(
+                    token_id=1,
+                    operation="generate_image",
+                    request_body=json.dumps({"model": "nano-banana-3-landscape"}),
+                    response_body=json.dumps({"error": "USER_REQUESTS_THROTTLED"}),
+                    status_code=429,
+                    duration=1.1,
+                    model_name="nano-banana-3-landscape",
+                    image_type="NB3 · 1K",
+                    quota_scope="image:nano-banana-3",
+                    failure_category="soft_throttle",
+                )
+            )
+            detail = await db.get_log_detail(log_id)
+            self.assertEqual(detail["image_type"], "NB3 · 1K")
+            self.assertEqual(detail["failure_category"], "soft_throttle")
+
+            # Verify CAS preserve_active on upsert_token_quota_cooldown
+            now_wall = time.time()
+            first_until = now_wall + 7200
+            second_until = now_wall + 21600
+            await db.upsert_token_quota_cooldown(
+                token_id=1,
+                scope_key="image:nano-banana-3",
+                expires_at=first_until,
+                credits=100,
+                preserve_active=True,
+            )
+            await db.upsert_token_quota_cooldown(
+                token_id=1,
+                scope_key="image:nano-banana-3",
+                expires_at=second_until,
+                credits=99,
+                preserve_active=True,
+            )
+            active_rows = await db.get_active_token_quota_cooldowns()
+            self.assertEqual(len(active_rows), 1)
+            self.assertAlmostEqual(active_rows[0]["expires_at"], first_until, delta=2)
+
+            # Record usage events and verify chaining window in telemetry summary
+            await db.add_token(
+                Token(
+                    st="st-1",
+                    email="u1@example.com",
+                    user_paygate_tier="PAYGATE_TIER_TWO",
+                    is_active=True,
+                )
+            )
+            await db.record_quota_usage_event(
+                token_id=1,
+                scope="image",
+                model="nano-banana-3-landscape-2k",
+                image_type="NB3 · 2K",
+                resolution="2K",
+            )
+            await db.record_quota_event(
+                token_id=1,
+                scope="image",
+                model="nano-banana-3-landscape",
+                event_type="soft_throttle",
+                detail="USER_REQUESTS_THROTTLED",
+            )
+
+            summary = await db.get_quota_telemetry_summary(
+                token_runtime_health={
+                    1: {"health_score": 0.88, "pacing_gear": 2, "pacing_gap_ms": 1200, "is_warm": True}
+                }
+            )
+            rows = summary["per_account_models"]
+            nb3_row = next(
+                r for r in rows if r["token_id"] == 1 and r["model_family"] == "nano-banana-3"
+            )
+            self.assertTrue(nb3_row["window_active"])
+            self.assertEqual(nb3_row["window_used"], 1)
+            self.assertEqual(nb3_row["soft_throttle_hits_7d"], 1)
+            self.assertEqual(nb3_row["image_types_24h"].get("NB3 · 2K"), 1)
+            self.assertAlmostEqual(nb3_row["health_score"], 0.88, places=2)
+            self.assertEqual(nb3_row["pacing_gear"], 2)
+
+
+class TestLoadBalancerResilience(unittest.IsolatedAsyncioTestCase):
+    def _make_lb(self, tokens):
+        tm = AsyncMock()
+        tm.get_active_tokens = AsyncMock(return_value=tokens)
+        tm.ensure_valid_token = AsyncMock(side_effect=lambda tok, **kwargs: tok)
+        tm.needs_at_refresh = MagicMock(return_value=False)
+        tm.db = AsyncMock()
+        tm.db.upsert_token_quota_cooldown = AsyncMock()
+        tm.db.delete_token_quota_cooldown = AsyncMock()
+        tm.db.get_active_token_quota_cooldowns = AsyncMock(return_value=[])
+        tm.db.get_active_window_usage_map = AsyncMock(return_value={})
+        cm = AsyncMock()
+        cm.is_image_available = AsyncMock(return_value=True)
+        cm.is_video_available = AsyncMock(return_value=True)
+        cm.get_image_inflight = AsyncMock(return_value=0)
+        cm.get_image_remaining = AsyncMock(return_value=2)
+        cm.get_video_inflight = AsyncMock(return_value=0)
+        cm.get_video_remaining = AsyncMock(return_value=1)
+        return LoadBalancer(tm, cm)
+
+    async def test_single_flight_probe_lease_prevents_herd(self):
+        token = Token(id=1, st="st", email="a@example.com", is_active=True, image_enabled=True)
+        lb = self._make_lb([token])
+        lb.mark_quota_cooldown(1, "image", seconds=3600, model="nano-banana-3")
+        # Age last_probe_at past probe interval
+        key = (1, "image:nano-banana-3")
+        lb._quota_last_probe[key] = time.monotonic() - (QUOTA_PROBE_INTERVAL_SECONDS + 10)
+
+        first = await lb.select_token(
+            for_image_generation=True,
+            model="nano-banana-3-landscape",
+            skip_quota_exhausted=True,
+            allow_quota_probe=True,
+        )
+        self.assertIsNotNone(first)
+        self.assertEqual(first.id, 1)
+
+        # Concurrent second call while probe lease is held must NOT probe the same token again
+        second = await lb.select_token(
+            for_image_generation=True,
+            model="nano-banana-3-landscape",
+            skip_quota_exhausted=True,
+            allow_quota_probe=True,
+        )
+        self.assertIsNone(second)
+
+        # Releasing probe lease clears inflight lock
+        lb.release_probe_lease(1, "image", model="nano-banana-3")
+        self.assertNotIn(key, lb._quota_probe_inflight)
+
+    async def test_cas_cooldown_does_not_extend_active_lock(self):
+        lb = self._make_lb([])
+        lb.mark_quota_cooldown(1, "image", seconds=1200, model="nano-banana-3")
+        key = (1, "image:nano-banana-3")
+        first_until = lb._quota_cooldown[key]
+
+        lb.mark_quota_cooldown(1, "image", seconds=7200, model="nano-banana-3")
+        after_until = lb._quota_cooldown[key]
+        self.assertEqual(first_until, after_until)
+
+    async def test_soft_throttle_vs_hard_risk_and_penalty_memory(self):
+        lb = self._make_lb([])
+        lb.mark_soft_throttle(1, "image", seconds=35, model="nano-banana-3")
+        self.assertEqual(lb._pacing_gear[1], 2)
+        self.assertAlmostEqual(lb.get_token_health(1), 0.88, places=2)
+        self.assertNotIn((1, "image"), lb._risk_streak)
+
+        # Hard risk escalates even after natural expiry within 30m penalty memory
+        first_dur = lb.mark_risk_cooldown(1, "image")
+        self.assertEqual(first_dur, RISK_COOLDOWN_SECONDS)
+        # Simulate natural expiry via _expire_key -> escalates from 300s to 900s via 30m penalty memory
+        lb._expire_key((1, "image"))
+        second_dur = lb.mark_risk_cooldown(1, "image")
+        self.assertGreater(second_dur, RISK_COOLDOWN_SECONDS)
+        self.assertEqual(second_dur, 900)
+
+        # Explicit clear resets streak & penalty memory
+        lb.clear_quota_cooldown(1, "image")
+        third_dur = lb.mark_risk_cooldown(1, "image")
+        self.assertEqual(third_dur, RISK_COOLDOWN_SECONDS)
+
+    async def test_soft_cap_deprioritizes_near_limit_token(self):
+        t1 = Token(id=1, st="s1", email="t1@example.com", user_paygate_tier="PAYGATE_TIER_TWO", is_active=True, image_enabled=True)
+        t2 = Token(id=2, st="s2", email="t2@example.com", user_paygate_tier="PAYGATE_TIER_TWO", is_active=True, image_enabled=True)
+        lb = self._make_lb([t1, t2])
+        # Mark t1 at 550/600 (> 90% soft cap), t2 at 10/600
+        lb._window_usage_counts[(1, "image:nano-banana-3")] = 550
+        lb._window_usage_counts[(2, "image:nano-banana-3")] = 10
+
+        selected = await lb.select_token(for_image_generation=True, model="nano-banana-3-landscape")
+        self.assertEqual(selected.id, 2)
+
+    async def test_warmup_gate_serializes_cold_token_until_first_success(self):
+        lb = self._make_lb([])
+        order = []
+
+        async def worker(idx):
+            async with lb.warmup_gate(42):
+                order.append(f"enter-{idx}")
+                await asyncio.sleep(0.03)
+                order.append(f"exit-{idx}")
+
+        await asyncio.gather(worker(1), worker(2))
+        self.assertEqual(order[0][:5], "enter")
+        self.assertEqual(order[1][:4], "exit")
+
+        lb.record_generation_success(42, scope="image", model="nano-banana-3")
+        self.assertIn(42, lb._warm_tokens)
+
+
+class TestCookiesFlowClientEgressAndAlerts(unittest.IsolatedAsyncioTestCase):
+    def test_grecaptcha_cookie_is_stripped_everywhere(self):
+        raw_header = "__Secure-next-auth.session-token=tok123; _GRECAPTCHA=poisoned_token; SID=abc"
+        parsed = parse_browser_cookie_payload(raw_header)
+        names = {item["name"].lower() for item in parsed}
+        self.assertNotIn("_grecaptcha", names)
+        self.assertIn("sid", names)
+
+        jar = FlowCookieJar(raw_header)
+        exported = json.loads(jar.export_storage())
+        exported_names = {item["name"].lower() for item in exported}
+        self.assertNotIn("_grecaptcha", exported_names)
+        self.assertIn("sid", exported_names)
+
+    def test_image_result_error_and_nzlxg_next_refresh_at(self):
+        err = ImageResultError("post-acceptance parse failure")
+        self.assertTrue(err.outcome_unknown)
+
+        values = [None, None, None, None, None, None, [1_800_000_000]]
+        self.assertEqual(_extract_nzlxg_next_refresh_at(values), 1_800_000_000)
+        self.assertIsNone(_extract_nzlxg_next_refresh_at([]))
+
+    async def test_egress_slot_circuit_breaker_skips_poisoned_slot(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "egress_failover.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "enabled": True,
+                        "proxy_scheme": "socks5",
+                        "proxy_host": "10.0.0.1",
+                        "proxy_port": 1080,
+                        "proxy_password": "pw",
+                        "risk_failure_threshold": 2,
+                        "chains": {
+                            "t1@example.com": ["slot=kr1", "slot=kr2", "slot=kr3"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            token = Token(
+                id=1,
+                st="st",
+                email="t1@example.com",
+                is_active=True,
+                proxy_url="socks5://slot=kr1:pw@10.0.0.1:1080",
+            )
+            db = AsyncMock()
+            db.get_token = AsyncMock(return_value=token)
+            db.get_all_tokens = AsyncMock(return_value=[token])
+            db.update_token = AsyncMock()
+
+            mgr = EgressFailoverManager(db=db, config_path=cfg_path)
+            mgr.probe_proxy = AsyncMock(return_value=(True, None))
+
+            # Trip circuit breaker on slot=kr2
+            mgr.trip_slot_breaker("slot=kr2", "previous risk strike")
+            self.assertTrue(mgr.is_slot_breaker_open("slot=kr2"))
+
+            # 2 risk rejections on slot=kr1 -> should skip open slot=kr2 and promote slot=kr3
+            await mgr.record_risk_rejection(token_id=1, reason="risk1")
+            promoted = await mgr.record_risk_rejection(token_id=1, reason="risk2")
+            self.assertEqual(promoted, "slot=kr3")
+            self.assertTrue(mgr.is_slot_breaker_open("slot=kr1"))
+
+            # Success on slot=kr2 resets its breaker
+            mgr.record_generation_success(
+                token_id=1,
+                proxy_url="socks5://slot=kr2:pw@10.0.0.1:1080",
+            )
+            self.assertFalse(mgr.is_slot_breaker_open("slot=kr2"))
+
+    async def test_alert_notifier_grace_cancel_recovery_and_hmac(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "alerts.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "enabled": True,
+                        "webhook_url": "http://example.invalid/hook",
+                        "webhook_secret": "super-secret",
+                        "cooldown_seconds": 0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            notifier = AlertNotifier(config_path=cfg_path)
+            sent = []
+
+            async def fake_post(url, data=None, headers=None, **kwargs):
+                sent.append((url, data, headers))
+
+                class _Resp:
+                    status_code = 200
+
+                return _Resp()
+
+            with patch("src.services.alert_notifier.AsyncSession") as mock_session_cls:
+                mock_session = AsyncMock()
+                mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+                mock_session.__aexit__ = AsyncMock(return_value=None)
+                mock_session.post = AsyncMock(side_effect=fake_post)
+                mock_session_cls.return_value = mock_session
+
+                # 1. Grace window cancels before firing when recovered quickly
+                notifier.notify_delayed(
+                    "egress_down",
+                    title="Down",
+                    message="Down",
+                    dedup_key="slot1",
+                    grace_seconds=0.5,
+                )
+                await asyncio.sleep(0.05)
+                notifier.mark_recovered("egress_down", dedup_key="slot1", message="Back up")
+                await asyncio.sleep(0.1)
+                await notifier.flush()
+                self.assertEqual(len(sent), 0)
+
+                # 2. Grace window fires after delay, then recovery sends edge-triggered notice + HMAC header
+                notifier.notify_delayed(
+                    "pool_down",
+                    title="Pool Down",
+                    message="All accounts down",
+                    dedup_key="pool",
+                    grace_seconds=0.05,
+                )
+                await asyncio.sleep(0.12)
+                await notifier.flush()
+                self.assertEqual(len(sent), 1)
+                _, raw_body, headers = sent[0]
+                payload = json.loads(raw_body.decode("utf-8"))
+                self.assertEqual(payload["event"], "pool_down")
+                self.assertIn("X-Webhook-Signature", headers)
+                expected_sig = "sha256=" + hmac.new(
+                    b"super-secret",
+                    raw_body,
+                    hashlib.sha256,
+                ).hexdigest()
+                self.assertEqual(headers["X-Webhook-Signature"], expected_sig)
+
+                notifier.mark_recovered("pool_down", dedup_key="pool", message="Pool healthy again")
+                await notifier.flush()
+                self.assertEqual(len(sent), 2)
+                rec_payload = json.loads(sent[1][1].decode("utf-8"))
+                self.assertEqual(rec_payload["event"], "pool_down_recovered")
+
+
+if __name__ == "__main__":
+    unittest.main()

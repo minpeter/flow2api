@@ -114,6 +114,10 @@ class RequestLog(BaseModel):
     id: Optional[int] = None
     token_id: Optional[int] = None
     operation: str
+    model_name: Optional[str] = None
+    image_type: Optional[str] = None
+    quota_scope: Optional[str] = None
+    failure_category: Optional[str] = None
     request_body: Optional[str] = None
     response_body: Optional[str] = None
     status_code: int

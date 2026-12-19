@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -18,6 +20,7 @@ from ..core.logger import debug_logger
 
 DEFAULT_ALERTS_CONFIG_PATH = Path("config/alerts.json")
 DEFAULT_COOLDOWN_SECONDS = 900
+DEFAULT_GRACE_SECONDS = 2100
 DEFAULT_MIN_VIDEO_TOKENS = 2
 RECENT_ALERTS_MAXLEN = 50
 
@@ -95,6 +98,10 @@ class AlertNotifier:
         self._recent_alerts: Deque[Dict[str, Any]] = deque(maxlen=max(1, int(max_recent)))
         self._cooldowns: Dict[Tuple[str, str], float] = {}
         self._pending_tasks: Set[asyncio.Task] = set()
+        # Delayed anti-flap alerts: (event_type, dedup_key) -> scheduled asyncio.Task
+        self._delayed_tasks: Dict[Tuple[str, str], asyncio.Task] = {}
+        # Active alert latches for edge-triggered recovery notifications
+        self._active_latches: Set[Tuple[str, str]] = set()
 
     def _load_config(self) -> Dict[str, Any]:
         file_cfg: Dict[str, Any] = {}
@@ -150,12 +157,27 @@ class AlertNotifier:
         except Exception:
             timeout_seconds = 10
 
+        webhook_secret = str(
+            os.environ.get("FLOW2API_ALERT_WEBHOOK_SECRET")
+            or file_cfg.get("webhook_secret")
+            or ""
+        ).strip()
+        raw_grace = os.environ.get("FLOW2API_ALERT_GRACE_SECONDS")
+        if raw_grace is None or raw_grace.strip() == "":
+            raw_grace = file_cfg.get("grace_seconds", DEFAULT_GRACE_SECONDS)
+        try:
+            grace_seconds = max(0, int(raw_grace))
+        except Exception:
+            grace_seconds = DEFAULT_GRACE_SECONDS
+
         return {
             "enabled": enabled,
             "webhook_url": webhook_url,
+            "webhook_secret": webhook_secret,
             "telegram_bot_token": telegram_bot_token,
             "telegram_chat_id": telegram_chat_id,
             "cooldown_seconds": cooldown_seconds,
+            "grace_seconds": grace_seconds,
             "min_video_tokens": min_video_tokens,
             "timeout_seconds": timeout_seconds,
         }
@@ -185,13 +207,26 @@ class AlertNotifier:
         return "\n".join(lines)
 
     async def _post_json(
-        self, url: str, payload: Dict[str, Any], *, timeout: int = 10
+        self,
+        url: str,
+        payload: Dict[str, Any],
+        *,
+        timeout: int = 10,
+        hmac_secret: str = "",
     ) -> Tuple[bool, str]:
         try:
+            raw_body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            if hmac_secret:
+                sig = hmac.new(
+                    hmac_secret.encode("utf-8"), raw_body, hashlib.sha256
+                ).hexdigest()
+                headers["X-Webhook-Signature"] = f"sha256={sig}"
             async with AsyncSession(trust_env=False) as session:
                 resp = await session.post(
                     url,
-                    json=payload,
+                    data=raw_body,
+                    headers=headers,
                     timeout=timeout,
                 )
                 status = int(getattr(resp, "status_code", 0) or 0)
@@ -221,9 +256,20 @@ class AlertNotifier:
                 "text": formatted_text,
                 "content": formatted_text,
             }
-            ok, detail = await self._post_json(
-                webhook_url, webhook_payload, timeout=timeout
-            )
+            webhook_secret = str(cfg.get("webhook_secret") or "")
+            if webhook_secret:
+                ok, detail = await self._post_json(
+                    webhook_url,
+                    webhook_payload,
+                    timeout=timeout,
+                    hmac_secret=webhook_secret,
+                )
+            else:
+                ok, detail = await self._post_json(
+                    webhook_url,
+                    webhook_payload,
+                    timeout=timeout,
+                )
             results["webhook"] = {"ok": ok, "detail": detail}
             if not ok:
                 debug_logger.log_warning(
@@ -303,6 +349,7 @@ class AlertNotifier:
             return None
 
         self._cooldowns[(event, dedup)] = now_mono
+        self._active_latches.add((event, dedup))
         record: Dict[str, Any] = {
             "event": event,
             "severity": str(severity or "warning").strip().lower(),
@@ -342,6 +389,7 @@ class AlertNotifier:
             return None
 
         self._cooldowns[(event, dedup)] = now_mono
+        self._active_latches.add((event, dedup))
         record: Dict[str, Any] = {
             "event": event,
             "severity": str(severity or "warning").strip().lower(),
@@ -355,6 +403,93 @@ class AlertNotifier:
         self._recent_alerts.append(record)
         await self._deliver_record(record, cfg)
         return record
+
+    def notify_delayed(
+        self,
+        event_type: str,
+        *,
+        title: Optional[str] = None,
+        message: str = "",
+        severity: str = "warning",
+        dedup_key: str = "",
+        details: Optional[Dict[str, Any]] = None,
+        grace_seconds: Optional[float] = None,
+    ) -> bool:
+        """Schedule a sustained-outage alert after grace_seconds; cancel silently if recovered before expiry."""
+        cfg = self._load_config()
+        if not cfg.get("enabled", True):
+            return False
+        event = str(event_type or "alert").strip()
+        dedup = str(dedup_key or "").strip()
+        key = (event, dedup)
+        if key in self._delayed_tasks and not self._delayed_tasks[key].done():
+            return False
+        delay = float(cfg.get("grace_seconds", DEFAULT_GRACE_SECONDS)) if grace_seconds is None else max(0.0, float(grace_seconds))
+        if delay <= 0:
+            self.notify(
+                event,
+                title=title,
+                message=message,
+                severity=severity,
+                dedup_key=dedup,
+                details=details,
+            )
+            return True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+        async def _delayed_runner() -> None:
+            try:
+                await asyncio.sleep(delay)
+                self._delayed_tasks.pop(key, None)
+                self.notify(
+                    event,
+                    title=title,
+                    message=message,
+                    severity=severity,
+                    dedup_key=dedup,
+                    details=details,
+                )
+            except asyncio.CancelledError:
+                self._delayed_tasks.pop(key, None)
+
+        task = loop.create_task(_delayed_runner())
+        self._delayed_tasks[key] = task
+        return True
+
+    def mark_recovered(
+        self,
+        event_type: str,
+        *,
+        dedup_key: str = "",
+        title: Optional[str] = None,
+        message: str = "",
+        details: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Cancel pending grace-window alert or emit an edge-triggered recovery notice if already alerted."""
+        event = str(event_type or "alert").strip()
+        dedup = str(dedup_key or "").strip()
+        key = (event, dedup)
+        pending = self._delayed_tasks.pop(key, None)
+        if pending is not None and not pending.done():
+            pending.cancel()
+            return False
+        if key in self._active_latches:
+            self._active_latches.discard(key)
+            self._cooldowns.pop(key, None)
+            self.notify(
+                f"{event}_recovered",
+                title=title or f"Recovered: {event}",
+                message=message or f"{event} ({dedup}) has recovered.",
+                severity="info",
+                dedup_key=dedup,
+                details=details,
+                force=True,
+            )
+            return True
+        return False
 
     async def send_test_alert(
         self, message: str = "Flow2API test alert"

@@ -1,38 +1,87 @@
-"""Load balancing module for Flow2API"""
+"""Load balancing module for Flow2API with single-flight quota probing,
+chaining-window awareness, AIMD pacing, cold-start warm-up, health scoring,
+tier-overkill cost routing, and LRU/least-used spreading."""
+
+from __future__ import annotations
 
 import asyncio
+import os
 import random
 import time
-from typing import Optional, Dict, Iterable
-from ..core.models import Token
-from ..core.config import config
+from contextlib import asynccontextmanager
+from typing import Any, Dict, Iterable, Optional
+
 from ..core.account_tiers import (
     get_paygate_tier_label,
+    get_paygate_tier_rank,
     get_required_paygate_tier_for_model,
     normalize_user_paygate_tier,
     supports_model_for_tier,
 )
-from ..core.quota_models import normalize_quota_model_family
-from .concurrency_manager import ConcurrencyManager
+from ..core.config import config
 from ..core.logger import debug_logger
+from ..core.models import Token
+from ..core.quota_models import (
+    get_official_daily_cap,
+    normalize_quota_model_family,
+)
+from .concurrency_manager import ConcurrencyManager
 
-# 配额耗尽 (PUBLIC_ERROR_USER_QUOTA_REACHED / PER_MODEL_DAILY_QUOTA_REACHED) 后冷却时长；
-# 期间余额回升（充值/额度刷新）会提前解除
+# Fallback cooldown duration when neither upstream reset timestamp nor chaining window t0 is known
 QUOTA_COOLDOWN_SECONDS = 6 * 3600
-# 全员配额耗尽后，单个账号允许再次做一次恢复探测的最小间隔（秒），
-# 调高至 60 分钟，避免反复撞每日模型限额导致额外风控/封号风险
+# Minimum interval between single-flight recovery probes once all candidates are in quota cooldown
 QUOTA_PROBE_INTERVAL_SECONDS = 3600
-# 全员配额冷却时返回给上游的建议 Retry-After（秒）
+# Single-flight probe lease duration (acquired before any await to prevent concurrent probe bursts)
+QUOTA_PROBE_LEASE_SECONDS = 300
+# Suggested Retry-After when all accounts are in quota cooldown
 QUOTA_EXHAUSTED_RETRY_AFTER_SECONDS = 60
-# 风控拒绝 (PUBLIC_ERROR_UNUSUAL_ACTIVITY) 后降低该 token 优先级的时长：
-# 连续被拒按倍数递增 (5m -> 15m -> 45m -> 60m)，成功一次即重置
+
+# Hard risk (PUBLIC_ERROR_UNUSUAL_ACTIVITY / TOO_MUCH_TRAFFIC) escalating cooldown:
+# 5m -> 15m -> 45m -> 60m
 RISK_COOLDOWN_SECONDS = 300
 RISK_COOLDOWN_MULTIPLIER = 3
 RISK_COOLDOWN_MAX_SECONDS = 3600
+# Remember last risk level for 30 minutes across natural cooldown expiries to stop flapping accounts
+RISK_PENALTY_MEMORY_SECONDS = 1800
+
+# Soft velocity throttle (PUBLIC_ERROR_USER_REQUESTS_THROTTLED / CONCURRENT_LIMIT_REACHED)
+SOFT_THROTTLE_COOLDOWN_SECONDS = 35.0
+
+# Per-account AIMD start-gap pacing ladder (ms), inspired by flow-fixer & flowgoogle2api
+PACING_GEARS_MS = (400, 750, 1200, 2000, 3500, 5500, 9000)
+PACING_JITTER_MAX_MS = 400
+PACING_CLIMB_SUCCESS_STREAK = 8
+UPSCALE_2K_EXTRA_DELAY_MIN_MS = 800
+UPSCALE_2K_EXTRA_DELAY_MAX_MS = 1200
+
+# Health score bounds & asymmetric feedback
+HEALTH_MIN = 0.15
+HEALTH_MAX = 1.0
+HEALTH_RECOVERY_STEP = 0.08
+
+# Soft-cap utilization ratio for deprioritizing accounts nearing daily cap (0.90 = 90%)
+DEFAULT_SOFT_CAP_RATIO = 0.90
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return float(raw.strip())
+    except Exception:
+        return default
 
 
 class LoadBalancer:
-    """Token load balancer with load-aware selection"""
+    """Token load balancer with load-aware, health-aware, and WAF-safe selection."""
 
     def __init__(
         self, token_manager, concurrency_manager: Optional[ConcurrencyManager] = None
@@ -48,16 +97,35 @@ class LoadBalancer:
             "default": None,
         }
         self._rr_lock = asyncio.Lock()
-        # (token_id, "image"/"video" 或 "image:<model>"/"video:<model>") -> monotonic expiry
+
+        # (token_id, "image"/"video" or "image:<family>"/"video:<family>") -> monotonic expiry
         self._quota_cooldown: Dict[tuple[int, str], float] = {}
-        # 配额耗尽时记录的余额；余额高于该值说明已充值，解除冷却
+        # Credits snapshot at quota exhaustion; higher credits clears cooldown early
         self._quota_credits: Dict[tuple[int, str], int] = {}
-        # 显式标记配额/每日限额耗尽（包含 credits=None 的每日模型限额冷却）
+        # Keys explicitly marked as quota / daily model limit exhausted
         self._quota_exhausted: set[tuple[int, str]] = set()
-        # 配额耗尽 key 最近一次标记/探测的 monotonic 时间戳，用于限频恢复探测
+        # Keys marked as soft velocity throttled (USER_REQUESTS_THROTTLED)
+        self._soft_throttle_keys: set[tuple[int, str]] = set()
+        # Last probe monotonic timestamp per quota-exhausted key
         self._quota_last_probe: Dict[tuple[int, str], float] = {}
-        # 连续风控次数，用于递增风控冷却
+        # Single-flight probe lease monotonic expiry (prevents burst probe races across awaits)
+        self._quota_probe_inflight: Dict[tuple[int, str], float] = {}
+        # Consecutive hard risk rejections per (token_id, scope)
         self._risk_streak: Dict[tuple[int, str], int] = {}
+        # Penalty memory: (token_id, scope) -> (last_streak, expires_mono)
+        self._risk_penalty_memory: Dict[tuple[int, str], tuple[int, float]] = {}
+
+        # Per-account runtime health, recency (LRU), AIMD pacing, warm-up ramp, and 24h window cache
+        self._health_score: Dict[int, float] = {}
+        self._last_used_mono: Dict[int, float] = {}
+        self._pacing_gear: Dict[int, int] = {}
+        self._pacing_ok_streak: Dict[int, int] = {}
+        self._pacing_last_submit_mono: Dict[int, float] = {}
+        self._pacing_locks: Dict[int, asyncio.Lock] = {}
+        self._warm_tokens: set[int] = set()
+        self._warmup_locks: Dict[int, asyncio.Lock] = {}
+        # (token_id, "scope:family") -> active 24h chaining-window count
+        self._window_usage_counts: Dict[tuple[int, str], int] = {}
 
     @staticmethod
     def _scope(for_image_generation: bool, for_video_generation: bool) -> Optional[str]:
@@ -96,57 +164,71 @@ class LoadBalancer:
         except RuntimeError:
             coro.close()
 
+    # ------------------------------------------------------------------
+    # Persistence & telemetry snapshots
+    # ------------------------------------------------------------------
     async def load_persisted_cooldowns(self) -> int:
-        """Restore active quota cooldowns from SQLite after service restart/deploy."""
+        """Restore active quota cooldowns & active 24h chaining-window usage from SQLite."""
         db = self._get_db()
-        if db is None or not hasattr(db, "get_active_token_quota_cooldowns"):
+        if db is None:
             return 0
-        try:
-            rows = await db.get_active_token_quota_cooldowns()
-        except Exception as exc:
-            debug_logger.log_warning(
-                f"[LOAD_BALANCER] failed to load persisted quota cooldowns: {exc}"
-            )
-            return 0
-        wall_now = time.time()
-        mono_now = time.monotonic()
         loaded = 0
-        for row in rows:
-            remaining = float(row.get("expires_at") or 0) - wall_now
-            if remaining <= 0:
-                continue
-            key = (int(row["token_id"]), str(row["scope_key"]))
-            self._quota_cooldown[key] = mono_now + remaining
-            self._quota_exhausted.add(key)
-            # Treat restored cooldown as freshly probed so restarts never trigger an immediate probe burst
-            self._quota_last_probe[key] = mono_now
-            credits = row.get("credits")
-            if credits is not None:
-                self._quota_credits[key] = int(credits)
-            loaded += 1
-        if loaded:
-            debug_logger.log_info(
-                f"[LOAD_BALANCER] Restored {loaded} persisted quota cooldown(s) from SQLite"
-            )
+        if hasattr(db, "get_active_token_quota_cooldowns"):
+            try:
+                rows = await db.get_active_token_quota_cooldowns()
+            except Exception as exc:
+                debug_logger.log_warning(
+                    f"[LOAD_BALANCER] failed to load persisted quota cooldowns: {exc}"
+                )
+                rows = []
+            wall_now = time.time()
+            mono_now = time.monotonic()
+            for row in rows:
+                remaining = float(row.get("expires_at") or 0) - wall_now
+                if remaining <= 0:
+                    continue
+                key = (int(row["token_id"]), str(row["scope_key"]))
+                self._quota_cooldown[key] = mono_now + remaining
+                self._quota_exhausted.add(key)
+                # Treat restored cooldown as freshly probed so restarts never trigger a probe burst
+                self._quota_last_probe[key] = mono_now
+                credits = row.get("credits")
+                if credits is not None:
+                    self._quota_credits[key] = int(credits)
+                loaded += 1
+            if loaded:
+                debug_logger.log_info(
+                    f"[LOAD_BALANCER] Restored {loaded} persisted quota cooldown(s) from SQLite"
+                )
+        if hasattr(db, "get_active_window_usage_map"):
+            try:
+                usage_map = await db.get_active_window_usage_map()
+                if isinstance(usage_map, dict):
+                    self._window_usage_counts.update(usage_map)
+            except Exception as exc:
+                debug_logger.log_warning(
+                    f"[LOAD_BALANCER] failed to load active 24h window counts: {exc}"
+                )
         return loaded
 
     def get_active_cooldowns_snapshot(self) -> list[dict]:
-        """Return active quota & risk cooldowns for monitoring API and Prometheus."""
+        """Return active quota, soft-throttle & risk cooldowns for monitoring API and Prometheus."""
         mono_now = time.monotonic()
         snapshot = []
         for key, expires_at in list(self._quota_cooldown.items()):
             remaining = expires_at - mono_now
             if remaining <= 0:
-                self._quota_cooldown.pop(key, None)
-                self._quota_credits.pop(key, None)
-                self._quota_last_probe.pop(key, None)
-                self._quota_exhausted.discard(key)
+                self._expire_key(key)
                 continue
             token_id, scope_key = key
+            is_soft = key in self._soft_throttle_keys
             is_quota = (
-                key in self._quota_exhausted
-                or key in self._quota_credits
-                or ":" in scope_key
+                not is_soft
+                and (
+                    key in self._quota_exhausted
+                    or key in self._quota_credits
+                    or ":" in scope_key
+                )
             )
             last_probe = self._quota_last_probe.get(key)
             next_probe = (
@@ -161,12 +243,166 @@ class LoadBalancer:
                     "remaining_seconds": int(remaining),
                     "next_probe_seconds": int(next_probe),
                     "is_quota": is_quota,
+                    "is_soft_throttle": is_soft,
                     "risk_streak": int(self._risk_streak.get(key, 0)),
                 }
             )
         snapshot.sort(key=lambda item: (item["token_id"], item["scope_key"]))
         return snapshot
 
+    def get_token_runtime_health_snapshot(self) -> Dict[int, Dict[str, Any]]:
+        """Expose per-token health score, AIMD pacing gear, and warm-up state."""
+        mono_now = time.monotonic()
+        token_ids = (
+            set(self._health_score)
+            | set(self._pacing_gear)
+            | set(self._last_used_mono)
+            | set(self._warm_tokens)
+        )
+        out: Dict[int, Dict[str, Any]] = {}
+        for tid in token_ids:
+            gear = max(0, min(len(PACING_GEARS_MS) - 1, int(self._pacing_gear.get(tid, 0))))
+            last_used = self._last_used_mono.get(tid)
+            out[tid] = {
+                "health_score": round(float(self._health_score.get(tid, HEALTH_MAX)), 3),
+                "pacing_gear": gear,
+                "pacing_gap_ms": int(PACING_GEARS_MS[gear]),
+                "is_warm": tid in self._warm_tokens,
+                "last_used_age_s": round(mono_now - last_used, 1) if last_used is not None else None,
+            }
+        return out
+
+    # ------------------------------------------------------------------
+    # Health, AIMD pacing, and cold-start warm-up ramp
+    # ------------------------------------------------------------------
+    def get_token_health(self, token_id: int) -> float:
+        return float(self._health_score.get(token_id, HEALTH_MAX))
+
+    def _decay_health(self, token_id: int, factor: float) -> float:
+        current = float(self._health_score.get(token_id, HEALTH_MAX))
+        updated = max(HEALTH_MIN, min(HEALTH_MAX, current * factor))
+        self._health_score[token_id] = updated
+        return updated
+
+    def mark_token_cold(self, token_id: int) -> None:
+        """Re-arm serial cold-start warm-up ramp (e.g. after WAF strike or browser recycle)."""
+        self._warm_tokens.discard(token_id)
+
+    def _get_pacing_lock(self, token_id: int) -> asyncio.Lock:
+        lock = self._pacing_locks.get(token_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._pacing_locks[token_id] = lock
+        return lock
+
+    def _get_warmup_lock(self, token_id: int) -> asyncio.Lock:
+        lock = self._warmup_locks.get(token_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._warmup_locks[token_id] = lock
+        return lock
+
+    @asynccontextmanager
+    async def warmup_gate(self, token_id: int):
+        """Serialize submissions on a cold account until its first generation succeeds."""
+        if not _env_bool("FLOW2API_COLD_WARMUP_ENABLED", True) or token_id in self._warm_tokens:
+            yield
+            return
+        lock = self._get_warmup_lock(token_id)
+        async with lock:
+            yield
+
+    async def pace_account_start(
+        self, token_id: int, *, is_upscale_2k: bool = False
+    ) -> int:
+        """Enforce per-account AIMD inter-start gap with jitter (and extra delay before 2K upscale).
+
+        Returns actual wait time in milliseconds.
+        """
+        if not _env_bool("FLOW2API_ACCOUNT_PACING_ENABLED", True):
+            return 0
+        lock = self._get_pacing_lock(token_id)
+        waited_ms = 0
+        async with lock:
+            gear = max(
+                0, min(len(PACING_GEARS_MS) - 1, int(self._pacing_gear.get(token_id, 0)))
+            )
+            base_gap_s = (
+                PACING_GEARS_MS[gear] + random.uniform(0.0, float(PACING_JITTER_MAX_MS))
+            ) / 1000.0
+            if is_upscale_2k:
+                extra_s = random.uniform(
+                    UPSCALE_2K_EXTRA_DELAY_MIN_MS / 1000.0,
+                    UPSCALE_2K_EXTRA_DELAY_MAX_MS / 1000.0,
+                )
+                now = time.monotonic()
+                sleep_s = extra_s
+                last_sub = self._pacing_last_submit_mono.get(token_id)
+                if last_sub is not None:
+                    min_gap_rem = max(0.0, base_gap_s - (now - last_sub))
+                    sleep_s = max(sleep_s, min_gap_rem)
+                if sleep_s > 0:
+                    await asyncio.sleep(sleep_s)
+                    waited_ms = int(round(sleep_s * 1000.0))
+                self._pacing_last_submit_mono[token_id] = time.monotonic()
+                return waited_ms
+
+            now = time.monotonic()
+            last_sub = self._pacing_last_submit_mono.get(token_id)
+            if last_sub is not None:
+                elapsed = now - last_sub
+                if elapsed < base_gap_s:
+                    sleep_s = base_gap_s - elapsed
+                    await asyncio.sleep(sleep_s)
+                    waited_ms = int(round(sleep_s * 1000.0))
+            self._pacing_last_submit_mono[token_id] = time.monotonic()
+        return waited_ms
+
+    def record_generation_success(
+        self,
+        token_id: int,
+        scope: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> bool:
+        """Update health, warm-up state, AIMD pacing, and 24h window cache on generation success."""
+        cleared_quota = self.clear_quota_cooldown(token_id, scope=scope, model=model)
+        self._warm_tokens.add(token_id)
+        current_health = float(self._health_score.get(token_id, HEALTH_MAX))
+        self._health_score[token_id] = min(HEALTH_MAX, current_health + HEALTH_RECOVERY_STEP)
+
+        # AIMD recovery: climb down 1 gear toward fastest after N consecutive clean generations
+        streak = self._pacing_ok_streak.get(token_id, 0) + 1
+        gear = int(self._pacing_gear.get(token_id, 0))
+        if gear > 0 and streak >= PACING_CLIMB_SUCCESS_STREAK:
+            self._pacing_gear[token_id] = gear - 1
+            self._pacing_ok_streak[token_id] = 0
+        else:
+            self._pacing_ok_streak[token_id] = streak
+
+        if scope and model:
+            fam = self._normalize_model(model)
+            if fam:
+                wkey = (token_id, f"{scope}:{fam}")
+                self._window_usage_counts[wkey] = self._window_usage_counts.get(wkey, 0) + 1
+        return cleared_quota
+
+    def release_probe_lease(
+        self, token_id: int, scope: Optional[str] = None, model: Optional[str] = None
+    ) -> None:
+        norm_model = self._normalize_model(model)
+        for key in list(self._quota_probe_inflight):
+            if key[0] != token_id:
+                continue
+            if scope is None:
+                self._quota_probe_inflight.pop(key, None)
+            elif norm_model and key[1] in {scope, f"{scope}:{norm_model}"}:
+                self._quota_probe_inflight.pop(key, None)
+            elif not norm_model and (key[1] == scope or key[1].startswith(f"{scope}:")):
+                self._quota_probe_inflight.pop(key, None)
+
+    # ------------------------------------------------------------------
+    # Cooldown key helpers & state transitions
+    # ------------------------------------------------------------------
     @classmethod
     def _quota_scope_key(
         cls, token_id: int, scope: str, model: Optional[str] = None
@@ -191,6 +427,21 @@ class LoadBalancer:
                 keys.append(key)
         return keys
 
+    def _expire_key(self, key: tuple[int, str]) -> None:
+        """Expire a key naturally (preserving 30m risk penalty memory for anti-flap)."""
+        streak = self._risk_streak.pop(key, 0)
+        if streak > 0:
+            self._risk_penalty_memory[key] = (
+                streak,
+                time.monotonic() + RISK_PENALTY_MEMORY_SECONDS,
+            )
+        self._quota_cooldown.pop(key, None)
+        self._quota_credits.pop(key, None)
+        self._quota_last_probe.pop(key, None)
+        self._quota_probe_inflight.pop(key, None)
+        self._quota_exhausted.discard(key)
+        self._soft_throttle_keys.discard(key)
+
     def _is_key_in_cooldown(
         self, key: tuple[int, str], credits: Optional[int] = None
     ) -> bool:
@@ -198,10 +449,7 @@ class LoadBalancer:
         if expires_at is None:
             return False
         if time.monotonic() >= expires_at:
-            self._quota_cooldown.pop(key, None)
-            self._quota_credits.pop(key, None)
-            self._quota_last_probe.pop(key, None)
-            self._quota_exhausted.discard(key)
+            self._expire_key(key)
             return False
         exhausted_credits = self._quota_credits.get(key)
         if (
@@ -209,11 +457,7 @@ class LoadBalancer:
             and credits is not None
             and credits > exhausted_credits
         ):
-            # 余额比耗尽时高，说明已充值或额度已刷新
-            self._quota_cooldown.pop(key, None)
-            self._quota_credits.pop(key, None)
-            self._quota_last_probe.pop(key, None)
-            self._quota_exhausted.discard(key)
+            self._expire_key(key)
             return False
         return True
 
@@ -224,49 +468,122 @@ class LoadBalancer:
         seconds: float = QUOTA_COOLDOWN_SECONDS,
         credits: Optional[int] = None,
         model: Optional[str] = None,
-    ):
-        """配额耗尽后标记该 token 冷却。
-
-        - 普通积分配额耗尽（model=None）冷却整个 scope，余额回升即提前解除。
-        - 每日模型限额（传入 model）仅冷却 (token_id, scope:model)，不影响同账号其他模型。
-        """
+        *,
+        force_update: bool = False,
+    ) -> float:
+        """Mark quota / per-model daily limit cooldown with CAS protection against burst extensions."""
         key = self._quota_scope_key(token_id, scope, model=model)
         now = time.monotonic()
-        self._quota_cooldown[key] = now + seconds
+        proposed_exp = now + float(seconds)
+        existing_exp = self._quota_cooldown.get(key)
+
+        # CAS guard: if already in active quota cooldown and not forced, never extend longer from concurrent 429s
+        if (
+            not force_update
+            and existing_exp is not None
+            and existing_exp > now
+            and key in self._quota_exhausted
+        ):
+            effective_exp = min(existing_exp, proposed_exp)
+        else:
+            effective_exp = proposed_exp
+
+        effective_seconds = max(1.0, effective_exp - now)
+        self._quota_cooldown[key] = effective_exp
         self._quota_exhausted.add(key)
+        self._soft_throttle_keys.discard(key)
         self._quota_last_probe[key] = now
+        self._quota_probe_inflight.pop(key, None)
         if credits is None:
             self._quota_credits.pop(key, None)
         else:
             self._quota_credits[key] = credits
+
         db = self._get_db()
         if db is not None and hasattr(db, "upsert_token_quota_cooldown"):
             self._schedule_db_task(
                 db.upsert_token_quota_cooldown(
-                    token_id, key[1], time.time() + seconds, credits=credits
+                    token_id,
+                    key[1],
+                    time.time() + effective_seconds,
+                    credits=credits,
+                    preserve_active=not force_update,
                 )
             )
-        target_label = f"{scope}:{self._normalize_model(model)}" if self._normalize_model(model) else scope
+        target_label = (
+            f"{scope}:{self._normalize_model(model)}"
+            if self._normalize_model(model)
+            else scope
+        )
         debug_logger.log_warning(
             f"[LOAD_BALANCER] Token {token_id} {target_label} 配额耗尽 (余额: {credits})，"
-            f"冷却 {int(seconds)}s 内优先使用其他账号"
+            f"冷却 {int(effective_seconds)}s 内优先使用其他账号"
         )
+        return effective_seconds
+
+    def mark_soft_throttle(
+        self,
+        token_id: int,
+        scope: str,
+        seconds: float = SOFT_THROTTLE_COOLDOWN_SECONDS,
+        model: Optional[str] = None,
+    ) -> float:
+        """Soft velocity throttle (USER_REQUESTS_THROTTLED): short backoff + downshift AIMD pacing gear."""
+        key = self._quota_scope_key(token_id, scope, model=model)
+        now = time.monotonic()
+        duration = max(10.0, min(600.0, float(seconds)))
+        expires_at = now + duration
+        # Never shorten an existing longer quota or risk cooldown
+        if self._quota_cooldown.get(key, 0.0) < expires_at:
+            self._quota_cooldown[key] = expires_at
+            if key not in self._quota_exhausted:
+                self._soft_throttle_keys.add(key)
+        # AIMD downshift: step up 2 pacing gears and reset clean streak
+        cur_gear = int(self._pacing_gear.get(token_id, 0))
+        self._pacing_gear[token_id] = min(len(PACING_GEARS_MS) - 1, cur_gear + 2)
+        self._pacing_ok_streak[token_id] = 0
+        self._decay_health(token_id, 0.88)
+        debug_logger.log_warning(
+            f"[LOAD_BALANCER] Token {token_id} {key[1]} 软限速 (USER_REQUESTS_THROTTLED)，"
+            f"短暂避让 {int(duration)}s，pacing gear -> {self._pacing_gear[token_id]}"
+        )
+        return duration
 
     def mark_risk_cooldown(
         self, token_id: int, scope: str, seconds: Optional[float] = None
     ) -> float:
-        """风控拒绝后让该 token 排在候选末尾，连续被拒时冷却递增；不会缩短已有的配额冷却。"""
+        """Hard risk cooldown (UNUSUAL_ACTIVITY): escalate with 30m penalty memory, never shorten quota cooldown."""
         key = (token_id, scope)
-        streak = self._risk_streak.get(key, 0) + 1
+        now = time.monotonic()
+        base_streak = self._risk_streak.get(key, 0)
+        mem = self._risk_penalty_memory.get(key)
+        if mem is not None:
+            mem_streak, mem_exp = mem
+            if now < mem_exp:
+                base_streak = max(base_streak, mem_streak)
+            else:
+                self._risk_penalty_memory.pop(key, None)
+
+        streak = base_streak + 1
         self._risk_streak[key] = streak
+        self._risk_penalty_memory[key] = (streak, now + RISK_PENALTY_MEMORY_SECONDS)
+
         if seconds is None:
             seconds = min(
                 RISK_COOLDOWN_MAX_SECONDS,
                 RISK_COOLDOWN_SECONDS * RISK_COOLDOWN_MULTIPLIER ** (streak - 1),
             )
-        expires_at = time.monotonic() + seconds
-        if self._quota_cooldown.get(key, 0) < expires_at:
+        expires_at = now + seconds
+        if self._quota_cooldown.get(key, 0.0) < expires_at:
             self._quota_cooldown[key] = expires_at
+            self._soft_throttle_keys.discard(key)
+
+        # AIMD hard drop: slowest pacing gear + health decay + re-arm cold warm-up ramp
+        self._pacing_gear[token_id] = len(PACING_GEARS_MS) - 1
+        self._pacing_ok_streak[token_id] = 0
+        self._decay_health(token_id, 0.65)
+        self.mark_token_cold(token_id)
+
         debug_logger.log_warning(
             f"[LOAD_BALANCER] Token {token_id} {scope} 连续第 {streak} 次触发风控，"
             f"冷却 {int(seconds)}s 内优先使用其他账号"
@@ -296,11 +613,17 @@ class LoadBalancer:
                 cleared_quota = True
                 self._quota_exhausted.discard(key)
 
+        for key in list(self._soft_throttle_keys):
+            if _matches(key):
+                self._soft_throttle_keys.discard(key)
+
         for state in (
             self._quota_cooldown,
             self._quota_credits,
             self._risk_streak,
+            self._risk_penalty_memory,
             self._quota_last_probe,
+            self._quota_probe_inflight,
         ):
             for key in list(state):
                 if _matches(key):
@@ -360,13 +683,17 @@ class LoadBalancer:
         return [
             key
             for key in active_keys
-            if (
+            if key not in self._soft_throttle_keys
+            and (
                 key in self._quota_exhausted
                 or key in self._quota_credits
                 or (key == scope_key and risk_streak == 0)
             )
         ]
 
+    # ------------------------------------------------------------------
+    # Concurrency & pending tracking
+    # ------------------------------------------------------------------
     async def _get_pending_count(
         self, token_id: int, for_image_generation: bool, for_video_generation: bool
     ) -> int:
@@ -413,12 +740,6 @@ class LoadBalancer:
     async def _get_token_load(
         self, token_id: int, for_image_generation: bool, for_video_generation: bool
     ) -> tuple[int, Optional[int]]:
-        """获取 token 当前负载。
-
-        Returns:
-            (inflight, remaining)
-            remaining 为 None 表示无限制
-        """
         if not self.concurrency_manager:
             return 0, None
 
@@ -445,7 +766,6 @@ class LoadBalancer:
     async def _reserve_slot(
         self, token_id: int, for_image_generation: bool, for_video_generation: bool
     ) -> bool:
-        """尝试为当前 token 预占一个生成槽位。"""
         if not self.concurrency_manager:
             return True
 
@@ -460,7 +780,6 @@ class LoadBalancer:
     async def _select_round_robin(
         self, tokens: list[dict], scenario: str
     ) -> Optional[dict]:
-        """Select candidate in round-robin order for the given scenario."""
         if not tokens:
             return None
 
@@ -478,7 +797,6 @@ class LoadBalancer:
         return selected
 
     async def _check_extension_route(self, token: Token) -> tuple[bool, str]:
-        """Ensure extension captcha requests are routed to the selected account."""
         if config.captcha_method != "extension":
             return True, ""
 
@@ -499,6 +817,9 @@ class LoadBalancer:
         except Exception as exc:
             return False, f"扩展路由检查失败: {exc}"
 
+    # ------------------------------------------------------------------
+    # Main token selection
+    # ------------------------------------------------------------------
     async def select_token(
         self,
         for_image_generation: bool = False,
@@ -513,26 +834,7 @@ class LoadBalancer:
         skip_quota_exhausted: bool = False,
         allow_quota_probe: bool = False,
     ) -> Optional[Token]:
-        """
-        Select a token using load-aware balancing
-
-        Args:
-            for_image_generation: If True, only select tokens with image_enabled=True
-            for_video_generation: If True, only select tokens with video_enabled=True
-            model: Model name (used to filter tokens for specific models)
-            reserve: Whether to atomically reserve one concurrency slot for the selected token
-            enforce_concurrency_filter:
-                Whether to pre-filter tokens by current inflight/remaining capacity.
-                For reserve=False generation paths, this should usually be False so
-                requests can enter the downstream wait queue instead of failing fast.
-            track_pending:
-                Whether to count the selected token as a queued request immediately.
-                This smooths burst distribution before the hard concurrency slot is acquired.
-            exclude_token_ids: Tokens to skip (e.g. ones that already failed this request).
-
-        Returns:
-            Selected token or None if no available tokens
-        """
+        """Select a token using load-, health-, tier-, LRU-, and quota-window-aware balancing."""
         debug_logger.log_info(
             f"[LOAD_BALANCER] 开始选择Token (图片生成={for_image_generation}, "
             f"视频生成={for_video_generation}, 模型={model}, 预占槽位={reserve})"
@@ -544,14 +846,18 @@ class LoadBalancer:
         )
 
         if not active_tokens:
-            debug_logger.log_info(f"[LOAD_BALANCER] ❌ 没有活跃的Token")
+            debug_logger.log_info("[LOAD_BALANCER] ❌ 没有活跃的Token")
             return None
 
         available_tokens = []
         filtered_reasons = {}
         required_tier = get_required_paygate_tier_for_model(model)
+        required_tier_rank = get_paygate_tier_rank(required_tier)
         excluded = set(exclude_token_ids or ())
         scope = self._scope(for_image_generation, for_video_generation)
+        norm_family = self._normalize_model(model)
+        soft_cap_ratio = max(0.0, min(1.0, _env_float("FLOW2API_SOFT_CAP_RATIO", DEFAULT_SOFT_CAP_RATIO)))
+        soft_cap_hard_pause = _env_bool("FLOW2API_SOFT_CAP_HARD_PAUSE", False)
 
         for token in active_tokens:
             if token.id in excluded:
@@ -616,21 +922,58 @@ class LoadBalancer:
                 if (in_cooldown and scope_key is not None and scope_key in active_cooldown_keys)
                 else 0
             )
+            soft_throttled = any(k in self._soft_throttle_keys for k in active_cooldown_keys)
             quota_exhausted_keys = [
                 k
                 for k in active_cooldown_keys
-                if (
+                if k not in self._soft_throttle_keys
+                and (
                     k in self._quota_exhausted
                     or k in self._quota_credits
                     or (k == scope_key and risk_streak == 0)
                 )
             ]
             quota_exhausted = bool(quota_exhausted_keys)
-            cooldown_rank = (
-                (1, 1 if quota_exhausted else 0, risk_streak)
-                if in_cooldown
-                else (0, 0, 0)
+            # Rank order: healthy (0) < soft-throttled (1) < risk-cooled (2) < quota-exhausted (3)
+            if not in_cooldown:
+                cooldown_rank = (0, 0, 0)
+            elif quota_exhausted:
+                cooldown_rank = (3, 1, risk_streak)
+            elif risk_streak > 0:
+                cooldown_rank = (2, 0, risk_streak)
+            elif soft_throttled:
+                cooldown_rank = (1, 0, 0)
+            else:
+                cooldown_rank = (2, 0, 0)
+
+            window_used = (
+                self._window_usage_counts.get((token.id, f"{scope}:{norm_family}"), 0)
+                if (scope and norm_family)
+                else 0
             )
+            official_cap = (
+                get_official_daily_cap(norm_family, normalized_tier)
+                if (scope == "image" and norm_family)
+                else None
+            )
+            soft_capped = bool(
+                soft_cap_ratio > 0
+                and official_cap
+                and official_cap > 0
+                and window_used >= int(official_cap * soft_cap_ratio)
+            )
+            if soft_cap_hard_pause and soft_capped and not quota_exhausted:
+                filtered_reasons[token.id] = (
+                    f"达到软上限 ({window_used}/{official_cap})"
+                )
+                continue
+
+            tier_overkill = max(
+                0, get_paygate_tier_rank(normalized_tier) - required_tier_rank
+            )
+            health_score = self.get_token_health(token.id)
+            last_used_mono = self._last_used_mono.get(token.id, 0.0)
+
             available_tokens.append(
                 {
                     "token": token,
@@ -640,6 +983,12 @@ class LoadBalancer:
                     "quota_cooldown": in_cooldown,
                     "quota_exhausted": quota_exhausted,
                     "quota_exhausted_keys": quota_exhausted_keys,
+                    "soft_throttled": soft_throttled,
+                    "soft_capped": soft_capped,
+                    "tier_overkill": tier_overkill,
+                    "health_score": health_score,
+                    "last_used_mono": last_used_mono,
+                    "window_used": window_used,
                     "risk_streak": risk_streak,
                     "cooldown_rank": cooldown_rank,
                     "random": random.random(),
@@ -647,7 +996,7 @@ class LoadBalancer:
             )
 
         if filtered_reasons:
-            debug_logger.log_info(f"[LOAD_BALANCER] 已过滤Token:")
+            debug_logger.log_info("[LOAD_BALANCER] 已过滤Token:")
             for token_id, reason in filtered_reasons.items():
                 debug_logger.log_info(f"[LOAD_BALANCER]   - Token {token_id}: {reason}")
 
@@ -668,6 +1017,12 @@ class LoadBalancer:
                 now = time.monotonic()
                 eligible_probes = []
                 for item in available_tokens:
+                    # Single-flight probe lease check: skip keys already being probed concurrently
+                    if any(
+                        self._quota_probe_inflight.get(k, 0.0) > now
+                        for k in item["quota_exhausted_keys"]
+                    ):
+                        continue
                     last_probe = max(
                         (
                             self._quota_last_probe.get(k, 0.0)
@@ -679,7 +1034,7 @@ class LoadBalancer:
                         eligible_probes.append((last_probe, item))
                 if not eligible_probes:
                     debug_logger.log_info(
-                        f"[LOAD_BALANCER] ❌ 所有候选Token均处于配额/每日限额冷却期且未到探测间隔"
+                        f"[LOAD_BALANCER] ❌ 所有候选Token均处于配额/每日限额冷却期且未到探测间隔或正在探测中"
                         f" (model={model}, scope={scope})"
                     )
                     return None
@@ -697,7 +1052,6 @@ class LoadBalancer:
                 )
                 return None
 
-        # 最低 in-flight 优先；有并发上限时，剩余槽位更多的 token 优先；最后随机打散
         call_mode = config.call_logic_mode
         if call_mode == "polling":
             scenario = "default"
@@ -727,9 +1081,16 @@ class LoadBalancer:
                 )
             available_tokens = ordered_candidates
         else:
+            # Multi-factor sort:
+            # 1. ready (no AT refresh needed) -> 2. not soft-capped -> 3. cheapest qualifying tier ->
+            # 4. lowest inflight -> 5. most remaining slots -> 6. preferred tiebreak ->
+            # 7. healthier score bucket -> 8. LRU (oldest last_used_mono) ->
+            # 9. least used in current 24h window -> 10. random tie-break
             available_tokens.sort(
                 key=lambda item: (
                     1 if item["needs_refresh"] else 0,
+                    1 if item["soft_capped"] else 0,
+                    item["tier_overkill"],
                     item["inflight"],
                     0 if item["remaining"] is None else 1,
                     -(item["remaining"] or 0),
@@ -739,6 +1100,9 @@ class LoadBalancer:
                         and item["token"].id == preferred_tiebreak_token_id
                     )
                     else 1,
+                    -round(item["health_score"], 1),
+                    item["last_used_mono"],
+                    item["window_used"],
                     item["random"],
                 )
             )
@@ -752,7 +1116,7 @@ class LoadBalancer:
         if ready_candidates and refresh_candidates:
             available_tokens = ready_candidates + refresh_candidates
 
-        # 配额/风控冷却中的 token 排到最后；全员冷却时按连续风控次数从低到高排序，避免反复撞最受限账号
+        # Cooldown rank always wins (healthy < soft-throttled < risk < quota-exhausted)
         available_tokens.sort(key=lambda item: item["cooldown_rank"])
         if preferred_token_id is not None:
             available_tokens.sort(
@@ -766,17 +1130,32 @@ class LoadBalancer:
             debug_logger.log_info(
                 f"[LOAD_BALANCER]   - Token {token.id} ({token.email}) "
                 f"inflight={item['inflight']}, remaining={remaining}, "
-                f"needs_refresh={item['needs_refresh']}, "
-                f"quota_cooldown={item['quota_cooldown']}, credits={token.credits}"
+                f"health={item['health_score']:.2f}, win24h={item['window_used']}, "
+                f"soft_cap={item['soft_capped']}, cooldown={item['cooldown_rank']}, credits={token.credits}"
             )
 
-        # 只为候选列表中真正尝试到的 token 做 AT 校验，避免每次请求把所有 token 全扫一遍
         for item in available_tokens:
             token = item["token"]
             token_id = token.id
+            claimed_probe_keys: list[tuple[int, str]] = []
+
+            # Atomically claim single-flight probe lease BEFORE any await!
+            if quota_probe_mode and item.get("quota_exhausted_keys"):
+                lease_now = time.monotonic()
+                if any(
+                    self._quota_probe_inflight.get(qkey, 0.0) > lease_now
+                    for qkey in item["quota_exhausted_keys"]
+                ):
+                    continue
+                lease_until = lease_now + QUOTA_PROBE_LEASE_SECONDS
+                for qkey in item["quota_exhausted_keys"]:
+                    self._quota_probe_inflight[qkey] = lease_until
+                    claimed_probe_keys.append(qkey)
 
             token = await self.token_manager.ensure_valid_token(token)
             if not token:
+                for qkey in claimed_probe_keys:
+                    self._quota_probe_inflight.pop(qkey, None)
                 debug_logger.log_info(
                     f"[LOAD_BALANCER] 跳过 Token {token_id}: AT无效或已过期"
                 )
@@ -785,6 +1164,8 @@ class LoadBalancer:
             if reserve and not await self._reserve_slot(
                 token.id, for_image_generation, for_video_generation
             ):
+                for qkey in claimed_probe_keys:
+                    self._quota_probe_inflight.pop(qkey, None)
                 debug_logger.log_info(
                     f"[LOAD_BALANCER] 跳过 Token {token.id}: 预占槽位失败"
                 )
@@ -795,14 +1176,15 @@ class LoadBalancer:
                     token.id, for_image_generation, for_video_generation
                 )
 
-            if quota_probe_mode and item.get("quota_exhausted_keys"):
-                probe_now = time.monotonic()
-                for qkey in item["quota_exhausted_keys"]:
-                    self._quota_last_probe[qkey] = probe_now
+            now_selected = time.monotonic()
+            self._last_used_mono[token.id] = now_selected
+            if quota_probe_mode and claimed_probe_keys:
+                for qkey in claimed_probe_keys:
+                    self._quota_last_probe[qkey] = now_selected
 
             debug_logger.log_info(
                 f"[LOAD_BALANCER] ✅ 已选择Token {token.id} ({token.email}) - "
-                f"余额: {token.credits}, inflight={item['inflight']}"
+                f"余额: {token.credits}, inflight={item['inflight']}, health={item['health_score']:.2f}"
             )
             return token
 
@@ -818,7 +1200,6 @@ class LoadBalancer:
         for_video_generation: bool = False,
         model: Optional[str] = None,
     ) -> Optional[int]:
-        """当所有符合能力的账号都处于配额/每日限额冷却期时，返回建议的 Retry-After 秒数。"""
         scope = self._scope(for_image_generation, for_video_generation)
         if scope is None:
             return None
@@ -866,7 +1247,6 @@ class LoadBalancer:
         for_video_generation: bool = False,
         model: Optional[str] = None,
     ) -> Optional[str]:
-        """给出更明确的“无可用账号”原因，优先用于分辨率/tier 档位与配额冷却提示。"""
         active_tokens = await self.token_manager.get_active_tokens()
         if not active_tokens:
             return None

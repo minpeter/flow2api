@@ -745,6 +745,7 @@ class SoftUploadCacheAffinityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(selected2.id, 1)
 
         # Release pending on token 2, put token 2 in quota cooldown: non-cooldown token MUST win!
+        # With LRU fairness, untouched token 3 beats recently-used token 1 (and never picks cooled-down token 2).
         await lb.release_pending(2, for_image_generation=True)
         lb.mark_quota_cooldown(2, "image")
         with patch("src.services.load_balancer.random.random", side_effect=[0.2, 0.01, 0.8]):
@@ -753,7 +754,8 @@ class SoftUploadCacheAffinityTests(unittest.IsolatedAsyncioTestCase):
                 model="nano-banana-3",
                 preferred_tiebreak_token_id=2,
             )
-        self.assertEqual(selected3.id, 1)
+        self.assertNotEqual(selected3.id, 2)
+        self.assertEqual(selected3.id, 3)
 
     async def test_handler_selects_warmest_l1_cached_token_as_tiebreak(self):
         img_a = b"ref-image-a"

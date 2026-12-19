@@ -1,8 +1,87 @@
-"""Canonical upstream Google Flow model-family mapping for quota tracking & cooldowns."""
+"""Canonical upstream Google Flow model-family mapping, image-type taxonomy,
+chaining 24h window math, and upstream reset-timestamp parsing."""
 
 from __future__ import annotations
 
-from typing import Optional
+import json
+import re
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, Optional
+
+from .account_tiers import (
+    PAYGATE_TIER_NOT_PAID,
+    PAYGATE_TIER_ONE,
+    PAYGATE_TIER_TIER1P5,
+    PAYGATE_TIER_TWO,
+    normalize_user_paygate_tier,
+)
+
+WINDOW_24H_SECONDS = 86400.0
+MIN_PARSED_RESET_SECONDS = 15.0
+MAX_PARSED_RESET_SECONDS = 25 * 3600.0
+
+# Official Google Flow Help Center (16729550 / 16352836) daily image caps
+_OFFICIAL_DAILY_CAPS: Dict[str, Dict[str, int]] = {
+    "nano-banana-3": {
+        PAYGATE_TIER_NOT_PAID: 20,
+        PAYGATE_TIER_ONE: 150,
+        PAYGATE_TIER_TWO: 600,
+        PAYGATE_TIER_TIER1P5: 600,
+    },
+    "nano-banana-3:2k": {
+        PAYGATE_TIER_NOT_PAID: 0,
+        PAYGATE_TIER_ONE: 75,
+        PAYGATE_TIER_TWO: 300,
+        PAYGATE_TIER_TIER1P5: 300,
+    },
+    "nano-banana-2.1": {
+        PAYGATE_TIER_NOT_PAID: 400,
+        PAYGATE_TIER_ONE: 1000,
+        PAYGATE_TIER_TWO: 1000,
+        PAYGATE_TIER_TIER1P5: 1000,
+    },
+    "nano-banana-2-lite": {
+        PAYGATE_TIER_NOT_PAID: 400,
+        PAYGATE_TIER_ONE: 1000,
+        PAYGATE_TIER_TWO: 1000,
+        PAYGATE_TIER_TIER1P5: 1000,
+    },
+    "nano-banana-pro": {
+        PAYGATE_TIER_NOT_PAID: 0,
+        PAYGATE_TIER_ONE: 100,
+        PAYGATE_TIER_TWO: 500,
+        PAYGATE_TIER_TIER1P5: 500,
+    },
+}
+
+_FAMILY_SHORT_LABELS: Dict[str, str] = {
+    "nano-banana-3": "NB3",
+    "nano-banana-2.1": "NB2.1",
+    "nano-banana-2-lite": "NB2 Lite",
+    "nano-banana-pro": "NB Pro",
+    "flow-svg": "Flow SVG",
+    "flow-layers": "Flow Layers",
+    "flow-segments": "Flow Segments",
+    "gemini-tts": "Gemini TTS",
+    "omni": "Omni 1.2",
+    "veo": "Veo 3.1",
+}
+
+_ISO_TS_RE = re.compile(
+    r"(?:quotaResetTimeStamp|resetTime|reset_at|next_reset_at)[\"']?\s*[:=]\s*[\"']?"
+    r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))",
+    re.IGNORECASE,
+)
+_HMS_DURATION_RE = re.compile(
+    r"(?:quotaResetDelay|retry[-_ ]?after|resets?\s+in|try\s+again\s+in)[\"']?\s*[:=]?\s*[\"']?"
+    r"(?:(\d+)\s*h)?\s*(?:(\d+)\s*m(?:in(?:utes?)?)?)?\s*(?:(\d+(?:\.\d+)?)\s*s(?:ec(?:onds?)?)?)?",
+    re.IGNORECASE,
+)
+_NUMERIC_RETRY_AFTER_RE = re.compile(
+    r"(?:retry[-_ ]?after|quotaResetDelay)[\"']?\s*[:=]\s*[\"']?(\d+(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
 
 
 def normalize_quota_model_family(model: Optional[str]) -> Optional[str]:
@@ -50,3 +129,304 @@ def normalize_quota_model_family(model: Optional[str]) -> Optional[str]:
         return "veo"
 
     return cleaned
+
+
+def extract_model_resolution(
+    model: Optional[str],
+    *,
+    image_size: Optional[str] = None,
+    upsample: Optional[str] = None,
+) -> str:
+    """Extract normalized resolution label (1K/2K/4K/8K/1080p/720p) from model or config."""
+    size_hint = str(image_size or "").strip().upper()
+    if size_hint in {"1K", "2K", "4K", "8K"}:
+        return size_hint
+    up_hint = str(upsample or "").strip().upper()
+    if "8K" in up_hint or up_hint.endswith("_E"):
+        return "8K"
+    if "4K" in up_hint:
+        return "4K"
+    if "2K" in up_hint:
+        return "2K"
+
+    norm = str(model or "").strip().lower().replace("_", "-")
+    if not norm:
+        return ""
+    for suffix, label in (
+        ("-8k", "8K"),
+        ("-4k", "4K"),
+        ("-2k", "2K"),
+        ("-1080p", "1080p"),
+        ("-720p", "720p"),
+    ):
+        if norm.endswith(suffix) or f"{suffix}-" in norm:
+            return label
+
+    family = normalize_quota_model_family(norm)
+    if family in {
+        "nano-banana-3",
+        "nano-banana-2.1",
+        "nano-banana-2-lite",
+        "nano-banana-pro",
+    }:
+        return "1K"
+    return ""
+
+
+def classify_request_media_type(
+    operation: Optional[str],
+    model: Optional[str] = None,
+    *,
+    request_body: Any = None,
+    upsample: Optional[str] = None,
+    native_2k: bool = False,
+) -> Dict[str, str]:
+    """Return structured log metadata: model_name, model_family, image_type, resolution, quota_scope."""
+    parsed_model = str(model or "").strip()
+    image_size_hint: Optional[str] = None
+    if request_body is not None:
+        parsed_body = request_body
+        if isinstance(request_body, str) and request_body.strip():
+            try:
+                parsed_body = json.loads(request_body)
+            except Exception:
+                parsed_body = None
+        if isinstance(parsed_body, dict):
+            if not parsed_model and parsed_body.get("model"):
+                parsed_model = str(parsed_body.get("model") or "").strip()
+            gen_cfg = parsed_body.get("generationConfig")
+            if isinstance(gen_cfg, dict):
+                img_cfg = gen_cfg.get("imageConfig")
+                if isinstance(img_cfg, dict) and img_cfg.get("imageSize"):
+                    image_size_hint = str(img_cfg.get("imageSize"))
+
+    op_str = str(operation or "").strip().lower()
+    scope = "video" if "video" in op_str else ("image" if op_str else "")
+    family = normalize_quota_model_family(parsed_model) or ""
+    if not scope and family in {"omni", "veo"}:
+        scope = "video"
+    elif not scope and family:
+        scope = "image"
+
+    resolution = extract_model_resolution(
+        parsed_model, image_size=image_size_hint, upsample=upsample
+    )
+    short_label = _FAMILY_SHORT_LABELS.get(family, family or parsed_model)
+    if short_label and resolution and family not in {
+        "flow-svg",
+        "flow-layers",
+        "flow-segments",
+        "gemini-tts",
+    }:
+        suffix = f"{resolution}*" if (native_2k and resolution == "2K") else resolution
+        image_type = f"{short_label} · {suffix}"
+    else:
+        image_type = short_label
+
+    quota_scope = f"{scope}:{family}" if (scope and family) else scope
+    return {
+        "model_name": parsed_model,
+        "model_family": family,
+        "image_type": image_type,
+        "resolution": resolution,
+        "quota_scope": quota_scope,
+    }
+
+
+def get_official_daily_cap(
+    model_family: Optional[str],
+    user_paygate_tier: Optional[str],
+    *,
+    resolution: str = "1K",
+) -> Optional[int]:
+    """Return Google Flow's official documented daily image cap when known."""
+    fam = normalize_quota_model_family(model_family)
+    if not fam:
+        return None
+    tier = normalize_user_paygate_tier(user_paygate_tier)
+    if fam == "nano-banana-3" and str(resolution or "").upper() == "2K":
+        cap_map = _OFFICIAL_DAILY_CAPS.get("nano-banana-3:2k", {})
+        val = cap_map.get(tier)
+        return val if (val is not None and val > 0) else None
+    cap_map = _OFFICIAL_DAILY_CAPS.get(fam)
+    if not cap_map:
+        return None
+    val = cap_map.get(tier)
+    return val if (val is not None and val > 0) else None
+
+
+def compute_chaining_24h_window(
+    timestamps_utc: Iterable[float],
+    *,
+    now_ts: Optional[float] = None,
+    window_seconds: float = WINDOW_24H_SECONDS,
+) -> Dict[str, Any]:
+    """Compute Google Flow's first-generation-anchored 24h chaining window.
+
+    Per Google Flow Help (16729550):
+    "Your daily limit for an image model resets 24 hours after your first
+    generation with that model or shared model pool."
+    """
+    now = float(time.time() if now_ts is None else now_ts)
+    sorted_ts = sorted(float(t) for t in timestamps_utc if t is not None)
+    if not sorted_ts:
+        return {
+            "active": False,
+            "window_start_ts": None,
+            "window_reset_ts": None,
+            "window_used": 0,
+            "seconds_until_reset": 0,
+        }
+
+    window_start = sorted_ts[0]
+    window_end = window_start + window_seconds
+    window_used = 0
+    for ts in sorted_ts:
+        if ts >= window_end:
+            window_start = ts
+            window_end = window_start + window_seconds
+            window_used = 1
+        else:
+            window_used += 1
+
+    if now >= window_end:
+        return {
+            "active": False,
+            "window_start_ts": None,
+            "window_reset_ts": None,
+            "window_used": 0,
+            "seconds_until_reset": 0,
+        }
+
+    return {
+        "active": True,
+        "window_start_ts": window_start,
+        "window_reset_ts": window_end,
+        "window_used": window_used,
+        "seconds_until_reset": max(0, int(round(window_end - now))),
+    }
+
+
+def _find_nested_reset_values(obj: Any, now_ts: float) -> Optional[float]:
+    """Recursively inspect parsed JSON objects for Google reset timestamp / delay fields."""
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            lowered = str(key).lower()
+            if lowered in {"quotaresettimestamp", "resettime", "reset_at", "next_reset_at"}:
+                if isinstance(value, str):
+                    try:
+                        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                        delta = dt.timestamp() - now_ts
+                        if delta > 0:
+                            return delta
+                    except Exception:
+                        pass
+                elif isinstance(value, (int, float)) and value > 1_000_000_000:
+                    delta = float(value) - now_ts
+                    if delta > 0:
+                        return delta
+            elif lowered in {"quotaresetdelay", "retrydelay", "retry_after"}:
+                parsed = _parse_duration_token(value)
+                if parsed is not None:
+                    return parsed
+            nested = _find_nested_reset_values(value, now_ts)
+            if nested is not None:
+                return nested
+    elif isinstance(obj, list):
+        for item in obj:
+            nested = _find_nested_reset_values(item, now_ts)
+            if nested is not None:
+                return nested
+    return None
+
+
+def _parse_duration_token(value: Any) -> Optional[float]:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if value > 0 else None
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        val = float(text)
+        return val if val > 0 else None
+    m = re.fullmatch(
+        r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?",
+        text,
+        re.IGNORECASE,
+    )
+    if m and any(m.groups()):
+        h = int(m.group(1) or 0)
+        mins = int(m.group(2) or 0)
+        secs = float(m.group(3) or 0.0)
+        total = h * 3600 + mins * 60 + secs
+        return total if total > 0 else None
+    return None
+
+
+def parse_upstream_reset_seconds(
+    error_text: Any,
+    *,
+    now_ts: Optional[float] = None,
+) -> Optional[float]:
+    """Extract authoritative cooldown seconds from upstream error JSON/text when present."""
+    text = str(error_text or "").strip()
+    if not text:
+        return None
+    now = float(time.time() if now_ts is None else now_ts)
+
+    # 1. Try embedded JSON fragments first
+    for start_char in ("{", "["):
+        idx = text.find(start_char)
+        if idx != -1:
+            try:
+                parsed_json = json.loads(text[idx:])
+                found = _find_nested_reset_values(parsed_json, now)
+                if found is not None and found > 0:
+                    return max(
+                        MIN_PARSED_RESET_SECONDS,
+                        min(MAX_PARSED_RESET_SECONDS, float(found)),
+                    )
+            except Exception:
+                pass
+
+    # 2. ISO-8601 timestamp regex
+    iso_match = _ISO_TS_RE.search(text)
+    if iso_match:
+        try:
+            dt = datetime.fromisoformat(iso_match.group(1).replace("Z", "+00:00"))
+            delta = dt.timestamp() - now
+            if delta > 0:
+                return max(
+                    MIN_PARSED_RESET_SECONDS,
+                    min(MAX_PARSED_RESET_SECONDS, float(delta)),
+                )
+        except Exception:
+            pass
+
+    # 3. Human/structured duration (Xh Ym Zs)
+    dur_match = _HMS_DURATION_RE.search(text)
+    if dur_match and any(dur_match.groups()):
+        hours = int(dur_match.group(1) or 0)
+        minutes = int(dur_match.group(2) or 0)
+        seconds = float(dur_match.group(3) or 0.0)
+        total = hours * 3600 + minutes * 60 + seconds
+        if total > 0:
+            return max(
+                MIN_PARSED_RESET_SECONDS,
+                min(MAX_PARSED_RESET_SECONDS, float(total)),
+            )
+
+    # 4. Bare numeric Retry-After
+    num_match = _NUMERIC_RETRY_AFTER_RE.search(text)
+    if num_match:
+        try:
+            val = float(num_match.group(1))
+            if val > 0:
+                return max(
+                    MIN_PARSED_RESET_SECONDS,
+                    min(MAX_PARSED_RESET_SECONDS, val),
+                )
+        except Exception:
+            pass
+
+    return None

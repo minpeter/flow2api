@@ -35,6 +35,11 @@ FLOW_SESSION_COOKIE_NAMES = frozenset({"OSID", "__Secure-OSID"})
 DBSC_BOUND_SESSION_COOKIE_NAMES = frozenset(
     {"__Secure-1PSIDRTS", "__Secure-3PSIDRTS"}
 )
+EPHEMERAL_RECAPTCHA_COOKIE_NAMES = frozenset({"_GRECAPTCHA"})
+
+
+def is_ephemeral_recaptcha_cookie(name: Any) -> bool:
+    return str(name or "").strip().upper() in EPHEMERAL_RECAPTCHA_COOKIE_NAMES
 GOOGLE_ACCOUNT_COOKIE_NAMES = frozenset(
     {
         "SID",
@@ -139,7 +144,7 @@ def _build_cookie_from_mapping(
     if is_partitioned_cookie(raw_cookie):
         return None
     name = str(raw_cookie.get("name") or "").strip()
-    if not name:
+    if not name or is_ephemeral_recaptcha_cookie(name):
         return None
     cookie: Dict[str, Any] = {
         "name": name,
@@ -216,7 +221,11 @@ def parse_browser_cookie_payload(
             continue
         name, value = segment.split("=", 1)
         cookie_name = name.strip()
-        if not cookie_name or cookie_name.lower() in _COOKIE_ATTRIBUTE_KEYS:
+        if (
+            not cookie_name
+            or cookie_name.lower() in _COOKIE_ATTRIBUTE_KEYS
+            or is_ephemeral_recaptcha_cookie(cookie_name)
+        ):
             continue
         cookie: Dict[str, Any] = {
             "name": cookie_name,
