@@ -1,6 +1,7 @@
 """Authentication module"""
 
 import bcrypt
+import hmac
 from typing import Optional
 from fastapi import Header, HTTPException, Query, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -15,14 +16,25 @@ class AuthManager:
 
     @staticmethod
     def verify_api_key(api_key: str) -> bool:
-        """Verify API key"""
-        return api_key == config.api_key
+        """Verify API key using constant-time comparison"""
+        expected = str(config.api_key or "")
+        provided = str(api_key or "")
+        if not expected or not provided:
+            return False
+        return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
     @staticmethod
     def verify_admin(username: str, password: str) -> bool:
-        """Verify admin credentials"""
-        # Compare with current config (which may be from database or config file)
-        return username == config.admin_username and password == config.admin_password
+        """Verify admin credentials using constant-time comparison"""
+        expected_user = str(config.admin_username or "")
+        expected_pass = str(config.admin_password or "")
+        user_ok = hmac.compare_digest(
+            str(username or "").encode("utf-8"), expected_user.encode("utf-8")
+        )
+        pass_ok = hmac.compare_digest(
+            str(password or "").encode("utf-8"), expected_pass.encode("utf-8")
+        )
+        return user_ok and pass_ok
 
     @staticmethod
     def hash_password(password: str) -> str:

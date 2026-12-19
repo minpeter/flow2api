@@ -2781,6 +2781,11 @@ class FlowProjectCreateRequest(BaseModel):
     tokenId: Optional[int] = None
 
 
+class FlowProjectRenameRequest(BaseModel):
+    title: str
+    tokenId: Optional[int] = None
+
+
 TTS_MODEL_KEY_MAP = {
     "gemini-tts": "gemini_v4s_tts_flow",
     "gemini_v4s_tts_flow": "gemini_v4s_tts_flow",
@@ -3951,6 +3956,106 @@ async def flow_delete_media_batch(
     }
 
 
+@router.post("/v1/flow/media/archive")
+async def flow_archive_media_batch(
+    request: FlowMediaDeleteRequest,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Archive Flow media items via pGCYOe."""
+    normalized_ids = [
+        _normalize_flow_video_media_id(item)
+        for item in (request.mediaIds or [])
+        if _normalize_flow_video_media_id(item)
+    ]
+    if not normalized_ids:
+        raise HTTPException(status_code=400, detail="mediaIds cannot be empty")
+    handler, token, resolved_project_id = await _select_flow_control_context(
+        media_id=normalized_ids[0],
+        token_id=request.tokenId,
+        project_id=request.projectId,
+    )
+    try:
+        if hasattr(handler, "_refresh_token_credentials_snapshot"):
+            await handler._refresh_token_credentials_snapshot(token)
+        result = await handler.flow_client.archive_media(
+            getattr(token, "st", "") or "",
+            normalized_ids,
+            google_cookies=getattr(token, "google_cookies", None),
+            token_id=token.id,
+            project_id=resolved_project_id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        await _finalize_direct_flow_call(
+            handler, token, is_video=False, exc=exc, record_usage=False
+        )
+        _raise_flow_image_tool_error(exc)
+    finally:
+        if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
+            try:
+                await handler.token_manager.persist_rotated_cookies(token)
+            except Exception:
+                pass
+
+    return {
+        "archived": result.get("archived", normalized_ids),
+        "projectId": resolved_project_id or "",
+        "tokenId": token.id,
+        "frontendRpc": "pGCYOe",
+    }
+
+
+@router.post("/v1/flow/media/restore")
+async def flow_restore_media_batch(
+    request: FlowMediaDeleteRequest,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Restore archived Flow media items via pGCYOe."""
+    normalized_ids = [
+        _normalize_flow_video_media_id(item)
+        for item in (request.mediaIds or [])
+        if _normalize_flow_video_media_id(item)
+    ]
+    if not normalized_ids:
+        raise HTTPException(status_code=400, detail="mediaIds cannot be empty")
+    handler, token, resolved_project_id = await _select_flow_control_context(
+        media_id=normalized_ids[0],
+        token_id=request.tokenId,
+        project_id=request.projectId,
+    )
+    try:
+        if hasattr(handler, "_refresh_token_credentials_snapshot"):
+            await handler._refresh_token_credentials_snapshot(token)
+        result = await handler.flow_client.restore_media(
+            getattr(token, "st", "") or "",
+            normalized_ids,
+            google_cookies=getattr(token, "google_cookies", None),
+            token_id=token.id,
+            project_id=resolved_project_id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        await _finalize_direct_flow_call(
+            handler, token, is_video=False, exc=exc, record_usage=False
+        )
+        _raise_flow_image_tool_error(exc)
+    finally:
+        if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
+            try:
+                await handler.token_manager.persist_rotated_cookies(token)
+            except Exception:
+                pass
+
+    return {
+        "restored": result.get("restored", normalized_ids),
+        "projectId": resolved_project_id or "",
+        "tokenId": token.id,
+        "frontendRpc": "pGCYOe",
+    }
+
+
 @router.get("/v1/flow/projects")
 async def flow_list_projects(
     token_id: Optional[int] = Query(None),
@@ -4066,6 +4171,111 @@ async def flow_delete_project(
         "projectId": cleaned_project_id,
         "tokenId": token.id,
         "frontendRpc": "QI2zvc",
+    }
+
+
+@router.get("/v1/flow/projects/{project_id}/media")
+async def flow_list_project_media(
+    project_id: str,
+    page_size: int = Query(50, ge=1, le=200),
+    page_token: Optional[str] = Query(None),
+    token_id: Optional[int] = Query(None),
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """List media items inside a Flow project via Zzl0ze."""
+    cleaned_project_id = str(project_id or "").strip()
+    if not cleaned_project_id:
+        raise HTTPException(status_code=400, detail="project_id cannot be empty")
+    handler, token, _ = await _select_flow_control_context(
+        token_id=token_id,
+        project_id=cleaned_project_id,
+    )
+    try:
+        if hasattr(handler, "_refresh_token_credentials_snapshot"):
+            await handler._refresh_token_credentials_snapshot(token)
+        result = await handler.flow_client.list_project_media(
+            getattr(token, "st", "") or "",
+            cleaned_project_id,
+            page_size=page_size,
+            page_token=page_token,
+            google_cookies=getattr(token, "google_cookies", None),
+            token_id=token.id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        await _finalize_direct_flow_call(
+            handler, token, is_video=False, exc=exc, record_usage=False
+        )
+        _raise_flow_image_tool_error(exc)
+    finally:
+        if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
+            try:
+                await handler.token_manager.persist_rotated_cookies(token)
+            except Exception:
+                pass
+
+    return {
+        "projectId": cleaned_project_id,
+        "items": result.get("items") or [],
+        "count": int(result.get("count") or len(result.get("items") or [])),
+        "tokenId": token.id,
+        "frontendRpc": "Zzl0ze",
+    }
+
+
+@router.patch("/v1/flow/projects/{project_id}")
+async def flow_rename_project(
+    project_id: str,
+    request: FlowProjectRenameRequest,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Rename a Flow project via o8DA4."""
+    cleaned_project_id = str(project_id or "").strip()
+    cleaned_title = str(request.title or "").strip()
+    if not cleaned_project_id:
+        raise HTTPException(status_code=400, detail="project_id cannot be empty")
+    if not cleaned_title:
+        raise HTTPException(status_code=400, detail="title cannot be empty")
+    handler, token, _ = await _select_flow_control_context(
+        token_id=request.tokenId,
+        project_id=cleaned_project_id,
+    )
+    try:
+        if hasattr(handler, "_refresh_token_credentials_snapshot"):
+            await handler._refresh_token_credentials_snapshot(token)
+        await handler.flow_client.rename_project(
+            getattr(token, "st", "") or "",
+            cleaned_project_id,
+            cleaned_title,
+            google_cookies=getattr(token, "google_cookies", None),
+            token_id=token.id,
+        )
+        db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
+        if db is not None and hasattr(db, "update_project_name"):
+            try:
+                await db.update_project_name(cleaned_project_id, cleaned_title)
+            except Exception:
+                pass
+    except HTTPException:
+        raise
+    except Exception as exc:
+        await _finalize_direct_flow_call(
+            handler, token, is_video=False, exc=exc, record_usage=False
+        )
+        _raise_flow_image_tool_error(exc)
+    finally:
+        if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
+            try:
+                await handler.token_manager.persist_rotated_cookies(token)
+            except Exception:
+                pass
+
+    return {
+        "projectId": cleaned_project_id,
+        "title": cleaned_title,
+        "tokenId": token.id,
+        "frontendRpc": "o8DA4",
     }
 
 
@@ -4867,6 +5077,433 @@ async def predict_imagen(
                 }
             )
     return JSONResponse(content={"predictions": predictions})
+
+
+_MCP_PROTOCOL_VERSION = "2025-03-26"
+_MCP_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "generate_image",
+        "description": "Generate one or more images via Google Flow (Imagen / Nano Banana / Gemini Image).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Text prompt describing the image."},
+                "model": {
+                    "type": "string",
+                    "description": "Model name (e.g. gemini-3.1-flash-image-landscape, imagen-4).",
+                    "default": "gemini-3.1-flash-image-landscape",
+                },
+                "n": {"type": "integer", "minimum": 1, "maximum": 4, "default": 1},
+                "size": {"type": "string", "description": "Optional size like 1024x1024 or 1792x1024."},
+                "aspect_ratio": {"type": "string", "description": "Optional aspect ratio like 16:9, 9:16, 1:1."},
+                "quality": {"type": "string", "description": "Optional quality tier (1k, 2k, 4k, hd)."},
+                "output_format": {"type": "string", "enum": ["png", "jpeg", "webp"]},
+                "seed": {"type": "integer"},
+                "project_id": {"type": "string"},
+                "project_name": {"type": "string"},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "edit_image",
+        "description": "Edit or compose an image using reference image URLs or data URIs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Editing instructions."},
+                "images": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of reference image URLs or base64 data URIs.",
+                },
+                "model": {"type": "string", "default": "gemini-3.1-flash-image-landscape"},
+                "n": {"type": "integer", "minimum": 1, "maximum": 4, "default": 1},
+                "aspect_ratio": {"type": "string"},
+                "quality": {"type": "string"},
+                "output_format": {"type": "string", "enum": ["png", "jpeg", "webp"]},
+                "seed": {"type": "integer"},
+                "project_id": {"type": "string"},
+            },
+            "required": ["prompt", "images"],
+        },
+    },
+    {
+        "name": "generate_video",
+        "description": "Submit an async video generation job (Veo 3.1 / Omni 1.2) and return the video job ID.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Text prompt describing the video."},
+                "model": {"type": "string", "default": "omni-1.2-flash"},
+                "size": {"type": "string", "description": "Optional WxH size (e.g. 1280x720, 720x1280)."},
+                "seconds": {"type": "string", "description": "Optional duration in seconds (e.g. 5, 8, 10)."},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "get_video_status",
+        "description": "Retrieve the status and output URLs of a video generation job by video_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "video_id": {"type": "string", "description": "Video job ID returned by generate_video."},
+            },
+            "required": ["video_id"],
+        },
+    },
+    {
+        "name": "list_models",
+        "description": "List available active Flow2API models, optionally filtered by type (image, video, audio).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string", "enum": ["image", "video", "audio"]},
+                "include_deprecated": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "get_capabilities",
+        "description": "Return live Flow2API capabilities, token pool summary, queue status, and supported endpoints.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+async def _build_flow_capabilities_snapshot() -> Dict[str, Any]:
+    active_models = [
+        (mid, cfg) for mid, cfg in MODEL_CONFIG.items() if not cfg.get("deprecated", False)
+    ]
+    by_type: Dict[str, int] = {}
+    for _, cfg in active_models:
+        mtype = str(cfg.get("type") or "unknown")
+        by_type[mtype] = by_type.get(mtype, 0) + 1
+
+    tokens_summary = {"active": 0, "imageEnabled": 0, "videoEnabled": 0}
+    queue_summary: Dict[str, Any] = {"draining": False}
+    if generation_handler is not None:
+        db = getattr(generation_handler, "db", None) or getattr(
+            getattr(generation_handler, "token_manager", None), "db", None
+        )
+        if db is not None and hasattr(db, "get_active_tokens"):
+            try:
+                active_tokens = await db.get_active_tokens()
+                tokens_summary = {
+                    "active": len(active_tokens),
+                    "imageEnabled": sum(
+                        1 for t in active_tokens if bool(getattr(t, "image_enabled", True))
+                    ),
+                    "videoEnabled": sum(
+                        1 for t in active_tokens if bool(getattr(t, "video_enabled", False))
+                    ),
+                }
+            except Exception:
+                pass
+        cm = getattr(generation_handler, "concurrency_manager", None)
+        if cm is not None and hasattr(cm, "get_status"):
+            try:
+                status_obj = cm.get_status()
+                if isinstance(status_obj, dict):
+                    queue_summary = status_obj
+            except Exception:
+                pass
+        elif _check_generation_drain() is not None:
+            queue_summary["draining"] = True
+
+    catalog_sync_summary: Optional[Dict[str, Any]] = None
+    try:
+        from ..services.model_catalog_sync import model_catalog_sync
+
+        if model_catalog_sync is not None and hasattr(model_catalog_sync, "get_status"):
+            st_obj = model_catalog_sync.get_status()
+            if isinstance(st_obj, dict):
+                catalog_sync_summary = {
+                    "lastSyncedAt": st_obj.get("last_synced_at"),
+                    "liveModelCount": st_obj.get("live_model_count"),
+                    "unmappedLiveKeys": st_obj.get("unmapped_live_keys") or [],
+                }
+    except Exception:
+        pass
+
+    return {
+        "service": "flow2api",
+        "endpoints": {
+            "openai_chat": "/v1/chat/completions",
+            "openai_images": "/v1/images/generations",
+            "openai_image_edits": "/v1/images/edits",
+            "openai_videos": "/v1/videos",
+            "openai_audio_speech": "/v1/audio/speech",
+            "openai_models": "/v1/models",
+            "gemini_generate_content": "/v1beta/models/{model}:generateContent",
+            "gemini_predict": "/v1beta/models/{model}:predict",
+            "generations_status": "/v1/generations/{request_id}",
+            "flow_projects": "/v1/flow/projects",
+            "flow_media": "/v1/flow/media/{media_id}",
+            "flow_media_archive": "/v1/flow/media/archive",
+            "flow_media_restore": "/v1/flow/media/restore",
+            "flow_capabilities": "/v1/flow/capabilities",
+            "mcp": "/mcp",
+            "ready": "/ready",
+            "metrics": "/metrics",
+        },
+        "mcp": {
+            "endpoint": "/mcp",
+            "transport": "streamable-http",
+            "protocolVersion": _MCP_PROTOCOL_VERSION,
+            "tools": [t["name"] for t in _MCP_TOOLS],
+        },
+        "models": {
+            "total": len(MODEL_CONFIG),
+            "active": len(active_models),
+            "deprecated": len(MODEL_CONFIG) - len(active_models),
+            "byType": by_type,
+        },
+        "tokens": tokens_summary,
+        "queue": queue_summary,
+        "catalogSync": catalog_sync_summary,
+    }
+
+
+@router.get("/v1/flow/capabilities")
+async def get_flow_capabilities(
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Return Flow2API live capabilities, model counts, token pool summary, and endpoints."""
+    return JSONResponse(content=await _build_flow_capabilities_snapshot())
+
+
+def _mcp_jsonrpc_result(req_id: Any, result: Any) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _mcp_jsonrpc_error(req_id: Any, code: int, message: str) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def _mcp_tool_content(payload: Any, *, is_error: bool = False) -> Dict[str, Any]:
+    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    out: Dict[str, Any] = {"content": [{"type": "text", "text": text}]}
+    if is_error:
+        out["isError"] = True
+    return out
+
+
+async def _dispatch_mcp_tool(
+    name: str,
+    arguments: Dict[str, Any],
+    raw_request: Request,
+) -> Dict[str, Any]:
+    if name == "list_models":
+        filter_type = str(arguments.get("type") or "").strip().lower()
+        include_dep = bool(arguments.get("include_deprecated", False))
+        models_out = []
+        for mid, cfg in MODEL_CONFIG.items():
+            if not include_dep and cfg.get("deprecated", False):
+                continue
+            if filter_type and str(cfg.get("type") or "").lower() != filter_type:
+                continue
+            models_out.append({"id": mid, "type": cfg.get("type"), "deprecated": bool(cfg.get("deprecated", False))})
+        return _mcp_tool_content({"models": models_out, "count": len(models_out)})
+
+    if name == "get_capabilities":
+        return _mcp_tool_content(await _build_flow_capabilities_snapshot())
+
+    if name == "generate_image":
+        prompt = str(arguments.get("prompt") or "").strip()
+        if not prompt:
+            return _mcp_tool_content("prompt is required", is_error=True)
+        resp = await _execute_openai_images_request(
+            raw_model=str(arguments.get("model") or "gemini-3.1-flash-image-landscape"),
+            prompt=prompt,
+            images=[],
+            n=max(1, min(int(arguments.get("n") or 1), 4)),
+            size=arguments.get("size"),
+            quality=arguments.get("quality"),
+            response_format="url",
+            thinking_level=arguments.get("thinking_level"),
+            aspect_ratio_explicit=arguments.get("aspect_ratio"),
+            raw_request=raw_request,
+            seed=arguments.get("seed"),
+            output_format=arguments.get("output_format"),
+            project_id=arguments.get("project_id"),
+            project_name=arguments.get("project_name"),
+        )
+        body = json.loads(resp.body.decode("utf-8"))
+        return _mcp_tool_content(body, is_error=(resp.status_code != 200))
+
+    if name == "edit_image":
+        prompt = str(arguments.get("prompt") or "").strip()
+        raw_images = arguments.get("images")
+        if not prompt:
+            return _mcp_tool_content("prompt is required", is_error=True)
+        if not isinstance(raw_images, list) or not raw_images:
+            return _mcp_tool_content("images must be a non-empty list", is_error=True)
+        decoded_images: List[bytes] = []
+        for ref in raw_images:
+            img_bytes = await _load_image_bytes_from_uri(str(ref))
+            if img_bytes:
+                decoded_images.append(img_bytes)
+        if not decoded_images:
+            return _mcp_tool_content("Failed to load any reference images", is_error=True)
+        resp = await _execute_openai_images_request(
+            raw_model=str(arguments.get("model") or "gemini-3.1-flash-image-landscape"),
+            prompt=prompt,
+            images=decoded_images,
+            n=max(1, min(int(arguments.get("n") or 1), 4)),
+            size=arguments.get("size"),
+            quality=arguments.get("quality"),
+            response_format="url",
+            thinking_level=arguments.get("thinking_level"),
+            aspect_ratio_explicit=arguments.get("aspect_ratio"),
+            raw_request=raw_request,
+            seed=arguments.get("seed"),
+            output_format=arguments.get("output_format"),
+            project_id=arguments.get("project_id"),
+            project_name=arguments.get("project_name"),
+        )
+        body = json.loads(resp.body.decode("utf-8"))
+        return _mcp_tool_content(body, is_error=(resp.status_code != 200))
+
+    if name == "generate_video":
+        prompt = str(arguments.get("prompt") or "").strip()
+        if not prompt:
+            return _mcp_tool_content("prompt is required", is_error=True)
+        handler = _ensure_generation_handler()
+        db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
+        if db is None:
+            return _mcp_tool_content("Database unavailable", is_error=True)
+        active_tokens = (
+            await db.get_active_tokens() if hasattr(db, "get_active_tokens") else []
+        )
+        owner_token_id = (
+            int(active_tokens[0].id)
+            if active_tokens and getattr(active_tokens[0], "id", None) is not None
+            else None
+        )
+        if owner_token_id is None:
+            return _mcp_tool_content("No active Flow token available", is_error=True)
+        raw_model = str(arguments.get("model") or "omni-1.2-flash")
+        resolved_model = _resolve_openai_video_job_model(
+            raw_model,
+            size=arguments.get("size"),
+            seconds=arguments.get("seconds"),
+        )
+        video_id = f"video_{uuid.uuid4().hex[:24]}"
+        task = Task(
+            task_id=video_id,
+            token_id=owner_token_id,
+            model=resolved_model,
+            prompt=prompt,
+            status="queued",
+            progress=0,
+            created_at=datetime.now(timezone.utc),
+        )
+        await db.create_task(task)
+        bg = asyncio.create_task(
+            _run_openai_video_job(
+                video_id=video_id,
+                model=resolved_model,
+                requested_model=raw_model,
+                prompt=prompt,
+                images=[],
+                base_url_override=_get_request_base_url(raw_request),
+            )
+        )
+        _ACTIVE_VIDEO_JOBS[video_id] = bg
+        return _mcp_tool_content(_serialize_openai_video_job(task))
+
+    if name == "get_video_status":
+        video_id = str(arguments.get("video_id") or "").strip()
+        if not video_id:
+            return _mcp_tool_content("video_id is required", is_error=True)
+        handler = _ensure_generation_handler()
+        db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
+        if db is None:
+            return _mcp_tool_content("Database unavailable", is_error=True)
+        task = await db.get_task(video_id)
+        if not task:
+            return _mcp_tool_content(f"Video job '{video_id}' not found", is_error=True)
+        return _mcp_tool_content(_serialize_openai_video_job(task))
+
+    raise KeyError(name)
+
+
+@router.post("/mcp")
+async def mcp_streamable_http_endpoint(
+    raw_request: Request,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Built-in Streamable HTTP MCP server (JSON-RPC 2.0)."""
+    try:
+        payload = await raw_request.json()
+    except Exception as exc:
+        return JSONResponse(
+            status_code=400,
+            content=_mcp_jsonrpc_error(None, -32700, f"Parse error: {exc}"),
+        )
+    if not isinstance(payload, dict):
+        return JSONResponse(
+            status_code=400,
+            content=_mcp_jsonrpc_error(None, -32600, "Invalid Request: expected JSON object"),
+        )
+
+    req_id = payload.get("id")
+    method = str(payload.get("method") or "").strip()
+    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+
+    if method == "notifications/initialized":
+        return Response(status_code=204)
+
+    if method == "initialize":
+        return JSONResponse(
+            content=_mcp_jsonrpc_result(
+                req_id,
+                {
+                    "protocolVersion": _MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "flow2api", "version": "1.0.0"},
+                },
+            )
+        )
+
+    if method == "ping":
+        return JSONResponse(content=_mcp_jsonrpc_result(req_id, {}))
+
+    if method == "tools/list":
+        return JSONResponse(content=_mcp_jsonrpc_result(req_id, {"tools": _MCP_TOOLS}))
+
+    if method == "tools/call":
+        tool_name = str(params.get("name") or "").strip()
+        tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        if not tool_name:
+            return JSONResponse(
+                content=_mcp_jsonrpc_error(req_id, -32602, "Missing tool name")
+            )
+        try:
+            result = await _dispatch_mcp_tool(tool_name, tool_args, raw_request)
+            return JSONResponse(content=_mcp_jsonrpc_result(req_id, result))
+        except KeyError:
+            return JSONResponse(
+                content=_mcp_jsonrpc_error(req_id, -32602, f"Unknown tool: {tool_name}")
+            )
+        except HTTPException as exc:
+            return JSONResponse(
+                content=_mcp_jsonrpc_result(
+                    req_id, _mcp_tool_content(str(exc.detail), is_error=True)
+                )
+            )
+        except Exception as exc:
+            return JSONResponse(
+                content=_mcp_jsonrpc_result(
+                    req_id, _mcp_tool_content(str(exc), is_error=True)
+                )
+            )
+
+    return JSONResponse(
+        content=_mcp_jsonrpc_error(req_id, -32601, f"Method not found: {method}")
+    )
 
 
 @router.websocket("/captcha_ws")

@@ -262,6 +262,129 @@ class CurrentFlowClientMixin:
             project_id=project_id,
         )
 
+    async def rename_project(
+        self,
+        st: str,
+        project_id: str,
+        title: str,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> dict:
+        cleaned_project_id = str(project_id or "").strip()
+        cleaned_title = str(title or "").strip()
+        if not cleaned_project_id:
+            raise ValueError("project_id cannot be empty")
+        if not cleaned_title:
+            raise ValueError("title cannot be empty")
+        payload = await self._current_rpc(
+            rpc_id="o8DA4",
+            argument=[cleaned_project_id, cleaned_title],
+            google_cookies=google_cookies,
+            token_id=token_id,
+            project_id=cleaned_project_id,
+        )
+        return {
+            "projectId": cleaned_project_id,
+            "title": cleaned_title,
+            "raw": payload,
+            "frontendRpc": "o8DA4",
+        }
+
+    async def list_project_media(
+        self,
+        st: str,
+        project_id: str,
+        *,
+        page_size: int = 50,
+        page_token: Optional[str] = None,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> dict:
+        cleaned_project_id = str(project_id or "").strip()
+        if not cleaned_project_id:
+            raise ValueError("project_id cannot be empty")
+        limit = max(1, min(int(page_size or 50), 200))
+        payload = await self._current_rpc(
+            rpc_id="Zzl0ze",
+            argument=[cleaned_project_id, limit, page_token],
+            google_cookies=google_cookies,
+            token_id=token_id,
+            project_id=cleaned_project_id,
+        )
+        items: List[dict] = []
+        seen_ids: set[str] = set()
+
+        def _collect_entries(node: Any) -> None:
+            if isinstance(node, list):
+                if (
+                    node
+                    and isinstance(node[0], str)
+                    and len(node[0]) >= 8
+                    and not node[0].startswith("http")
+                ):
+                    media_id = self._normalize_media_name(node[0])
+                    video_url = self._find_flow_content_url(node, "video")
+                    image_url = self._find_flow_content_url(node, "image")
+                    audio_url = self._extract_frontend_audio_url(node)
+                    any_url = video_url or image_url or audio_url or self._find_media_url(node)
+                    if media_id and any_url and media_id not in seen_ids:
+                        seen_ids.add(media_id)
+                        items.append(
+                            {
+                                "mediaId": media_id,
+                                "videoUrl": video_url,
+                                "imageUrl": image_url,
+                                "audioUrl": audio_url,
+                                "url": any_url,
+                            }
+                        )
+                        return
+                for child in node:
+                    _collect_entries(child)
+            elif isinstance(node, dict):
+                for child in node.values():
+                    _collect_entries(child)
+
+        _collect_entries(payload)
+        return {
+            "projectId": cleaned_project_id,
+            "items": items,
+            "count": len(items),
+            "raw": payload,
+            "frontendRpc": "Zzl0ze",
+        }
+
+    async def dismiss_upload_consent(
+        self,
+        st: str,
+        project_id: Optional[str] = None,
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> dict:
+        cleaned_project_id = str(project_id or "").strip() or None
+        last_exc: Optional[Exception] = None
+        for rpc_id in ("JJH6Ub", "NfrxTb"):
+            try:
+                payload = await self._current_rpc(
+                    rpc_id=rpc_id,
+                    argument=[cleaned_project_id] if cleaned_project_id else [],
+                    google_cookies=google_cookies,
+                    token_id=token_id,
+                    project_id=cleaned_project_id,
+                )
+                return {
+                    "dismissed": True,
+                    "projectId": cleaned_project_id or "",
+                    "raw": payload,
+                    "frontendRpc": rpc_id,
+                }
+            except Exception as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
+        return {"dismissed": False, "projectId": cleaned_project_id or ""}
+
     async def get_credits(
         self,
         at: str = "",
@@ -375,6 +498,58 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             project_id=project_id,
         )
+
+    async def archive_media(
+        self,
+        st: str,
+        media_names: List[str],
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+        project_id: Optional[str] = None,
+    ) -> dict:
+        names = [self._normalize_media_name(name) for name in media_names if name]
+        if not names:
+            return {"archived": [], "projectId": project_id or "", "frontendRpc": "pGCYOe"}
+        payload = await self._current_rpc(
+            rpc_id="pGCYOe",
+            argument=[names, True, project_id],
+            google_cookies=google_cookies,
+            token_id=token_id,
+            project_id=project_id,
+        )
+        return {
+            "archived": names,
+            "projectId": project_id or "",
+            "raw": payload,
+            "frontendRpc": "pGCYOe",
+        }
+
+    async def restore_media(
+        self,
+        st: str,
+        media_names: List[str],
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+        project_id: Optional[str] = None,
+    ) -> dict:
+        names = [self._normalize_media_name(name) for name in media_names if name]
+        if not names:
+            return {"restored": [], "projectId": project_id or "", "frontendRpc": "pGCYOe"}
+        payload = await self._current_rpc(
+            rpc_id="pGCYOe",
+            argument=[names, False, project_id],
+            google_cookies=google_cookies,
+            token_id=token_id,
+            project_id=project_id,
+        )
+        return {
+            "restored": names,
+            "projectId": project_id or "",
+            "raw": payload,
+            "frontendRpc": "pGCYOe",
+        }
 
     async def upload_image(
         self,

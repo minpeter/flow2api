@@ -336,15 +336,33 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS middleware
+# CORS middleware (allow_credentials must be False when allow_origins=["*"])
+_raw_cors_origins = os.environ.get("FLOW2API_CORS_ORIGINS", "").strip()
+_cors_origins = (
+    [o.strip() for o in _raw_cors_origins.split(",") if o.strip()]
+    if _raw_cors_origins
+    else ["*"]
+)
+_cors_allow_credentials = "*" not in _cors_origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_allow_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 app.add_middleware(I18nMiddleware)
+
+
+@app.middleware("http")
+async def _security_and_cache_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    if request.url.path.startswith("/tmp/") and response.status_code == 200:
+        response.headers.setdefault(
+            "Cache-Control", "public, max-age=31536000, immutable"
+        )
+    return response
 
 # Include routers
 app.include_router(routes.router)
@@ -441,9 +459,68 @@ async def test_page(request: Request):
     return HTMLResponse(content="<h1>Test Page Not Found</h1>", status_code=404)
 
 
+@app.get("/ready")
+async def readiness_probe():
+    """Readiness probe: returns 200 when DB is healthy, not draining, and >=1 active token exists."""
+    import json as _json
+
+    draining = bool(generation_queue.is_draining())
+    try:
+        active_tokens = await db.get_active_tokens()
+        active_count = len(active_tokens)
+        image_enabled_count = sum(
+            1 for t in active_tokens if getattr(t, "image_enabled", True)
+        )
+        video_enabled_count = sum(
+            1 for t in active_tokens if getattr(t, "video_enabled", False)
+        )
+        db_ok = True
+    except Exception as exc:
+        return Response(
+            content=_json.dumps(
+                {"status": "not_ready", "reason": f"db_error: {exc}", "draining": draining}
+            ),
+            status_code=503,
+            media_type="application/json",
+        )
+
+    ready = db_ok and not draining and active_count >= 1
+    payload = {
+        "status": "ready" if ready else "not_ready",
+        "db_ok": db_ok,
+        "draining": draining,
+        "active_tokens": active_count,
+        "image_enabled_tokens": image_enabled_count,
+        "video_enabled_tokens": video_enabled_count,
+    }
+    return Response(
+        content=_json.dumps(payload),
+        status_code=200 if ready else 503,
+        media_type="application/json",
+    )
+
+
 @app.get("/metrics")
-async def metrics():
+async def metrics(request: Request):
     """Prometheus metrics endpoint for the main Flow2API service."""
+    import hmac as _hmac
+
+    required_token = os.environ.get("FLOW2API_METRICS_TOKEN", "").strip()
+    if required_token:
+        auth_header = str(request.headers.get("authorization") or "").strip()
+        provided = (
+            auth_header[7:].strip()
+            if auth_header.lower().startswith("bearer ")
+            else str(request.query_params.get("token") or "").strip()
+        )
+        if not provided or not _hmac.compare_digest(
+            provided.encode("utf-8"), required_token.encode("utf-8")
+        ):
+            return Response(
+                content="Unauthorized",
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
     payload = await render_main_metrics(
         db,
         concurrency_manager=concurrency_manager,

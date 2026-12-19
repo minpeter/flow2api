@@ -1,0 +1,484 @@
+import ast
+import inspect
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from src.api import admin as admin_api
+from src.api import routes
+from src.core.auth import AuthManager
+from src.core.config import config
+from src.core.database import Database
+from src.core.models import Token
+from src.services.alert_notifier import AlertNotifier
+from src.services.egress_failover import EgressFailoverManager
+from src.services.flow_client import FlowClient
+from src.services.token_manager import TokenManager
+
+
+class TestP2AuthAndAdminSecurity(unittest.IsolatedAsyncioTestCase):
+    def test_constant_time_auth_helpers(self):
+        with (
+            patch.object(type(config), "api_key", new="secret-api-key-123"),
+            patch.object(type(config), "admin_username", new="admin-user"),
+            patch.object(type(config), "admin_password", new="admin-pass-xyz"),
+        ):
+            self.assertTrue(AuthManager.verify_api_key("secret-api-key-123"))
+            self.assertFalse(AuthManager.verify_api_key("secret-api-key-124"))
+            self.assertFalse(AuthManager.verify_api_key(""))
+
+            self.assertTrue(AuthManager.verify_admin("admin-user", "admin-pass-xyz"))
+            self.assertFalse(AuthManager.verify_admin("admin-user", "wrong"))
+            self.assertFalse(AuthManager.verify_admin("wrong", "admin-pass-xyz"))
+
+    def test_stateless_hmac_admin_session_survives_restart_and_revokes(self):
+        orig_tokens = set(admin_api.active_admin_tokens)
+        orig_revoked = set(admin_api._revoked_admin_tokens)
+        try:
+            admin_api.active_admin_tokens.clear()
+            admin_api._revoked_admin_tokens.clear()
+
+            with patch.object(admin_api, "PASSWORDLESS_ADMIN", False):
+                signed = admin_api._mint_signed_admin_token(ttl_seconds=3600)
+                self.assertTrue(signed.startswith("admin-hmac."))
+
+                # Valid even when active_admin_tokens is empty (simulated restart)
+                self.assertTrue(admin_api.is_admin_session_token_valid(signed))
+
+                # Tampered signature rejected
+                tampered = signed[:-4] + ("0000" if not signed.endswith("0000") else "1111")
+                self.assertFalse(admin_api.is_admin_session_token_valid(tampered))
+
+                # Expired token rejected
+                expired = admin_api._mint_signed_admin_token(ttl_seconds=60)
+                parts = expired.split(".")
+                parts[1] = "1000"
+                self.assertFalse(admin_api.is_admin_session_token_valid(".".join(parts)))
+
+                # Revocation invalidates signed token
+                admin_api._revoked_admin_tokens.add(signed)
+                self.assertFalse(admin_api.is_admin_session_token_valid(signed))
+        finally:
+            admin_api.active_admin_tokens.clear()
+            admin_api.active_admin_tokens.update(orig_tokens)
+            admin_api._revoked_admin_tokens.clear()
+            admin_api._revoked_admin_tokens.update(orig_revoked)
+
+    def test_captcha_score_test_request_defaults_match_antcpt(self):
+        req = admin_api.CaptchaScoreTestRequest()
+        self.assertIn("antcpt.com", req.website_url or "")
+        self.assertIn("antcpt.com", req.verify_url or "")
+        self.assertEqual(req.website_key, "6LcR_okUAAAAAPYrPe-HK_0RULO1aZM15ENyM-Mf")
+
+    async def test_update_token_returns_404_when_missing(self):
+        mock_tm = MagicMock()
+        mock_tm.get_token = AsyncMock(return_value=None)
+        orig_tm = admin_api.token_manager
+        admin_api.token_manager = mock_tm
+        try:
+            req = admin_api.UpdateTokenRequest(remark="hello")
+            with self.assertRaises(admin_api.HTTPException) as ctx:
+                await admin_api.update_token(99999, req, token="ok")
+            self.assertEqual(ctx.exception.status_code, 404)
+        finally:
+            admin_api.token_manager = orig_tm
+
+
+class TestP2MainOpsEndpoints(unittest.TestCase):
+    def test_ready_metrics_auth_and_headers(self):
+        import src.main as main_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_file = Path(tmpdir) / "sample.png"
+            tmp_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            fake_token = SimpleNamespace(id=1, image_enabled=True, video_enabled=True)
+            with (
+                patch.object(main_mod.db, "get_active_tokens", AsyncMock(return_value=[fake_token])),
+                patch.object(main_mod.generation_queue, "is_draining", return_value=False),
+                patch.object(main_mod, "render_main_metrics", AsyncMock(return_value="flow2api_up 1.0\n")),
+            ):
+                client = TestClient(main_mod.app)
+
+                # /ready -> 200 when active tokens >= 1 and not draining
+                resp = client.get("/ready")
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.headers.get("x-content-type-options"), "nosniff")
+                data = resp.json()
+                self.assertEqual(data["status"], "ready")
+                self.assertEqual(data["active_tokens"], 1)
+
+                # /metrics without FLOW2API_METRICS_TOKEN -> 200
+                with patch.dict(os.environ, {"FLOW2API_METRICS_TOKEN": ""}):
+                    m_resp = client.get("/metrics")
+                    self.assertEqual(m_resp.status_code, 200)
+                    self.assertIn("flow2api_up 1.0", m_resp.text)
+
+                # /metrics with FLOW2API_METRICS_TOKEN -> 401 without bearer, 200 with bearer
+                with patch.dict(os.environ, {"FLOW2API_METRICS_TOKEN": "prom-secret"}):
+                    unauth = client.get("/metrics")
+                    self.assertEqual(unauth.status_code, 401)
+
+                    authed = client.get(
+                        "/metrics", headers={"Authorization": "Bearer prom-secret"}
+                    )
+                    self.assertEqual(authed.status_code, 200)
+
+                    query_authed = client.get("/metrics?token=prom-secret")
+                    self.assertEqual(query_authed.status_code, 200)
+
+            # /ready -> 503 when 0 active tokens
+            with (
+                patch.object(main_mod.db, "get_active_tokens", AsyncMock(return_value=[])),
+                patch.object(main_mod.generation_queue, "is_draining", return_value=False),
+            ):
+                client = TestClient(main_mod.app)
+                resp503 = client.get("/ready")
+                self.assertEqual(resp503.status_code, 503)
+                self.assertEqual(resp503.json()["status"], "not_ready")
+
+            # CORS middleware uses allow_credentials=False when wildcard origin is active
+            cors_mw = [
+                m for m in main_mod.app.user_middleware if "CORSMiddleware" in str(m.cls)
+            ]
+            self.assertTrue(cors_mw)
+            if "*" in main_mod._cors_origins:
+                self.assertFalse(main_mod._cors_allow_credentials)
+
+
+class TestP2AlertAntiFlapWiring(unittest.IsolatedAsyncioTestCase):
+    async def test_token_manager_pool_recovery_and_delayed_refresh_alert(self):
+        notifier = MagicMock(spec=AlertNotifier)
+        notifier.get_min_video_tokens.return_value = 2
+        db = MagicMock()
+        db.get_active_tokens = AsyncMock(
+            side_effect=[
+                [SimpleNamespace(id=1, video_enabled=True)],
+                [
+                    SimpleNamespace(id=1, video_enabled=True),
+                    SimpleNamespace(id=2, video_enabled=True),
+                ],
+            ]
+        )
+        db.update_token = AsyncMock()
+        db.reset_error_count = AsyncMock()
+        db.update_token_if_cookie_matches = AsyncMock(return_value=True)
+
+        tm = TokenManager(db=db, flow_client=MagicMock(), alert_notifier=notifier)
+
+        # Below threshold -> notify video_pool_low
+        count1 = await tm._check_video_pool_health()
+        self.assertEqual(count1, 1)
+        notifier.notify.assert_called_once()
+        self.assertEqual(notifier.notify.call_args[0][0], "video_pool_low")
+
+        # Recovered -> mark_recovered video_pool_low
+        count2 = await tm._check_video_pool_health()
+        self.assertEqual(count2, 2)
+        notifier.mark_recovered.assert_any_call(
+            "video_pool_low",
+            dedup_key="video_pool_low",
+            title="Active video token pool recovered",
+            message="Active video-enabled tokens recovered to 2 (threshold=2).",
+            details={"active_video_tokens": 2, "min_video_tokens": 2},
+        )
+
+        # 3 non-fatal cookie refresh failures -> notify_delayed
+        tok = Token(
+            id=7,
+            st="st",
+            email="u@example.com",
+            google_cookies="SID=abc",
+            refresh_interval_minutes=10,
+        )
+        for _ in range(3):
+            await tm._record_cookie_refresh_failure(tok, "temporary timeout")
+        notifier.notify_delayed.assert_called_once()
+        self.assertEqual(notifier.notify_delayed.call_args[0][0], "token_refresh_failing")
+
+    async def test_egress_failover_delayed_and_recovery_alerts(self):
+        notifier = MagicMock(spec=AlertNotifier)
+        token = SimpleNamespace(
+            id=3,
+            email="egress@example.com",
+            is_active=True,
+            proxy_url="http://127.0.0.1:8080#slot=us1",
+        )
+        db = MagicMock()
+        db.get_token = AsyncMock(return_value=token)
+        db.get_all_tokens = AsyncMock(return_value=[token])
+
+        mgr = EgressFailoverManager(db=db, alert_notifier=notifier)
+        cfg = {
+            "enabled": True,
+            "failure_threshold": 3,
+            "chains": {"egress@example.com": ["slot=us1", "slot=us2"]},
+        }
+        await mgr._handle_failure(token, cfg, "connection reset")
+        notifier.notify_delayed.assert_called_once()
+        self.assertEqual(notifier.notify_delayed.call_args[0][0], "egress_degraded")
+
+        mgr.record_generation_success(3, proxy_url=token.proxy_url)
+        notifier.mark_recovered.assert_called_once()
+        self.assertEqual(notifier.mark_recovered.call_args[0][0], "egress_degraded")
+
+
+class TestP2FlowRpcsCapabilitiesAndMcp(unittest.IsolatedAsyncioTestCase):
+    async def test_flow_current_new_rpcs(self):
+        client = FlowClient(proxy_manager=MagicMock())
+        calls = []
+
+        async def fake_current_rpc(*, rpc_id, argument, **kwargs):
+            calls.append((rpc_id, argument))
+            if rpc_id == "Zzl0ze":
+                return [
+                    [
+                        [
+                            "media-uuid-1234",
+                            "https://storage.googleapis.com/flow/video.mp4",
+                        ]
+                    ]
+                ]
+            if rpc_id == "JJH6Ub":
+                raise RuntimeError("UNIMPLEMENTED")
+            return ["ok"]
+
+        client._current_rpc = fake_current_rpc
+
+        arch = await client.archive_media(
+            "st", ["media-1"], google_cookies="SID=1", token_id=1, project_id="proj-1"
+        )
+        self.assertEqual(arch["archived"], ["media-1"])
+        self.assertEqual(calls[-1], ("pGCYOe", [["media-1"], True, "proj-1"]))
+
+        rest = await client.restore_media(
+            "st", ["media-1"], google_cookies="SID=1", token_id=1, project_id="proj-1"
+        )
+        self.assertEqual(rest["restored"], ["media-1"])
+        self.assertEqual(calls[-1], ("pGCYOe", [["media-1"], False, "proj-1"]))
+
+        listed = await client.list_project_media(
+            "st", "proj-1", page_size=25, google_cookies="SID=1", token_id=1
+        )
+        self.assertEqual(listed["frontendRpc"], "Zzl0ze")
+        self.assertEqual(listed["count"], 1)
+        self.assertEqual(listed["items"][0]["mediaId"], "media-uuid-1234")
+
+        renamed = await client.rename_project(
+            "st", "proj-1", "New Title", google_cookies="SID=1", token_id=1
+        )
+        self.assertEqual(renamed["title"], "New Title")
+        self.assertEqual(calls[-1], ("o8DA4", ["proj-1", "New Title"]))
+
+        consent = await client.dismiss_upload_consent(
+            "st", "proj-1", google_cookies="SID=1", token_id=1
+        )
+        self.assertTrue(consent["dismissed"])
+        self.assertEqual(consent["frontendRpc"], "NfrxTb")
+
+    async def test_routes_flow_archive_restore_project_media_rename_capabilities_and_mcp(self):
+        app = FastAPI()
+        app.include_router(routes.router)
+        app.dependency_overrides[routes.verify_api_key_flexible] = lambda: "test-key"
+
+        fake_token = SimpleNamespace(
+            id=1,
+            st="st-1",
+            google_cookies="SID=1",
+            image_enabled=True,
+            video_enabled=True,
+            current_project_id="proj-1",
+        )
+        fake_db = MagicMock()
+        fake_db.get_active_tokens = AsyncMock(return_value=[fake_token])
+
+        fake_flow_client = MagicMock()
+        fake_flow_client.archive_media = AsyncMock(
+            return_value={"archived": ["m1"], "projectId": "proj-1", "frontendRpc": "pGCYOe"}
+        )
+        fake_flow_client.restore_media = AsyncMock(
+            return_value={"restored": ["m1"], "projectId": "proj-1", "frontendRpc": "pGCYOe"}
+        )
+        fake_flow_client.list_project_media = AsyncMock(
+            return_value={
+                "projectId": "proj-1",
+                "items": [{"mediaId": "m1", "url": "https://example.com/m1.png"}],
+                "count": 1,
+                "frontendRpc": "Zzl0ze",
+            }
+        )
+        fake_flow_client.rename_project = AsyncMock(
+            return_value={"projectId": "proj-1", "title": "Renamed", "frontendRpc": "o8DA4"}
+        )
+
+        fake_handler = MagicMock()
+        fake_handler.db = fake_db
+        fake_handler.flow_client = fake_flow_client
+        fake_handler.token_manager = MagicMock()
+        fake_handler.token_manager.db = fake_db
+        fake_handler.token_manager.persist_rotated_cookies = AsyncMock()
+        fake_handler._refresh_token_credentials_snapshot = AsyncMock()
+        fake_handler.concurrency_manager = MagicMock()
+        fake_handler.concurrency_manager.get_status.return_value = {"draining": False}
+
+        orig_handler = routes.generation_handler
+        routes.set_generation_handler(fake_handler)
+        try:
+            with patch.object(
+                routes,
+                "_select_flow_control_context",
+                AsyncMock(return_value=(fake_handler, fake_token, "proj-1")),
+            ):
+                client = TestClient(app)
+
+                r_arch = client.post("/v1/flow/media/archive", json={"mediaIds": ["m1"]})
+                self.assertEqual(r_arch.status_code, 200)
+                self.assertEqual(r_arch.json()["archived"], ["m1"])
+
+                r_rest = client.post("/v1/flow/media/restore", json={"mediaIds": ["m1"]})
+                self.assertEqual(r_rest.status_code, 200)
+                self.assertEqual(r_rest.json()["restored"], ["m1"])
+
+                r_list = client.get("/v1/flow/projects/proj-1/media")
+                self.assertEqual(r_list.status_code, 200)
+                self.assertEqual(r_list.json()["count"], 1)
+
+                r_ren = client.patch("/v1/flow/projects/proj-1", json={"title": "Renamed"})
+                self.assertEqual(r_ren.status_code, 200)
+                self.assertEqual(r_ren.json()["title"], "Renamed")
+
+                # Capabilities endpoint
+                r_cap = client.get("/v1/flow/capabilities")
+                self.assertEqual(r_cap.status_code, 200)
+                cap = r_cap.json()
+                self.assertEqual(cap["service"], "flow2api")
+                self.assertEqual(cap["tokens"]["active"], 1)
+                self.assertIn("generate_image", cap["mcp"]["tools"])
+                self.assertGreater(cap["models"]["active"], 0)
+
+                # MCP initialize
+                r_init = client.post(
+                    "/mcp",
+                    json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                )
+                self.assertEqual(r_init.status_code, 200)
+                self.assertEqual(r_init.json()["result"]["protocolVersion"], "2025-03-26")
+
+                # MCP notifications/initialized -> 204
+                r_notif = client.post(
+                    "/mcp",
+                    json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                )
+                self.assertEqual(r_notif.status_code, 204)
+
+                # MCP tools/list
+                r_tools = client.post(
+                    "/mcp",
+                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                )
+                self.assertEqual(r_tools.status_code, 200)
+                tool_names = [t["name"] for t in r_tools.json()["result"]["tools"]]
+                self.assertEqual(
+                    tool_names,
+                    [
+                        "generate_image",
+                        "edit_image",
+                        "generate_video",
+                        "get_video_status",
+                        "list_models",
+                        "get_capabilities",
+                    ],
+                )
+
+                # MCP tools/call -> list_models
+                r_call_models = client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "list_models", "arguments": {"type": "image"}},
+                    },
+                )
+                self.assertEqual(r_call_models.status_code, 200)
+                models_payload = json.loads(
+                    r_call_models.json()["result"]["content"][0]["text"]
+                )
+                self.assertGreater(models_payload["count"], 0)
+                self.assertTrue(
+                    all(m["type"] == "image" for m in models_payload["models"])
+                )
+
+                # MCP tools/call -> get_capabilities
+                r_call_cap = client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": "get_capabilities", "arguments": {}},
+                    },
+                )
+                self.assertEqual(r_call_cap.status_code, 200)
+                cap_payload = json.loads(r_call_cap.json()["result"]["content"][0]["text"])
+                self.assertEqual(cap_payload["service"], "flow2api")
+
+                # MCP unknown tool -> -32602
+                r_bad_tool = client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {"name": "no_such_tool", "arguments": {}},
+                    },
+                )
+                self.assertEqual(r_bad_tool.json()["error"]["code"], -32602)
+
+                # MCP unknown method -> -32601
+                r_bad_method = client.post(
+                    "/mcp",
+                    json={"jsonrpc": "2.0", "id": 6, "method": "unknown/method"},
+                )
+                self.assertEqual(r_bad_method.json()["error"]["code"], -32601)
+        finally:
+            routes.set_generation_handler(orig_handler)
+
+
+class TestP2DeadCodeRemoved(unittest.TestCase):
+    def test_no_duplicate_methods_in_generation_handler_or_flow_client(self):
+        gh_tree = ast.parse(Path("src/services/generation_handler.py").read_text())
+        gh_names = [
+            node.name
+            for node in ast.walk(gh_tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        for name in (
+            "_handle_svg_generation",
+            "_handle_layers_generation",
+            "_handle_segments_generation",
+        ):
+            self.assertEqual(gh_names.count(name), 1, f"Duplicate {name} in generation_handler.py")
+
+        fc_tree = ast.parse(Path("src/services/flow_client.py").read_text())
+        fc_names = [
+            node.name
+            for node in ast.walk(fc_tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        self.assertEqual(
+            fc_names.count("_build_video_media_generation_context"),
+            1,
+            "Duplicate _build_video_media_generation_context in flow_client.py",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

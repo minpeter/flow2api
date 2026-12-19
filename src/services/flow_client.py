@@ -2481,12 +2481,6 @@ class _FlowClientBase(FlowFrontendMixin):
 
         return normalized
 
-    def _build_video_media_generation_context(self, batch_id: str) -> Dict[str, Any]:
-        return {
-            "batchId": batch_id,
-            "audioFailurePreference": "BLOCK_SILENCED_VIDEOS",
-        }
-
     def _operations_to_media_refs(
         self,
         operations: List[Dict[str, Any]],

@@ -823,8 +823,8 @@ class ProxyTestRequest(BaseModel):
 
 
 class CaptchaScoreTestRequest(BaseModel):
-    website_url: Optional[str] = "https://flow.google.com/"
-    website_key: Optional[str] = "6LdsFiUsAAAAAIjVDZcuLhaHiDn5nnHVXVRQGeMV"
+    website_url: Optional[str] = "https://antcpt.com/score_detector/"
+    website_key: Optional[str] = "6LcR_okUAAAAAPYrPe-HK_0RULO1aZM15ENyM-Mf"
     action: Optional[str] = "homepage"
     verify_url: Optional[str] = "https://antcpt.com/score_detector/verify.php"
     enterprise: Optional[bool] = False
@@ -949,6 +949,64 @@ class PluginTokenUpdateRequest(BaseModel):
 
 
 PASSWORDLESS_ADMIN = os.environ.get("FLOW2API_PASSWORDLESS_ADMIN", "").strip().lower() in {"1", "true", "yes"}
+ADMIN_SESSION_TTL_SECONDS = 7 * 86400
+_revoked_admin_tokens: set = set()
+
+
+def _get_admin_session_signing_key() -> bytes:
+    import hmac as _hmac  # ensure hmac available
+
+    _ = _hmac
+    explicit = str(os.environ.get("FLOW2API_SESSION_SECRET") or "").strip()
+    if explicit:
+        return hashlib.sha256(explicit.encode("utf-8")).digest()
+    material = (
+        f"flow2api-admin-session:{config.admin_username}:"
+        f"{config.admin_password}:{config.api_key}"
+    )
+    return hashlib.sha256(material.encode("utf-8")).digest()
+
+
+def _mint_signed_admin_token(*, ttl_seconds: int = ADMIN_SESSION_TTL_SECONDS) -> str:
+    import hmac as _hmac
+
+    exp = int(time.time()) + max(60, int(ttl_seconds))
+    nonce = secrets.token_urlsafe(18)
+    payload = f"{exp}.{nonce}"
+    sig = _hmac.new(
+        _get_admin_session_signing_key(),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"admin-hmac.{payload}.{sig}"
+
+
+def _verify_signed_admin_token(token: str) -> bool:
+    import hmac as _hmac
+
+    if not token or not token.startswith("admin-hmac."):
+        return False
+    if token in _revoked_admin_tokens:
+        return False
+    parts = token.split(".")
+    if len(parts) != 4:
+        return False
+    _, exp_str, nonce, provided_sig = parts
+    try:
+        exp = int(exp_str)
+    except Exception:
+        return False
+    if exp < int(time.time()) or not nonce or not provided_sig:
+        return False
+    payload = f"{exp_str}.{nonce}"
+    expected_sig = _hmac.new(
+        _get_admin_session_signing_key(),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return _hmac.compare_digest(
+        provided_sig.encode("utf-8"), expected_sig.encode("utf-8")
+    )
 
 
 async def verify_admin_token(request: Request, authorization: str = Header(None)):
@@ -961,10 +1019,10 @@ async def verify_admin_token(request: Request, authorization: str = Header(None)
 
     cookie_token = get_admin_token_from_cookie(request) or ""
 
-    if header_token and header_token in active_admin_tokens:
+    if header_token and is_admin_session_token_valid(header_token):
         return header_token
 
-    if cookie_token and cookie_token in active_admin_tokens:
+    if cookie_token and is_admin_session_token_valid(cookie_token):
         return cookie_token
 
     if header_token or cookie_token:
@@ -982,7 +1040,11 @@ def is_admin_session_token_valid(token: Optional[str]) -> bool:
     if PASSWORDLESS_ADMIN:
         return True
     normalized = str(token or "").strip()
-    return bool(normalized) and normalized in active_admin_tokens
+    if not normalized:
+        return False
+    if normalized in active_admin_tokens:
+        return True
+    return _verify_signed_admin_token(normalized)
 
 
 # ========== Auth Endpoints ==========
@@ -990,16 +1052,14 @@ def is_admin_session_token_valid(token: Optional[str]) -> bool:
 
 @router.post("/api/admin/login")
 async def admin_login(request: LoginRequest, response: Response):
-    """Admin login - returns session token (NOT API key)"""
+    """Admin login - returns stateless HMAC-signed session token (survives restarts)."""
     admin_config = await db.get_admin_config()
 
     if not AuthManager.verify_admin(request.username, request.password):
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    # Generate independent session token
-    session_token = f"admin-{secrets.token_urlsafe(32)}"
-
-    # Store in active tokens
+    # Mint stateless HMAC-SHA256 signed session token (also tracked in active_admin_tokens)
+    session_token = _mint_signed_admin_token()
     active_admin_tokens.add(session_token)
 
     response.set_cookie(
@@ -1022,6 +1082,10 @@ async def admin_login(request: LoginRequest, response: Response):
 async def admin_logout(response: Response, token: str = Depends(verify_admin_token)):
     """Admin logout - invalidate session token"""
     active_admin_tokens.discard(token)
+    if token and token.startswith("admin-hmac."):
+        if len(_revoked_admin_tokens) > 2048:
+            _revoked_admin_tokens.clear()
+        _revoked_admin_tokens.add(token)
     response.delete_cookie(ADMIN_SESSION_COOKIE_NAME, path="/")
     return {"success": True, "message": "退出登录成功"}
 
@@ -1205,7 +1269,9 @@ async def update_token(
     """Validate current Flow cookies and update an account."""
     try:
         existing = await token_manager.get_token(token_id)
-        session_value = request.st or (existing.st if existing else "")
+        if not existing:
+            raise HTTPException(status_code=404, detail=f"Token {token_id} not found")
+        session_value = request.st or existing.st
         google_cookies = request.google_cookies or (
             existing.google_cookies if existing else ""
         )
@@ -1295,6 +1361,8 @@ async def update_token(
                 )
 
         return {"success": True, "message": "Token更新成功"}
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:

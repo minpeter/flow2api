@@ -535,6 +535,24 @@ class TokenManager:
         )
         # Reset error count when enabling (only reset total error_count, keep today_error_count)
         await self.db.reset_error_count(token_id)
+        if self.alert_notifier is not None and hasattr(
+            self.alert_notifier, "mark_recovered"
+        ):
+            self.alert_notifier.mark_recovered(
+                "token_quarantined",
+                dedup_key=f"token:{int(token_id)}:cookie_expired",
+                title=f"Token #{token_id} re-enabled",
+                message=f"Token {token_id} was re-enabled and cleared from quarantine.",
+                details={"token_id": int(token_id)},
+            )
+            self.alert_notifier.mark_recovered(
+                "token_refresh_failing",
+                dedup_key=f"token:{int(token_id)}:refresh",
+                title=f"Token #{token_id} refresh alert cleared",
+                message=f"Token {token_id} was re-enabled.",
+                details={"token_id": int(token_id)},
+            )
+        await self._check_video_pool_health()
 
     async def disable_token(self, token_id: int):
         """Disable a token"""
@@ -1526,6 +1544,23 @@ class TokenManager:
         self._clear_refresh_failure_backoff(token_id)
         self._last_at_refresh_error.pop(token_id, None)
         record_token_refresh("st", "success")
+        if self.alert_notifier is not None and hasattr(
+            self.alert_notifier, "mark_recovered"
+        ):
+            self.alert_notifier.mark_recovered(
+                "token_refresh_failing",
+                dedup_key=f"token:{int(token_id)}:refresh",
+                title=f"Token #{token_id} cookie refresh recovered",
+                message=f"Token {token_id} ({observed_raw}) cookie refresh succeeded.",
+                details={"token_id": int(token_id), "email": observed_raw},
+            )
+            self.alert_notifier.mark_recovered(
+                "token_quarantined",
+                dedup_key=f"token:{int(token_id)}:cookie_expired",
+                title=f"Token #{token_id} session recovered",
+                message=f"Token {token_id} ({observed_raw}) session restored via cookie refresh.",
+                details={"token_id": int(token_id), "email": observed_raw},
+            )
         debug_logger.log_info(f"[COOKIE_REFRESH] Token {token_id}: Cookie 刷新并验证成功")
         self._warn_if_dbsc_cookies(
             cookies,
@@ -1564,6 +1599,23 @@ class TokenManager:
                         ),
                         severity="critical",
                         dedup_key="video_pool_low",
+                        details={
+                            "active_video_tokens": active_video_count,
+                            "min_video_tokens": min_video_tokens,
+                        },
+                    )
+            else:
+                if self.alert_notifier is not None and hasattr(
+                    self.alert_notifier, "mark_recovered"
+                ):
+                    self.alert_notifier.mark_recovered(
+                        "video_pool_low",
+                        dedup_key="video_pool_low",
+                        title="Active video token pool recovered",
+                        message=(
+                            f"Active video-enabled tokens recovered to {active_video_count} "
+                            f"(threshold={min_video_tokens})."
+                        ),
                         details={
                             "active_video_tokens": active_video_count,
                             "min_video_tokens": min_video_tokens,
@@ -1693,6 +1745,28 @@ class TokenManager:
             )
         streak = self._refresh_failure_streaks.get(token_id, 0) + 1
         self._refresh_failure_streaks[token_id] = streak
+        if (
+            streak >= 3
+            and not is_fatal_session_auth_error(error)
+            and self.alert_notifier is not None
+            and hasattr(self.alert_notifier, "notify_delayed")
+        ):
+            self.alert_notifier.notify_delayed(
+                "token_refresh_failing",
+                title=f"Token #{token_id} repeated cookie refresh failures",
+                message=(
+                    f"Token {token_id} ({token.email}) failed cookie refresh "
+                    f"{streak} consecutive times: {str(error)[:240]}"
+                ),
+                severity="warning",
+                dedup_key=f"token:{token_id}:refresh",
+                details={
+                    "token_id": token_id,
+                    "email": token.email,
+                    "streak": streak,
+                    "error": str(error)[:240],
+                },
+            )
         interval_seconds = (
             self._normalize_refresh_interval(token.refresh_interval_minutes) * 60
         )

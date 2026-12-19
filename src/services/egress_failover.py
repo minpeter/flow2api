@@ -242,6 +242,21 @@ class EgressFailoverManager:
                 print(msg, flush=True)
                 debug_logger.log_warning(msg)
                 if self.alert_notifier is not None:
+                    if hasattr(self.alert_notifier, "mark_recovered"):
+                        self.alert_notifier.mark_recovered(
+                            "egress_degraded",
+                            dedup_key=f"token:{token.id}:{current_policy or 'default'}",
+                            title=f"Egress recovered via failover for token #{token.id}",
+                            message=(
+                                f"Token {token.id} ({token.email}) failed over from "
+                                f"{current_policy} to {candidate}."
+                            ),
+                            details={
+                                "token_id": token.id,
+                                "from": current_policy,
+                                "to": candidate,
+                            },
+                        )
                     self.alert_notifier.notify(
                         "egress_failover",
                         title=f"Egress failover for token #{token.id}",
@@ -277,6 +292,28 @@ class EgressFailoverManager:
             self._consecutive_failures[token.id] = count
             self._last_status[token.id] = f"error({count}/{threshold}): {str(reason)[:100]}"
             self._last_check_at[token.id] = datetime.now(timezone.utc).isoformat()
+            current_policy = extract_proxy_policy(getattr(fresh, "proxy_url", None))
+            if self.alert_notifier is not None and hasattr(
+                self.alert_notifier, "notify_delayed"
+            ):
+                self.alert_notifier.notify_delayed(
+                    "egress_degraded",
+                    title=f"Egress proxy degraded for token #{token.id}",
+                    message=(
+                        f"Token {token.id} ({fresh.email}) egress {current_policy or 'default'} "
+                        f"failed health check ({count}/{threshold}): {str(reason)[:180]}"
+                    ),
+                    severity="warning",
+                    dedup_key=f"token:{token.id}:{current_policy or 'default'}",
+                    details={
+                        "token_id": token.id,
+                        "email": fresh.email,
+                        "policy": current_policy or "default",
+                        "consecutive_failures": count,
+                        "threshold": threshold,
+                        "reason": str(reason)[:180],
+                    },
+                )
             if count >= threshold:
                 return await self._promote_backup_locked(fresh, cfg, reason)
             return None
@@ -295,10 +332,20 @@ class EgressFailoverManager:
     ) -> None:
         """Reset consecutive risk-rejection streak and close egress slot breaker on clean success."""
         self._consecutive_risk_rejections[token_id] = 0
-        if proxy_url:
-            policy = extract_proxy_policy(proxy_url)
-            if policy:
-                self.reset_slot_breaker(policy)
+        self._consecutive_failures[token_id] = 0
+        policy = extract_proxy_policy(proxy_url) if proxy_url else None
+        if policy:
+            self.reset_slot_breaker(policy)
+        if self.alert_notifier is not None and hasattr(
+            self.alert_notifier, "mark_recovered"
+        ):
+            self.alert_notifier.mark_recovered(
+                "egress_degraded",
+                dedup_key=f"token:{token_id}:{policy or 'default'}",
+                title=f"Egress recovered for token #{token_id}",
+                message=f"Token {token_id} completed a clean generation on {policy or 'default'}.",
+                details={"token_id": token_id, "policy": policy or "default"},
+            )
 
     async def record_risk_rejection(self, token_id: int, reason: str) -> Optional[str]:
         """Rotate to a clean same-region egress slot after repeated risk/TOO_MUCH_TRAFFIC rejections."""
@@ -354,6 +401,23 @@ class EgressFailoverManager:
                 self._consecutive_failures[token.id] = 0
                 self._last_check_at[token.id] = now_iso
                 self._last_status[token.id] = "ok"
+                if self.alert_notifier is not None and hasattr(
+                    self.alert_notifier, "mark_recovered"
+                ):
+                    current_policy = extract_proxy_policy(getattr(token, "proxy_url", None))
+                    self.alert_notifier.mark_recovered(
+                        "egress_degraded",
+                        dedup_key=f"token:{token.id}:{current_policy or 'default'}",
+                        title=f"Egress health restored for token #{token.id}",
+                        message=(
+                            f"Token {token.id} ({token.email}) egress {current_policy or 'default'} "
+                            f"passed probe."
+                        ),
+                        details={
+                            "token_id": token.id,
+                            "policy": current_policy or "default",
+                        },
+                    )
             else:
                 promoted = await self._handle_failure(token, cfg, err or "probe_failed")
                 if promoted:
