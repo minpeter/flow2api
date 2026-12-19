@@ -29,6 +29,7 @@ from ..core.account_tiers import (
 )
 from ..core.quota_models import (
     classify_request_media_type,
+    get_official_daily_cap,
     normalize_quota_model_family,
     parse_upstream_reset_seconds,
 )
@@ -3066,6 +3067,7 @@ class GenerationHandler:
                             model,
                             e,
                             is_daily_model_quota=is_daily_model_quota,
+                            tier=getattr(token, "user_paygate_tier", None),
                         )
                         self.load_balancer.mark_quota_cooldown(
                             token.id,
@@ -3406,8 +3408,9 @@ class GenerationHandler:
         error: Exception,
         *,
         is_daily_model_quota: bool,
+        tier: Optional[str] = None,
     ) -> float:
-        """Resolve cooldown TTL: upstream reset timestamp -> chaining 24h window t0+24h -> 6h fallback."""
+        """Resolve cooldown TTL: upstream reset -> rolling 24h weighted predictor -> 6h fallback."""
         from .load_balancer import QUOTA_COOLDOWN_SECONDS
 
         parsed = parse_upstream_reset_seconds(error)
@@ -3416,19 +3419,52 @@ class GenerationHandler:
 
         if is_daily_model_quota:
             db = getattr(self.token_manager, "db", None)
-            getter = getattr(db, "get_chaining_window_for_token", None) if db is not None else None
-            if callable(getter):
+            rolling_getter = (
+                getattr(db, "get_rolling_quota_predictor_for_token", None)
+                if db is not None
+                else None
+            )
+            if callable(rolling_getter):
                 try:
-                    win = await getter(token_id, scope, model)
-                    if isinstance(win, dict) and win.get("active"):
-                        rem = int(win.get("seconds_until_reset") or 0)
-                        if rem > 0:
-                            jitter = random.uniform(120.0, 300.0)
-                            return max(900.0, min(24 * 3600.0 + 300.0, rem + jitter))
-                except Exception as win_err:
-                    debug_logger.log_warning(
-                        f"[QUOTA_WINDOW] failed computing chaining 24h window for token {token_id}: {win_err}"
+                    official_cap = get_official_daily_cap(model, tier)
+                    pred = await rolling_getter(
+                        token_id, scope, model, ceiling=official_cap
                     )
+                    if isinstance(pred, dict) and pred.get("active"):
+                        rem = int(
+                            pred.get("predicted_recovery_in_seconds")
+                            or pred.get("next_slot_in_seconds")
+                            or pred.get("oldest_ageout_seconds")
+                            or 0
+                        )
+                        if rem > 0:
+                            jitter = random.uniform(60.0, 180.0)
+                            return max(
+                                900.0,
+                                min(float(QUOTA_COOLDOWN_SECONDS), rem + jitter),
+                            )
+                except Exception as pred_err:
+                    debug_logger.log_warning(
+                        f"[QUOTA_WINDOW] failed computing rolling 24h predictor for token {token_id}: {pred_err}"
+                    )
+            else:
+                legacy_getter = (
+                    getattr(db, "get_chaining_window_for_token", None)
+                    if db is not None
+                    else None
+                )
+                if callable(legacy_getter):
+                    try:
+                        win = await legacy_getter(token_id, scope, model)
+                        if isinstance(win, dict) and win.get("active"):
+                            rem = int(win.get("seconds_until_reset") or 0)
+                            if rem > 0:
+                                jitter = random.uniform(120.0, 300.0)
+                                return max(900.0, min(float(QUOTA_COOLDOWN_SECONDS), rem + jitter))
+                    except Exception as win_err:
+                        debug_logger.log_warning(
+                            f"[QUOTA_WINDOW] failed computing chaining 24h window for token {token_id}: {win_err}"
+                        )
         return float(QUOTA_COOLDOWN_SECONDS)
 
     async def _notify_browser_unusual_activity(self, token_id: int, reason: str) -> None:

@@ -255,6 +255,132 @@ def get_official_daily_cap(
     return val if (val is not None and val > 0) else None
 
 
+def is_weighted_quota_family(model_family: Optional[str]) -> bool:
+    """Return True when the model family uses resolution-weighted quota units (e.g. NB3: 1K=1u, 2K/4K=2u)."""
+    return normalize_quota_model_family(model_family) == "nano-banana-3"
+
+
+def get_quota_unit_weight(
+    model_family: Optional[str],
+    resolution: Optional[str] = None,
+    *,
+    model: Optional[str] = None,
+) -> int:
+    """Return per-generation quota weight in 1K-equivalent units.
+
+    Verified empirically on live Ultra accounts & Google Flow Help (16729550):
+    NB3 Ultra allows 600/day at 1K and 300/day at 2K -> 2K/4K consumes 2x 1K units.
+    """
+    fam = normalize_quota_model_family(model_family or model)
+    if fam == "nano-banana-3":
+        res = str(resolution or "").strip().upper()
+        if not res and model:
+            res = extract_model_resolution(model)
+        if res in {"2K", "4K", "8K"}:
+            return 2
+    return 1
+
+
+def compute_rolling_24h_quota_predictor(
+    weighted_events: Iterable[tuple[float, int]],
+    *,
+    ceiling: Optional[int] = None,
+    now_ts: Optional[float] = None,
+    window_seconds: float = WINDOW_24H_SECONDS,
+    cooldown_remaining_seconds: int = 0,
+) -> Dict[str, Any]:
+    """Predict rolling 24h quota utilization and recovery ETA using resolution-weighted units.
+
+    Each event ``(timestamp_utc, weight)`` ages out individually at ``timestamp_utc + 24h``.
+    Unlike a naive fixed-anchor chaining window (which falsely resets to 0 while an account is
+    still hitting ``PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED``), this predictor tracks exact
+    rolling weighted consumption and computes when enough units age out for capacity to reopen.
+    """
+    now = float(time.time() if now_ts is None else now_ts)
+    cutoff = now - window_seconds
+    in_window = sorted(
+        (
+            (float(ts), max(1, int(weight)))
+            for ts, weight in weighted_events
+            if ts is not None and float(ts) >= cutoff and float(ts) <= now + 60.0
+        ),
+        key=lambda item: item[0],
+    )
+    if not in_window:
+        return {
+            "active": False,
+            "window_start_ts": None,
+            "window_reset_ts": None,
+            "window_used_raw": 0,
+            "window_used_units": 0,
+            "oldest_ageout_seconds": 0,
+            "full_reset_seconds": 0,
+            "next_slot_in_seconds": max(0, int(cooldown_remaining_seconds or 0)),
+            "predicted_recovery_in_seconds": max(0, int(cooldown_remaining_seconds or 0)),
+            "remaining_units": (0 if cooldown_remaining_seconds > 0 else ceiling),
+            "utilization_pct": (0.0 if ceiling and ceiling > 0 else None),
+        }
+
+    used_raw = len(in_window)
+    used_units = sum(w for _, w in in_window)
+    oldest_ts = in_window[0][0]
+    newest_ts = in_window[-1][0]
+    oldest_ageout = max(0, int(round((oldest_ts + window_seconds) - now)))
+    full_reset = max(0, int(round((newest_ts + window_seconds) - now)))
+
+    cap = int(ceiling) if (ceiling is not None and int(ceiling) > 0) else None
+    cd_rem = max(0, int(cooldown_remaining_seconds or 0))
+
+    next_slot_sec = 0
+    recovery_sec = 0
+    if cap is not None and used_units >= cap:
+        # Walk oldest -> newest to find when usage drops < cap (next slot) and <= 92% cap (stable headroom)
+        headroom_target = max(0, int(cap * 0.92))
+        rem = used_units
+        found_slot = False
+        found_headroom = False
+        for ts, w in in_window:
+            rem -= w
+            eta = max(0, int(round((ts + window_seconds) - now)))
+            if not found_slot and rem < cap:
+                next_slot_sec = eta
+                found_slot = True
+            if not found_headroom and rem <= headroom_target:
+                recovery_sec = eta
+                found_headroom = True
+                break
+        if not found_slot:
+            next_slot_sec = full_reset
+        if not found_headroom:
+            recovery_sec = full_reset
+    elif cd_rem > 0:
+        # Actively in upstream quota cooldown even though tracked rolling units < cap:
+        # slots start aging out at oldest_ageout; keep ETA bounded by active cooldown.
+        next_slot_sec = oldest_ageout
+        recovery_sec = min(cd_rem, oldest_ageout) if oldest_ageout > 0 else cd_rem
+
+    if cap is not None:
+        utilization_pct = round(min(999.0, 100.0 * used_units / cap), 1)
+        remaining_units: Optional[int] = 0 if cd_rem > 0 else max(0, cap - used_units)
+    else:
+        utilization_pct = None
+        remaining_units = None
+
+    return {
+        "active": True,
+        "window_start_ts": oldest_ts,
+        "window_reset_ts": newest_ts + window_seconds,
+        "window_used_raw": used_raw,
+        "window_used_units": used_units,
+        "oldest_ageout_seconds": oldest_ageout,
+        "full_reset_seconds": full_reset,
+        "next_slot_in_seconds": next_slot_sec,
+        "predicted_recovery_in_seconds": recovery_sec,
+        "remaining_units": remaining_units,
+        "utilization_pct": utilization_pct,
+    }
+
+
 def compute_chaining_24h_window(
     timestamps_utc: Iterable[float],
     *,

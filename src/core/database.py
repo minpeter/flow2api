@@ -21,8 +21,11 @@ from .config import DEFAULT_YESCAPTCHA_TASK_TYPE, normalize_yescaptcha_task_type
 from .quota_models import (
     classify_request_media_type,
     compute_chaining_24h_window,
+    compute_rolling_24h_quota_predictor,
     extract_model_resolution,
     get_official_daily_cap,
+    get_quota_unit_weight,
+    is_weighted_quota_family,
     normalize_quota_model_family,
 )
 from .models import (
@@ -2343,34 +2346,64 @@ class Database:
         ]
         return compute_chaining_24h_window(timestamps, now_ts=ref_now)
 
-    async def get_active_window_usage_map(self) -> Dict[tuple[int, str], int]:
-        """Return {(token_id, 'scope:family'): window_used} for load-balancer initialization."""
-        now_ts = time.time()
+    async def get_rolling_quota_predictor_for_token(
+        self,
+        token_id: int,
+        scope: str,
+        model_or_family: str,
+        *,
+        ceiling: Optional[int] = None,
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Compute weighted rolling-24h quota predictor for one (token, family)."""
+        family = normalize_quota_model_family(model_or_family) or str(model_or_family or "")
+        ref_now = float(time.time() if now_ts is None else now_ts)
         lookback_str = datetime.fromtimestamp(
-            now_ts - 72 * 3600, tz=timezone.utc
+            ref_now - 86400, tz=timezone.utc
         ).strftime("%Y-%m-%d %H:%M:%S")
         async with self._connect() as db:
             cur = await db.execute(
                 """
-                SELECT token_id, scope, model_family, created_at
+                SELECT created_at, model, resolution
+                FROM quota_usage_events
+                WHERE token_id = ? AND scope = ? AND model_family = ? AND created_at >= ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (int(token_id), str(scope), family, lookback_str),
+            )
+            rows = await cur.fetchall()
+        weighted_events: List[tuple[float, int]] = []
+        for raw_ts, raw_model, raw_res in rows:
+            parsed = self._parse_utc_ts(raw_ts)
+            if parsed is None:
+                continue
+            weight = get_quota_unit_weight(family, raw_res, model=raw_model)
+            weighted_events.append((parsed, weight))
+        return compute_rolling_24h_quota_predictor(
+            weighted_events, ceiling=ceiling, now_ts=ref_now
+        )
+
+    async def get_active_window_usage_map(self) -> Dict[tuple[int, str], int]:
+        """Return {(token_id, 'scope:family'): weighted_rolling_24h_units} for load-balancer initialization."""
+        now_ts = time.time()
+        lookback_str = datetime.fromtimestamp(
+            now_ts - 86400, tz=timezone.utc
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        async with self._connect() as db:
+            cur = await db.execute(
+                """
+                SELECT token_id, scope, model_family, model, resolution
                 FROM quota_usage_events
                 WHERE created_at >= ?
-                ORDER BY created_at ASC, id ASC
                 """,
                 (lookback_str,),
             )
             rows = await cur.fetchall()
-        grouped: Dict[tuple[int, str], List[float]] = {}
-        for tid, scope, fam, raw_ts in rows:
-            ts = self._parse_utc_ts(raw_ts)
-            if ts is None:
-                continue
-            grouped.setdefault((int(tid), f"{scope}:{fam}"), []).append(ts)
         result: Dict[tuple[int, str], int] = {}
-        for key, ts_list in grouped.items():
-            win = compute_chaining_24h_window(ts_list, now_ts=now_ts)
-            if win["active"] and win["window_used"] > 0:
-                result[key] = int(win["window_used"])
+        for tid, scope, fam, raw_model, raw_res in rows:
+            key = (int(tid), f"{scope}:{fam}")
+            weight = get_quota_unit_weight(fam, raw_res, model=raw_model)
+            result[key] = result.get(key, 0) + weight
         return result
 
     async def record_quota_event(
@@ -2571,7 +2604,7 @@ class Database:
         now_ts = now_utc.timestamp()
         now_str = self._utc_now_str(now_utc)
         one_h, one_d, utc_start, kst_start = self._window_bounds(now_utc)
-        lookback_72h = (now_utc - timedelta(hours=72)).strftime("%Y-%m-%d %H:%M:%S")
+        lookback_8d = (now_utc - timedelta(days=8)).strftime("%Y-%m-%d %H:%M:%S")
         seven_d = (now_utc - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
 
         async with self._connect() as db:
@@ -2606,12 +2639,12 @@ class Database:
             window_raw_rows = await (
                 await db.execute(
                     """
-                    SELECT token_id, scope, model_family, model, image_type, created_at
+                    SELECT token_id, scope, model_family, model, image_type, resolution, created_at
                     FROM quota_usage_events
                     WHERE created_at >= ?
                     ORDER BY created_at ASC, id ASC
                     """,
-                    (lookback_72h,),
+                    (lookback_8d,),
                 )
             ).fetchall()
 
@@ -2639,19 +2672,22 @@ class Database:
                 )
             ).fetchall()
 
-        window_ts_by_key: Dict[tuple[int, str, str], List[float]] = {}
+        weighted_events_by_key: Dict[tuple[int, str, str], List[tuple[float, int]]] = {}
         image_types_24h_by_key: Dict[tuple[int, str, str], Dict[str, int]] = {}
         for wr in window_raw_rows:
             k = (int(wr["token_id"]), str(wr["scope"]), str(wr["model_family"]))
             ts_val = self._parse_utc_ts(wr["created_at"])
+            raw_model = str(wr["model"] or "")
+            raw_res = str(wr["resolution"] or "").strip()
             if ts_val is not None:
-                window_ts_by_key.setdefault(k, []).append(ts_val)
+                weight = get_quota_unit_weight(k[2], raw_res, model=raw_model)
+                weighted_events_by_key.setdefault(k, []).append((ts_val, weight))
             if str(wr["created_at"] or "") >= one_d:
                 img_t = str(wr["image_type"] or "").strip()
                 if not img_t:
                     img_t = classify_request_media_type(
                         "generate_video" if k[1] == "video" else "generate_image",
-                        str(wr["model"] or ""),
+                        raw_model,
                     ).get("image_type") or k[2]
                 counts_map = image_types_24h_by_key.setdefault(k, {})
                 counts_map[img_t] = counts_map.get(img_t, 0) + 1
@@ -2722,8 +2758,9 @@ class Database:
                 b["quota_hits_7d"] += 1
                 if b["last_quota_hit_at"] is None:
                     b["last_quota_hit_at"] = r["created_at"]
-                if int(r["rolling_24h"] or 0) > 0:
-                    b["ceiling_samples_24h"].append(int(r["rolling_24h"]))
+                raw_24h_sample = int(r["rolling_24h"] or 0)
+                ev_ts = self._parse_utc_ts(r["created_at"])
+                b["ceiling_samples_24h"].append((ev_ts, raw_24h_sample))
             elif ev_type == "soft_throttle":
                 b["soft_throttle_hits_7d"] += 1
             elif ev_type == "risk_cooldown":
@@ -2763,7 +2800,35 @@ class Database:
             buckets.items(),
             key=lambda item: (-item[1]["last_24h_ok"], item[0][2], item[0][0]),
         ):
-            samples = sorted(b.pop("ceiling_samples_24h"))
+            raw_hit_records = b.pop("ceiling_samples_24h")
+            weighted_series = weighted_events_by_key.get((tid, scope, fam), ())
+            weighted_family = is_weighted_quota_family(fam)
+            official_cap = get_official_daily_cap(fam, b["tier"])
+
+            # Compute resolution-weighted 24h ceiling samples at each historical quota hit
+            computed_samples: List[int] = []
+            for ev_ts, fallback_raw in raw_hit_records:
+                sample_val = fallback_raw
+                if weighted_family and ev_ts is not None and weighted_series:
+                    w_sum = sum(
+                        w
+                        for ts_val, w in weighted_series
+                        if (ev_ts - 86400.0) <= ts_val <= (ev_ts + 60.0)
+                    )
+                    if w_sum > 0:
+                        sample_val = w_sum
+                if sample_val > 0:
+                    computed_samples.append(int(sample_val))
+
+            # Filter out obvious partial-history outliers (< 55% of official cap) when full-window hits exist
+            if official_cap and official_cap > 0 and computed_samples:
+                full_window_samples = [
+                    s for s in computed_samples if s >= int(official_cap * 0.55)
+                ]
+                if full_window_samples:
+                    computed_samples = full_window_samples
+
+            samples = sorted(computed_samples)
             observed_ceiling = None
             if samples:
                 mid = len(samples) // 2
@@ -2777,46 +2842,67 @@ class Database:
                     "median": median,
                     "max": samples[-1],
                     "samples": len(samples),
+                    "weighted": weighted_family,
                 }
-            win = compute_chaining_24h_window(
-                window_ts_by_key.get((tid, scope, fam), ()), now_ts=now_ts
-            )
-            official_cap = get_official_daily_cap(fam, b["tier"])
+
             effective_ceiling = (
                 observed_ceiling["median"]
-                if (observed_ceiling and observed_ceiling["samples"] >= 2)
+                if (
+                    observed_ceiling
+                    and (
+                        not official_cap
+                        or observed_ceiling["median"] >= int(official_cap * 0.55)
+                    )
+                )
                 else (
-                    observed_ceiling["median"]
-                    if observed_ceiling
-                    else official_cap
+                    official_cap
+                    if official_cap
+                    else (observed_ceiling["median"] if observed_ceiling else None)
                 )
             )
-            used_for_pct = int(win["window_used"])
-            utilization_pct = (
-                round(min(999.0, 100.0 * used_for_pct / effective_ceiling), 1)
-                if effective_ceiling and effective_ceiling > 0
-                else None
+
+            cd = cooldown_by_key.get((tid, f"{scope}:{fam}")) or cooldown_by_key.get(
+                (tid, scope)
             )
-            b["window_active"] = bool(win["active"])
-            b["window_used"] = int(win["window_used"])
+            active_quota_cd_sec = (
+                int(cd.get("remaining_seconds") or 0)
+                if (cd and cd.get("is_quota"))
+                else 0
+            )
+
+            pred = compute_rolling_24h_quota_predictor(
+                weighted_series,
+                ceiling=effective_ceiling,
+                now_ts=now_ts,
+                cooldown_remaining_seconds=active_quota_cd_sec,
+            )
+
+            b["window_active"] = bool(pred["active"])
+            b["window_used"] = int(pred["window_used_units"])
+            b["window_used_raw"] = int(pred["window_used_raw"])
+            b["window_weighted"] = weighted_family
             b["window_start_at"] = (
-                datetime.fromtimestamp(win["window_start_ts"], tz=timezone.utc).strftime(
+                datetime.fromtimestamp(pred["window_start_ts"], tz=timezone.utc).strftime(
                     "%Y-%m-%d %H:%M:%S"
                 )
-                if win["window_start_ts"] is not None
+                if pred["window_start_ts"] is not None
                 else None
             )
             b["window_reset_at"] = (
-                datetime.fromtimestamp(win["window_reset_ts"], tz=timezone.utc).strftime(
+                datetime.fromtimestamp(pred["window_reset_ts"], tz=timezone.utc).strftime(
                     "%Y-%m-%d %H:%M:%S"
                 )
-                if win["window_reset_ts"] is not None
+                if pred["window_reset_ts"] is not None
                 else None
             )
-            b["window_reset_in_seconds"] = int(win["seconds_until_reset"])
+            b["window_reset_in_seconds"] = int(pred["full_reset_seconds"])
+            b["oldest_ageout_seconds"] = int(pred["oldest_ageout_seconds"])
+            b["next_slot_in_seconds"] = int(pred["next_slot_in_seconds"])
+            b["predicted_recovery_in_seconds"] = int(pred["predicted_recovery_in_seconds"])
+            b["remaining_units"] = pred["remaining_units"]
             b["official_daily_cap"] = official_cap
             b["effective_ceiling"] = effective_ceiling
-            b["utilization_pct"] = utilization_pct
+            b["utilization_pct"] = pred["utilization_pct"]
             b["image_types_24h"] = image_types_24h_by_key.get((tid, scope, fam), {})
 
             runtime_h = (token_runtime_health or {}).get(tid) or {}
@@ -2825,9 +2911,6 @@ class Database:
             b["pacing_gap_ms"] = runtime_h.get("pacing_gap_ms", 400)
             b["is_warm"] = runtime_h.get("is_warm", True)
 
-            cd = cooldown_by_key.get((tid, f"{scope}:{fam}")) or cooldown_by_key.get(
-                (tid, scope)
-            )
             b["observed_24h_ceiling"] = observed_ceiling
             b["cooldown"] = (
                 {

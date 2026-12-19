@@ -23,6 +23,7 @@ from ..core.logger import debug_logger
 from ..core.models import Token
 from ..core.quota_models import (
     get_official_daily_cap,
+    get_quota_unit_weight,
     normalize_quota_model_family,
 )
 from .concurrency_manager import ConcurrencyManager
@@ -383,7 +384,8 @@ class LoadBalancer:
             fam = self._normalize_model(model)
             if fam:
                 wkey = (token_id, f"{scope}:{fam}")
-                self._window_usage_counts[wkey] = self._window_usage_counts.get(wkey, 0) + 1
+                weight = get_quota_unit_weight(fam, model=model)
+                self._window_usage_counts[wkey] = self._window_usage_counts.get(wkey, 0) + weight
         return cleared_quota
 
     def release_probe_lease(

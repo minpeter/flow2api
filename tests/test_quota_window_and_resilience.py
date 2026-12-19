@@ -16,8 +16,10 @@ from src.core.models import RequestLog, Token
 from src.core.quota_models import (
     classify_request_media_type,
     compute_chaining_24h_window,
+    compute_rolling_24h_quota_predictor,
     extract_model_resolution,
     get_official_daily_cap,
+    get_quota_unit_weight,
     parse_upstream_reset_seconds,
 )
 from src.services.alert_notifier import AlertNotifier
@@ -148,6 +150,59 @@ class TestQuotaModelsAndChainingWindow(unittest.TestCase):
         expired = compute_chaining_24h_window([now - 26 * 3600], now_ts=now)
         self.assertFalse(expired["active"])
         self.assertEqual(expired["window_used"], 0)
+
+    def test_get_quota_unit_weight_and_rolling_predictor(self):
+        self.assertEqual(get_quota_unit_weight("nano-banana-3", "1K"), 1)
+        self.assertEqual(get_quota_unit_weight("nano-banana-3", "2K"), 2)
+        self.assertEqual(get_quota_unit_weight("nano-banana-3", "4K"), 2)
+        self.assertEqual(
+            get_quota_unit_weight("nano-banana-3", model="nano-banana-3-landscape-2k"),
+            2,
+        )
+        self.assertEqual(get_quota_unit_weight("nano-banana-2.1", "2K"), 1)
+        self.assertEqual(get_quota_unit_weight("omni", "2K"), 1)
+
+        now = 1_800_000_000.0
+        # Empty events
+        empty = compute_rolling_24h_quota_predictor([], ceiling=600, now_ts=now)
+        self.assertFalse(empty["active"])
+        self.assertEqual(empty["window_used_units"], 0)
+        self.assertEqual(empty["remaining_units"], 600)
+
+        # Mixed 1K (1u) and 2K (2u) under cap
+        events = [(now - 20 * 3600, 2), (now - 10 * 3600, 1), (now - 1 * 3600, 2)]
+        under = compute_rolling_24h_quota_predictor(events, ceiling=10, now_ts=now)
+        self.assertTrue(under["active"])
+        self.assertEqual(under["window_used_raw"], 3)
+        self.assertEqual(under["window_used_units"], 5)
+        self.assertEqual(under["remaining_units"], 5)
+        self.assertEqual(under["utilization_pct"], 50.0)
+        self.assertEqual(under["next_slot_in_seconds"], 0)
+        self.assertAlmostEqual(under["oldest_ageout_seconds"], 4 * 3600, delta=2)
+        self.assertAlmostEqual(under["full_reset_seconds"], 23 * 3600, delta=2)
+
+        # At/over cap: oldest event at now-22h (ages out in 2h) frees 2u -> drops below cap=6
+        # Next event at now-18h (ages out in 6h) frees another 2u -> drops below 92% headroom (<=5)
+        at_cap_events = [
+            (now - 22 * 3600, 2),
+            (now - 18 * 3600, 2),
+            (now - 2 * 3600, 2),
+        ]
+        at_cap = compute_rolling_24h_quota_predictor(at_cap_events, ceiling=6, now_ts=now)
+        self.assertEqual(at_cap["window_used_units"], 6)
+        self.assertEqual(at_cap["utilization_pct"], 100.0)
+        self.assertEqual(at_cap["remaining_units"], 0)
+        self.assertAlmostEqual(at_cap["next_slot_in_seconds"], 2 * 3600, delta=2)
+        self.assertAlmostEqual(at_cap["predicted_recovery_in_seconds"], 2 * 3600, delta=2)
+
+        # Active upstream quota cooldown below nominal cap: never falsely resets to 0
+        cd_pred = compute_rolling_24h_quota_predictor(
+            events, ceiling=10, now_ts=now, cooldown_remaining_seconds=7200
+        )
+        self.assertTrue(cd_pred["active"])
+        self.assertEqual(cd_pred["window_used_units"], 5)
+        self.assertEqual(cd_pred["remaining_units"], 0)
+        self.assertEqual(cd_pred["predicted_recovery_in_seconds"], 7200)
 
     def test_parse_upstream_reset_seconds(self):
         now = 1_800_000_000.0
@@ -287,11 +342,66 @@ class TestDatabaseMigrationsAndTelemetry(unittest.IsolatedAsyncioTestCase):
                 r for r in rows if r["token_id"] == 1 and r["model_family"] == "nano-banana-3"
             )
             self.assertTrue(nb3_row["window_active"])
-            self.assertEqual(nb3_row["window_used"], 1)
+            self.assertEqual(nb3_row["window_used"], 2)
+            self.assertEqual(nb3_row["window_used_raw"], 1)
+            self.assertTrue(nb3_row["window_weighted"])
             self.assertEqual(nb3_row["soft_throttle_hits_7d"], 1)
             self.assertEqual(nb3_row["image_types_24h"].get("NB3 · 2K"), 1)
             self.assertAlmostEqual(nb3_row["health_score"], 0.88, places=2)
             self.assertEqual(nb3_row["pacing_gear"], 2)
+
+            # Verify weighted rolling predictor query directly
+            pred = await db.get_rolling_quota_predictor_for_token(
+                1, "image", "nano-banana-3", ceiling=600
+            )
+            self.assertTrue(pred["active"])
+            self.assertEqual(pred["window_used_raw"], 1)
+            self.assertEqual(pred["window_used_units"], 2)
+            self.assertEqual(pred["remaining_units"], 598)
+
+    async def test_weighted_ceiling_filters_partial_history_outlier(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test_ceiling.db")
+            db = Database(db_path=db_path)
+            await db.init_db()
+            await db.add_token(
+                Token(
+                    st="st-c",
+                    email="ultra@example.com",
+                    user_paygate_tier="PAYGATE_TIER_TWO",
+                    is_active=True,
+                )
+            )
+            # Insert one partial-history hit (246) and two full-window hits (598, 604)
+            now_dt = datetime.now(timezone.utc)
+            async with db._connect(write=True) as conn:
+                for offset_h, r24 in ((10, 246), (4, 598), (1, 604)):
+                    ts_str = datetime.fromtimestamp(
+                        now_dt.timestamp() - offset_h * 3600, tz=timezone.utc
+                    ).strftime("%Y-%m-%d %H:%M:%S")
+                    await conn.execute(
+                        """
+                        INSERT INTO quota_events (
+                            created_at, token_id, scope, model, model_family,
+                            event_type, rolling_1h, rolling_24h, utc_day, kst_day
+                        ) VALUES (?, 1, 'image', 'nano-banana-3-landscape', 'nano-banana-3',
+                                  'per_model_daily_quota', 10, ?, 10, 10)
+                        """,
+                        (ts_str, r24),
+                    )
+                await conn.commit()
+
+            summary = await db.get_quota_telemetry_summary()
+            row = next(
+                r
+                for r in summary["per_account_models"]
+                if r["token_id"] == 1 and r["model_family"] == "nano-banana-3"
+            )
+            # Partial-history 246 (< 55% of official cap 600 = 330) is excluded
+            self.assertEqual(row["observed_24h_ceiling"]["min"], 598)
+            self.assertEqual(row["observed_24h_ceiling"]["max"], 604)
+            self.assertEqual(row["observed_24h_ceiling"]["samples"], 2)
+            self.assertEqual(row["effective_ceiling"], 601)
 
 
 class TestLoadBalancerResilience(unittest.IsolatedAsyncioTestCase):
@@ -385,6 +495,15 @@ class TestLoadBalancerResilience(unittest.IsolatedAsyncioTestCase):
 
         selected = await lb.select_token(for_image_generation=True, model="nano-banana-3-landscape")
         self.assertEqual(selected.id, 2)
+
+    async def test_record_generation_success_applies_resolution_weight(self):
+        lb = self._make_lb([])
+        lb.record_generation_success(1, scope="image", model="nano-banana-3-landscape")
+        self.assertEqual(lb._window_usage_counts[(1, "image:nano-banana-3")], 1)
+        lb.record_generation_success(1, scope="image", model="nano-banana-3-landscape-2k")
+        self.assertEqual(lb._window_usage_counts[(1, "image:nano-banana-3")], 3)
+        lb.record_generation_success(1, scope="image", model="gemini-3.1-flash-image-2k")
+        self.assertEqual(lb._window_usage_counts[(1, "image:nano-banana-2.1")], 1)
 
     async def test_warmup_gate_serializes_cold_token_until_first_success(self):
         lb = self._make_lb([])
