@@ -3,6 +3,7 @@
 import asyncio
 import base64
 from collections import OrderedDict
+from datetime import datetime, timezone
 import hashlib
 import inspect
 import json
@@ -1331,6 +1332,12 @@ def _apply_current_flow_model_catalog():
         ("-8k", "UPSAMPLE_IMAGE_RESOLUTION_E"),
     )
 
+    _IMAGE_UPSAMPLE_MODEL_KEY_MAP = {
+        "UPSAMPLE_IMAGE_RESOLUTION_2K": "GEM_PIX_2_UPSAMPLE_2K",
+        "UPSAMPLE_IMAGE_RESOLUTION_4K": "GEM_PIX_2_UPSAMPLE_4K",
+        "UPSAMPLE_IMAGE_RESOLUTION_E": "UPSAMPLER_E",
+    }
+
     def _register_image_family(
         prefix: str,
         upstream_model: str,
@@ -1339,6 +1346,8 @@ def _apply_current_flow_model_catalog():
         is_listed: bool,
         thinking_level: Optional[str] = None,
         native_2k: bool = False,
+        sunset_date: Optional[str] = None,
+        replacement: Optional[str] = None,
     ) -> None:
         for aspect_suffix, aspect_enum in IMAGE_ASPECT_CONFIGS:
             for size_suffix, upsample_enum in IMAGE_SIZE_CONFIGS:
@@ -1351,10 +1360,17 @@ def _apply_current_flow_model_catalog():
                 }
                 if upsample_enum:
                     entry["upsample"] = upsample_enum
+                    up_model_key = _IMAGE_UPSAMPLE_MODEL_KEY_MAP.get(upsample_enum)
+                    if up_model_key:
+                        entry["upsample_model_key"] = up_model_key
                 if thinking_level:
                     entry["thinking_level"] = thinking_level
                 if native_2k:
                     entry["native_2k"] = True
+                if sunset_date:
+                    entry["sunset_date"] = sunset_date
+                if replacement:
+                    entry["replacement"] = replacement
                 MODEL_CONFIG[f"{prefix}-{aspect_suffix}{size_suffix}"] = entry
 
     _register_image_family(
@@ -1362,6 +1378,8 @@ def _apply_current_flow_model_catalog():
         "GEM_PIX_2",
         "Nano Banana Pro",
         is_listed=False,
+        sunset_date="2026-12-22",
+        replacement="nano-banana-3",
     )
     _register_image_family(
         "gemini-3.1-flash-image",
@@ -1438,8 +1456,10 @@ def _apply_current_flow_model_catalog():
             "type": "image",
             "model_name": "GEM_PIX_2",
             "aspect_ratio": "IMAGE_ASPECT_RATIO_LANDSCAPE",
+            "sunset_date": "2026-12-22",
+            "replacement": "nano-banana-3",
         },
-        "Nano Banana Pro",
+        "Nano Banana Pro (Sunset 2026-12-22 -> nano-banana-3)",
         listed=True,
     )
     register(
@@ -1469,15 +1489,27 @@ def _apply_current_flow_model_catalog():
             allow_tier_upgrade=False,
         )
 
-    def i2v(model_key: str, aspect_ratio: str, max_images: int = 2) -> Dict[str, Any]:
-        return _make_i2v_config(
+    def i2v(
+        model_key: str,
+        aspect_ratio: str,
+        max_images: int = 2,
+        *,
+        min_images: int = 1,
+        start_model_key: Optional[str] = None,
+        upsample: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        cfg = _make_i2v_config(
             model_key,
             aspect_ratio,
-            min_images=1,
+            min_images=min_images,
             max_images=max_images,
             use_v2_model_config=True,
             allow_tier_upgrade=False,
+            upsample=upsample,
         )
+        if start_model_key:
+            cfg["start_model_key"] = start_model_key
+        return cfg
 
     def r2v(model_key: str, aspect_ratio: str) -> Dict[str, Any]:
         return {
@@ -1524,18 +1556,22 @@ def _apply_current_flow_model_catalog():
             entry["resolution"] = resolution
         return entry
 
-    # Veo 3.1 Lite. 实测 2026-09：Pro 账号对 lite 全系（含 *_low_priority 变体）
-    # 均返回 MODEL_ACCESS_DENIED，veo 系需更高级别订阅；key 保持上游默认值。
-    for seconds, key in (
-        (4, "veo_3_1_t2v_lite_4s"),
-        (6, "veo_3_1_t2v_lite_6s"),
-        (8, "veo_3_1_t2v_lite"),
+    # Veo 3.1 Lite (standard + low_priority/relaxed queue variants).
+    for seconds, key, low_prio_key in (
+        (4, "veo_3_1_t2v_lite_4s", "veo_3_1_t2v_lite_4s_low_priority"),
+        (6, "veo_3_1_t2v_lite_6s", "veo_3_1_t2v_lite_6s_low_priority"),
+        (8, "veo_3_1_t2v_lite", "veo_3_1_t2v_lite_low_priority"),
     ):
         for orientation, ratio in (("landscape", landscape), ("portrait", portrait)):
             register(
                 f"veo-3.1-lite-{seconds}s-{orientation}",
                 t2v(key, ratio),
                 f"Veo 3.1 - Lite · {seconds}s · {orientation}",
+            )
+            register(
+                f"veo-3.1-lite-{seconds}s-{orientation}-relaxed",
+                t2v(low_prio_key, ratio),
+                f"Veo 3.1 - Lite Relaxed · {seconds}s · {orientation}",
             )
 
     # Veo 3.1 Fast. Current 4s/6s consumer access uses relaxed usage keys.
@@ -1606,6 +1642,15 @@ def _apply_current_flow_model_catalog():
         ("", "", "", None),
         ("-360p", "_360p", " · 360p", None),
         (
+            "-360p-720p",
+            "_360p",
+            " · 360p->720p",
+            {
+                "resolution": "VIDEO_RESOLUTION_720P",
+                "model_key": "omni_upsampler_360p",
+            },
+        ),
+        (
             "-1080p",
             "",
             " · 1080p",
@@ -1646,6 +1691,71 @@ def _apply_current_flow_model_catalog():
                     cfg,
                     f"Omni 1.2 Flash · {seconds}s · {orientation}{label}",
                 )
+
+    # Omni 1.2 Flash Start-Frame I2V (eb1hJf, macaron_cookie_i2v_{3..15}s[_360p])
+    # and First+Last Frame Interpolation (nprQif, macaron_cookie_i2v_fl_{3..10}s[_360p]).
+    for model_suffix, key_suffix, label, upsample_cfg in (
+        ("", "", "", None),
+        ("-360p", "_360p", " · 360p", None),
+        (
+            "-1080p",
+            "",
+            " · 1080p",
+            {
+                "resolution": "VIDEO_RESOLUTION_1080P",
+                "model_key": "veo_3_1_upsampler_1080p",
+            },
+        ),
+        (
+            "-4k",
+            "",
+            " · 4K",
+            {
+                "resolution": "VIDEO_RESOLUTION_4K",
+                "model_key": "veo_3_1_upsampler_4k",
+            },
+        ),
+    ):
+        for seconds in range(3, 16):
+            for orientation, ratio in (("landscape", landscape), ("portrait", portrait)):
+                start_key = f"macaron_cookie_i2v_{seconds}s{key_suffix}"
+                if seconds <= 10:
+                    fl_key = f"macaron_cookie_i2v_fl_{seconds}s{key_suffix}"
+                    register(
+                        f"omni-1.2-flash-i2v-{seconds}s-{orientation}{model_suffix}",
+                        i2v(
+                            fl_key,
+                            ratio,
+                            max_images=2,
+                            start_model_key=start_key,
+                            upsample=dict(upsample_cfg) if upsample_cfg else None,
+                        ),
+                        f"Omni 1.2 Flash I2V · {seconds}s · {orientation}{label}",
+                    )
+                    register(
+                        f"omni-1.2-flash-fl-{seconds}s-{orientation}{model_suffix}",
+                        i2v(
+                            fl_key,
+                            ratio,
+                            min_images=2,
+                            max_images=2,
+                            start_model_key=start_key,
+                            upsample=dict(upsample_cfg) if upsample_cfg else None,
+                        ),
+                        f"Omni 1.2 Flash First+Last Frame · {seconds}s · {orientation}{label}",
+                    )
+                else:
+                    register(
+                        f"omni-1.2-flash-i2v-{seconds}s-{orientation}{model_suffix}",
+                        i2v(
+                            start_key,
+                            ratio,
+                            max_images=1,
+                            start_model_key=start_key,
+                            upsample=dict(upsample_cfg) if upsample_cfg else None,
+                        ),
+                        f"Omni 1.2 Flash I2V · {seconds}s · {orientation}{label}",
+                    )
     # Current image-to-video and reference-video variants.
     for seconds, lite_key, fast_key, quality_key in (
         (
@@ -1676,6 +1786,19 @@ def _apply_current_flow_model_catalog():
                     f"Veo 3.1 - {family.title()} I2V · {seconds}s · {orientation}",
                 )
 
+    # Veo 3.1 Lite Low-Priority / Relaxed I2V (4s, 6s, 8s) and R2V.
+    for seconds, fl_key, start_key in (
+        (4, "veo_3_1_i2v_s_lite_4s_fl_low_priority", "veo_3_1_i2v_s_lite_4s_low_priority"),
+        (6, "veo_3_1_i2v_s_lite_6s_fl_low_priority", "veo_3_1_i2v_s_lite_6s_low_priority"),
+        (8, "veo_3_1_interpolation_lite_low_priority", "veo_3_1_i2v_lite_low_priority"),
+    ):
+        for orientation, ratio in (("landscape", landscape), ("portrait", portrait)):
+            register(
+                f"veo-3.1-lite-i2v-{seconds}s-{orientation}-relaxed",
+                i2v(fl_key, ratio, max_images=2, start_model_key=start_key),
+                f"Veo 3.1 - Lite Relaxed I2V · {seconds}s · {orientation}",
+            )
+
     for orientation, ratio, fast_key in (
         ("landscape", landscape, "veo_3_1_r2v_fast_landscape"),
         ("portrait", portrait, "veo_3_1_r2v_fast_portrait"),
@@ -1689,6 +1812,11 @@ def _apply_current_flow_model_catalog():
             f"veo-3.1-lite-r2v-8s-{orientation}",
             r2v("veo_3_1_r2v_lite", ratio),
             f"Veo 3.1 - Lite R2V · 8s · {orientation}",
+        )
+        register(
+            f"veo-3.1-lite-r2v-8s-{orientation}-relaxed",
+            r2v("veo_3_1_r2v_lite_low_priority", ratio),
+            f"Veo 3.1 - Lite Relaxed R2V · 8s · {orientation}",
         )
 
     for orientation, ratio, fast_key, quality_key in (
@@ -1733,7 +1861,7 @@ def _apply_current_flow_model_catalog():
                     f"Omni 1.2 Flash Extend · {seconds}s · {orientation}{label}",
                 )
 
-        # Omni 1.2 Flash V2V / Video Edit (jIps6, macaron_cookie_edit[_360p])
+        # Omni 1.2 Flash V2V / Video Edit (jIps6, macaron_cookie_edit[_360p] & edit_entry[_360p])
         register(
             f"omni-1.2-flash-edit-{orientation}",
             edit("macaron_cookie_edit", ratio),
@@ -1747,6 +1875,20 @@ def _apply_current_flow_model_catalog():
                 resolution="VIDEO_RESOLUTION_360P",
             ),
             f"Omni 1.2 Flash Edit · {orientation} · 360p",
+        )
+        register(
+            f"omni-1.2-flash-edit-entry-{orientation}",
+            edit("macaron_cookie_edit_entry", ratio),
+            f"Omni 1.2 Flash Edit Entry · {orientation}",
+        )
+        register(
+            f"omni-1.2-flash-edit-entry-{orientation}-360p",
+            edit(
+                "macaron_cookie_edit_entry_360p",
+                ratio,
+                resolution="VIDEO_RESOLUTION_360P",
+            ),
+            f"Omni 1.2 Flash Edit Entry · {orientation} · 360p",
         )
 
     register(
@@ -1810,6 +1952,50 @@ def _apply_current_flow_model_catalog():
         "Omni 1.2 Flash · 4K",
     )
     register(
+        "omni-1.2-flash-360p-720p",
+        {
+            "type": "video",
+            "video_type": "omni",
+            "model_key": "macaron_cookie_t2v_8s_360p",
+            "reference_model_key": "macaron_cookie_r2v_8s_360p",
+            "reference_duration": 8,
+            "aspect_ratio": landscape,
+            "supports_images": True,
+            "min_images": 0,
+            "max_images": 3,
+            "use_v2_model_config": True,
+            "allow_tier_upgrade": False,
+            "upsample": {
+                "resolution": "VIDEO_RESOLUTION_720P",
+                "model_key": "omni_upsampler_360p",
+            },
+        },
+        "Omni 1.2 Flash · 360p->720p",
+    )
+    register(
+        "omni-1.2-flash-i2v",
+        i2v(
+            "macaron_cookie_i2v_fl_8s",
+            landscape,
+            max_images=2,
+            start_model_key="macaron_cookie_i2v_8s",
+        ),
+        "Omni 1.2 Flash I2V (Start / Start+End Frame)",
+        listed=True,
+    )
+    register(
+        "omni-1.2-flash-fl",
+        i2v(
+            "macaron_cookie_i2v_fl_8s",
+            landscape,
+            min_images=2,
+            max_images=2,
+            start_model_key="macaron_cookie_i2v_8s",
+        ),
+        "Omni 1.2 Flash First+Last Frame Interpolation",
+        listed=True,
+    )
+    register(
         "omni-1.2-flash-extend",
         extend("macaron_cookie_extend_8s", landscape),
         "Omni 1.2 Flash Extend",
@@ -1820,6 +2006,11 @@ def _apply_current_flow_model_catalog():
         edit("macaron_cookie_edit", landscape),
         "Omni 1.2 Flash Edit",
         listed=True,
+    )
+    register(
+        "omni-1.2-flash-edit-entry",
+        edit("macaron_cookie_edit_entry", landscape),
+        "Omni 1.2 Flash Edit Entry",
     )
     register(
         "gemini-tts",
@@ -1847,6 +2038,12 @@ def _apply_current_flow_model_catalog():
         "veo-3.1-lite",
         t2v("veo_3_1_t2v_lite", landscape),
         "Veo 3.1 Lite",
+        listed=True,
+    )
+    register(
+        "veo-3.1-lite-relaxed",
+        t2v("veo_3_1_t2v_lite_low_priority", landscape),
+        "Veo 3.1 Lite (Relaxed / Low Priority)",
         listed=True,
     )
     register(
@@ -1913,9 +2110,17 @@ def _mark_deprecated_flow_models() -> None:
             continue
         model_key = str(cfg.get("model_key") or "")
         reference_model_key = str(cfg.get("reference_model_key") or "")
-        if _is_active_flow_video_model_key(model_key) and (
-            not reference_model_key
-            or _is_active_flow_video_model_key(reference_model_key)
+        start_model_key = str(cfg.get("start_model_key") or "")
+        if (
+            _is_active_flow_video_model_key(model_key)
+            and (
+                not reference_model_key
+                or _is_active_flow_video_model_key(reference_model_key)
+            )
+            and (
+                not start_model_key
+                or _is_active_flow_video_model_key(start_model_key)
+            )
         ):
             continue
         cfg["listed"] = False
@@ -2000,7 +2205,28 @@ class GenerationHandler:
         images: Optional[List[bytes]] = None,
     ) -> None:
         text = str(error or "")
-        if "deprecated_model_key" not in text.lower():
+        lowered = text.lower()
+        is_deprecated = "deprecated_model_key" in lowered
+        if not is_deprecated and isinstance(model_config, dict):
+            sunset_raw = str(model_config.get("sunset_date") or "").strip()
+            if sunset_raw:
+                try:
+                    sunset_dt = datetime.strptime(sunset_raw, "%Y-%m-%d").date()
+                    if datetime.now(timezone.utc).date() >= sunset_dt and any(
+                        marker in lowered
+                        for marker in (
+                            "not_found",
+                            "not found",
+                            "code=[5]",
+                            "code=5",
+                            "model_access_denied",
+                            "unsupported",
+                        )
+                    ):
+                        is_deprecated = True
+                except Exception:
+                    pass
+        if not is_deprecated:
             return
         sync_mgr = getattr(self, "model_catalog_sync", None)
         if sync_mgr is None or not hasattr(sync_mgr, "mark_model_key_deprecated_runtime"):
@@ -2008,12 +2234,15 @@ class GenerationHandler:
         if not isinstance(model_config, dict):
             return
         ref_key = str(model_config.get("reference_model_key") or "").strip()
+        start_key = str(model_config.get("start_model_key") or "").strip()
         base_key = str(
             model_config.get("model_key") or model_config.get("model_name") or ""
         ).strip()
         target_keys: List[str] = []
         if ref_key and (ref_key in text or images):
             target_keys.append(ref_key)
+        if start_key and (start_key in text or (images and len(images) == 1)):
+            target_keys.append(start_key)
         if base_key and (not target_keys or base_key in text):
             target_keys.append(base_key)
         for key in target_keys:
@@ -2437,6 +2666,14 @@ class GenerationHandler:
             )
             yield self._create_error_response(error_msg, status_code=410)
             return
+
+        if model_config.get("sunset_date"):
+            sunset_date = model_config["sunset_date"]
+            replacement = model_config.get("replacement") or "nano-banana-3"
+            debug_logger.log_warning(
+                f"[SUNSET] Model '{model}' ({model_config.get('model_name') or model_config.get('model_key')}) "
+                f"is scheduled to sunset on {sunset_date}; migrate to '{replacement}'."
+            )
 
         generation_type = model_config["type"]
         if generation_type == "audio":
@@ -5251,9 +5488,15 @@ class GenerationHandler:
                             token_video_concurrency=token.video_concurrency,
                             google_cookies=getattr(token, "google_cookies", None),
                         )
-                    actual_model_key = model_config["model_key"].replace("_fl_", "_")
-                    if actual_model_key.endswith("_fl"):
-                        actual_model_key = actual_model_key[:-3]
+                    explicit_start_key = str(
+                        model_config.get("start_model_key") or ""
+                    ).strip()
+                    if explicit_start_key:
+                        actual_model_key = explicit_start_key
+                    else:
+                        actual_model_key = model_config["model_key"].replace("_fl_", "_")
+                        if actual_model_key.endswith("_fl"):
+                            actual_model_key = actual_model_key[:-3]
                     debug_logger.log_info(
                         f"[I2V] 单帧模式，model_key: {model_config['model_key']} -> {actual_model_key}"
                     )

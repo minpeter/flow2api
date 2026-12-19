@@ -139,7 +139,13 @@ def _collect_mapped_keys(model_config: Dict[str, Dict[str, Any]]) -> Set[str]:
     for cfg in model_config.values():
         if not isinstance(cfg, dict):
             continue
-        for field in ("model_key", "reference_model_key", "model_name"):
+        for field in (
+            "model_key",
+            "reference_model_key",
+            "start_model_key",
+            "model_name",
+            "upsample_model_key",
+        ):
             val = cfg.get(field)
             if isinstance(val, str) and val.strip():
                 mapped.add(val.strip())
@@ -156,7 +162,13 @@ def _collect_active_mapped_keys(model_config: Dict[str, Dict[str, Any]]) -> Set[
     for cfg in model_config.values():
         if not isinstance(cfg, dict) or cfg.get("deprecated", False):
             continue
-        for field in ("model_key", "reference_model_key", "model_name"):
+        for field in (
+            "model_key",
+            "reference_model_key",
+            "start_model_key",
+            "model_name",
+            "upsample_model_key",
+        ):
             val = cfg.get(field)
             if isinstance(val, str) and val.strip():
                 active.add(val.strip())
@@ -389,6 +401,7 @@ class ModelCatalogSyncManager:
                 if (
                     str(cfg.get("model_key") or "").strip() == target_key
                     or str(cfg.get("reference_model_key") or "").strip() == target_key
+                    or str(cfg.get("start_model_key") or "").strip() == target_key
                 ):
                     matched = True
                     cfg["deprecated"] = True

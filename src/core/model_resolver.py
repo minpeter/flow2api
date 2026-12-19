@@ -877,18 +877,46 @@ def _resolve_canonical_video_model(
     seconds = _extract_duration_seconds(request)
     candidate: Optional[str] = None
 
-    # Omni 1.2 defaults to 720p; imageSize / resolution "360p" selects the 360p variant.
-    omni_suffix = "-360p" if image_size == "360p" else ""
+    # Omni 1.2 defaults to 720p; imageSize / resolution selects 360p / 1080p / 4k variants.
+    omni_suffix = (
+        f"-{image_size}"
+        if image_size in ("360p", "1080p", "4k")
+        else ""
+    )
+    omni_360p_suffix = "-360p" if image_size == "360p" else ""
     if model == "omni-1.2-flash":
         dur = seconds if (seconds is not None and 3 <= seconds <= 15) else 8
         candidate = f"omni-1.2-flash-{dur}s-{aspect_ratio}{omni_suffix}"
+    elif model == "omni-1.2-flash-360p-720p":
+        dur = seconds if (seconds is not None and 3 <= seconds <= 15) else 8
+        candidate = f"omni-1.2-flash-{dur}s-{aspect_ratio}-360p-720p"
+    elif model == "omni-1.2-flash-i2v":
+        dur = seconds if (seconds is not None and 3 <= seconds <= 15) else 8
+        candidate = f"omni-1.2-flash-i2v-{dur}s-{aspect_ratio}{omni_suffix}"
+    elif model == "omni-1.2-flash-fl":
+        dur = seconds if (seconds is not None and 3 <= seconds <= 10) else 8
+        candidate = f"omni-1.2-flash-fl-{dur}s-{aspect_ratio}{omni_suffix}"
     elif model == "omni-1.2-flash-extend":
         dur = seconds if (seconds is not None and 3 <= seconds <= 10) else 8
-        candidate = f"omni-1.2-flash-extend-{dur}s-{aspect_ratio}{omni_suffix}"
+        candidate = f"omni-1.2-flash-extend-{dur}s-{aspect_ratio}{omni_360p_suffix}"
     elif model == "omni-1.2-flash-edit":
-        candidate = f"omni-1.2-flash-edit-{aspect_ratio}{omni_suffix}"
+        candidate = f"omni-1.2-flash-edit-{aspect_ratio}{omni_360p_suffix}"
     elif model == "omni-1.2-flash-edit-360p":
         candidate = f"omni-1.2-flash-edit-{aspect_ratio}-360p"
+    elif model == "omni-1.2-flash-edit-entry":
+        candidate = f"omni-1.2-flash-edit-entry-{aspect_ratio}{omni_360p_suffix}"
+    elif model == "omni-1.2-flash-edit-entry-360p":
+        candidate = f"omni-1.2-flash-edit-entry-{aspect_ratio}-360p"
+    elif model == "veo-3.1-lite-relaxed":
+        img_count = len(images) if isinstance(images, (list, tuple)) else 0
+        if img_count >= 3:
+            candidate = f"veo-3.1-lite-r2v-8s-{aspect_ratio}-relaxed"
+        elif img_count >= 1:
+            dur = seconds if seconds in (4, 6, 8) else 8
+            candidate = f"veo-3.1-lite-i2v-{dur}s-{aspect_ratio}-relaxed"
+        else:
+            dur = seconds if seconds in (4, 6, 8) else 8
+            candidate = f"veo-3.1-lite-{dur}s-{aspect_ratio}-relaxed"
     elif model == "omni-1.1-flash":
         dur = seconds if seconds in (4, 6, 8, 10) else 8
         candidate = f"omni-1.1-flash-{dur}s-{aspect_ratio}"
@@ -1025,9 +1053,15 @@ def resolve_model_name(
         or model in _CANONICAL_VEO_EXTEND_MODELS
         or model in {
             "omni-1.2-flash",
+            "omni-1.2-flash-360p-720p",
+            "omni-1.2-flash-i2v",
+            "omni-1.2-flash-fl",
             "omni-1.2-flash-extend",
             "omni-1.2-flash-edit",
             "omni-1.2-flash-edit-360p",
+            "omni-1.2-flash-edit-entry",
+            "omni-1.2-flash-edit-entry-360p",
+            "veo-3.1-lite-relaxed",
             "omni-1.1-flash",
         }
     ):
@@ -1093,10 +1127,13 @@ def get_base_model_aliases() -> Dict[str, str]:
         aliases[alias] = f"Image generation (alias) - {'; '.join(desc_parts)}"
 
     canonical_videos = {
-        "omni-1.2-flash": "Omni 1.2 Flash - supports aspectRatio (16:9/9:16), durationSeconds (3-15), imageSize (720p/360p), and up to 3 images",
+        "omni-1.2-flash": "Omni 1.2 Flash - supports aspectRatio (16:9/9:16), durationSeconds (3-15), imageSize (720p/360p/1080p/4k), and up to 3 reference images",
+        "omni-1.2-flash-i2v": "Omni 1.2 Flash I2V - Start-Frame (1 image, 3-15s) or First+Last Frame (2 images, 3-10s), aspectRatio (16:9/9:16), imageSize (720p/360p/1080p/4k)",
+        "omni-1.2-flash-fl": "Omni 1.2 Flash First+Last Frame Interpolation - 2 images (start + end frame), durationSeconds (3-10), aspectRatio (16:9/9:16), imageSize (720p/360p/1080p/4k)",
         "omni-1.2-flash-extend": "Omni 1.2 Flash Extend - supports aspectRatio (16:9/9:16), durationSeconds (3-10), and imageSize (720p/360p)",
         "omni-1.2-flash-edit": "Omni 1.2 Flash Edit (V2V) - supports aspectRatio (16:9/9:16), imageSize (720p/360p), source video mediaId, and up to 3 reference images",
         "veo-3.1-lite": "Veo 3.1 Lite - supports aspectRatio (16:9/9:16), durationSeconds (4/6/8), I2V and R2V",
+        "veo-3.1-lite-relaxed": "Veo 3.1 Lite (Relaxed / Low Priority) - supports aspectRatio (16:9/9:16), durationSeconds (4/6/8), I2V and R2V",
     }
     aliases.update(canonical_videos)
     return aliases

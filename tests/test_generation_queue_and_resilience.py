@@ -714,6 +714,7 @@ class SoftUploadCacheAffinityTests(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         t1, t2, t3 = _make_token(1), _make_token(2), _make_token(3)
+        t2.image_concurrency = 1
         tm = MagicMock()
         tm.get_active_tokens = AsyncMock(return_value=[t1, t2, t3])
         tm.ensure_valid_token = AsyncMock(side_effect=lambda t: t)
@@ -734,7 +735,7 @@ class SoftUploadCacheAffinityTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(selected.id, 2)
 
-        # Now put inflight=1 on warm token 2: less-loaded token 1 (inflight=0) MUST win!
+        # Now saturate warm token 2 (inflight=1 == image_concurrency=1): less-loaded token 1 MUST win!
         await lb._add_pending(2, for_image_generation=True, for_video_generation=False)
         with patch("src.services.load_balancer.random.random", side_effect=[0.1, 0.01, 0.9]):
             selected2 = await lb.select_token(

@@ -147,13 +147,18 @@ def _ensure_model_catalog_cache() -> Dict[str, Any]:
     if _MODEL_CATALOG_CACHE.get("signature") == signature:
         return _MODEL_CATALOG_CACHE
 
-    openai_catalog: List[Dict[str, str]] = []
+    openai_catalog: List[Dict[str, Any]] = []
     gemini_catalog: Dict[str, str] = {}
     for model_id, model_config in MODEL_CONFIG.items():
         if not model_config.get("listed", True) or model_config.get("deprecated", False):
             continue
         description = _build_model_description(model_config)
-        openai_catalog.append({"id": model_id, "description": description})
+        entry: Dict[str, Any] = {"id": model_id, "description": description}
+        if model_config.get("sunset_date"):
+            entry["sunset_date"] = model_config["sunset_date"]
+            if model_config.get("replacement"):
+                entry["replacement"] = model_config["replacement"]
+        openai_catalog.append(entry)
         if model_config.get("type") != "audio":
             gemini_catalog.setdefault(model_id, description)
 
@@ -165,6 +170,16 @@ def _ensure_model_catalog_cache() -> Dict[str, Any]:
                 "object": "model",
                 "owned_by": "flow2api",
                 "description": item["description"],
+                **(
+                    {"sunset_date": item["sunset_date"]}
+                    if item.get("sunset_date")
+                    else {}
+                ),
+                **(
+                    {"replacement": item["replacement"]}
+                    if item.get("replacement")
+                    else {}
+                ),
             }
             for item in openai_catalog
         ],
@@ -1530,24 +1545,46 @@ def _resolve_openai_images_model_and_ratio(
     return resolved, aspect_ratio_override
 
 
-@router.post("/v1/images/generations")
-async def create_image_generation(
-    request: OpenAIImageGenerationRequest,
+async def _execute_openai_images_request(
+    *,
+    raw_model: str,
+    prompt: str,
+    images: List[bytes],
+    n: int,
+    size: Optional[str],
+    quality: Optional[str],
+    response_format: Optional[str],
+    thinking_level: Optional[str],
+    aspect_ratio_explicit: Optional[str],
     raw_request: Request,
-    api_key: str = Depends(verify_api_key_flexible),
 ):
-    """Standard OpenAI Images API (/v1/images/generations) backed by Flow2API image pipeline."""
     drain_err = _check_generation_drain()
     if drain_err is not None:
         return _build_openai_drain_response(drain_err)
 
-    prompt = str(request.prompt or "").strip()
-    if not prompt:
+    cleaned_prompt = str(prompt or "").strip()
+    if not cleaned_prompt:
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
-    model, aspect_ratio_override = _resolve_openai_images_model_and_ratio(request)
+    proxy_req = OpenAIImageGenerationRequest(
+        model=raw_model or "nano-banana-3",
+        prompt=cleaned_prompt,
+        n=n,
+        size=size,
+        quality=quality,
+        response_format=response_format,
+        thinking_level=thinking_level,
+    )
+    model, aspect_ratio_override = _resolve_openai_images_model_and_ratio(proxy_req)
+    if aspect_ratio_explicit:
+        norm_ar = _normalize_tool_aspect_ratio(aspect_ratio_explicit)
+        if norm_ar:
+            aspect_ratio_override = _OPENAI_IMAGE_SIZE_TO_RATIO.get(
+                norm_ar.lower(), norm_ar
+            )
+
     deprecated_msg = _get_deprecated_model_error(model) or _get_deprecated_model_error(
-        request.model
+        proxy_req.model
     )
     if deprecated_msg:
         return JSONResponse(
@@ -1564,17 +1601,17 @@ async def create_image_generation(
     if not model_cfg or model_cfg.get("type") != "image":
         raise HTTPException(
             status_code=400,
-            detail=f"Model '{request.model}' is not a supported image generation model",
+            detail=f"Model '{proxy_req.model}' is not a supported image generation model",
         )
 
-    resp_fmt = str(request.response_format or "url").strip().lower()
+    resp_fmt = str(response_format or "url").strip().lower()
     if resp_fmt not in {"url", "b64_json"}:
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported response_format: {request.response_format}",
+            detail=f"Unsupported response_format: {response_format}",
         )
 
-    count = max(1, min(int(request.n or 1), 4))
+    count = max(1, min(int(n or 1), 4))
     request_base_url = _get_request_base_url(raw_request)
     items: List[Dict[str, Any]] = []
 
@@ -1582,10 +1619,10 @@ async def create_image_generation(
         payload = _parse_handler_result(
             await _collect_non_stream_result(
                 model,
-                prompt,
-                [],
+                cleaned_prompt,
+                images,
                 base_url_override=request_base_url,
-                thinking_level=request.thinking_level,
+                thinking_level=thinking_level,
                 aspect_ratio_override=aspect_ratio_override,
             )
         )
@@ -1621,15 +1658,177 @@ async def create_image_generation(
                         },
                     )
                 b64_str = base64.b64encode(img_bytes).decode("ascii")
-            items.append({"b64_json": b64_str, "revised_prompt": prompt})
+            items.append({"b64_json": b64_str, "revised_prompt": cleaned_prompt})
         else:
-            items.append({"url": image_url, "revised_prompt": prompt})
+            items.append({"url": image_url, "revised_prompt": cleaned_prompt})
 
     return JSONResponse(
         content={
             "created": int(time.time()),
             "data": items,
         }
+    )
+
+
+@router.post("/v1/images/generations")
+async def create_image_generation(
+    request: OpenAIImageGenerationRequest,
+    raw_request: Request,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Standard OpenAI Images API (/v1/images/generations) backed by Flow2API image pipeline."""
+    return await _execute_openai_images_request(
+        raw_model=request.model,
+        prompt=request.prompt,
+        images=[],
+        n=request.n,
+        size=request.size,
+        quality=request.quality,
+        response_format=request.response_format,
+        thinking_level=request.thinking_level,
+        aspect_ratio_explicit=None,
+        raw_request=raw_request,
+    )
+
+
+async def _read_upload_image_bytes(upload_obj: Any, *, field_name: str) -> bytes:
+    if isinstance(upload_obj, str):
+        return await _load_flow_tool_image_bytes(upload_obj)
+    read_fn = getattr(upload_obj, "read", None)
+    if callable(read_fn):
+        data = await read_fn(MAX_IMAGE_UPLOAD_BYTES + 1)
+        if not data:
+            raise HTTPException(
+                status_code=400, detail=f"{field_name} file cannot be empty"
+            )
+        if len(data) > MAX_IMAGE_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"{field_name} exceeds maximum allowed size of {MAX_IMAGE_UPLOAD_BYTES} bytes",
+            )
+        return bytes(data)
+    raise HTTPException(
+        status_code=400, detail=f"Unsupported {field_name} payload format"
+    )
+
+
+@router.post("/v1/images/edits")
+async def create_image_edit(
+    raw_request: Request,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Standard OpenAI Images Edit API (/v1/images/edits) supporting multipart/form-data and JSON."""
+    content_type = str(raw_request.headers.get("content-type") or "").lower()
+    raw_images: List[bytes] = []
+    mask_bytes: Optional[bytes] = None
+    prompt = ""
+    raw_model = "nano-banana-3"
+    n = 1
+    size: Optional[str] = None
+    quality: Optional[str] = None
+    response_format: Optional[str] = "url"
+    thinking_level: Optional[str] = None
+    aspect_ratio_explicit: Optional[str] = None
+
+    if "application/json" in content_type:
+        try:
+            body = await raw_request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object")
+        prompt = str(body.get("prompt") or "").strip()
+        raw_model = str(body.get("model") or "nano-banana-3").strip()
+        try:
+            n = int(body.get("n") or 1)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid parameter 'n'")
+        size = body.get("size")
+        quality = body.get("quality")
+        response_format = body.get("response_format") or "url"
+        thinking_level = body.get("thinking_level")
+        aspect_ratio_explicit = body.get("aspect_ratio") or body.get("aspectRatio")
+
+        img_items: List[Any] = []
+        if body.get("images") is not None:
+            if isinstance(body["images"], list):
+                img_items.extend(body["images"])
+            else:
+                img_items.append(body["images"])
+        if body.get("image") is not None:
+            if isinstance(body["image"], list):
+                img_items.extend(body["image"])
+            else:
+                img_items.append(body["image"])
+        for item in img_items:
+            raw_images.append(await _read_upload_image_bytes(item, field_name="image"))
+        if body.get("mask"):
+            mask_bytes = await _read_upload_image_bytes(body["mask"], field_name="mask")
+    else:
+        try:
+            form = await raw_request.form()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Failed to parse multipart form: {exc}"
+            ) from exc
+        prompt = str(form.get("prompt") or "").strip()
+        raw_model = str(form.get("model") or "nano-banana-3").strip()
+        raw_n = form.get("n")
+        if raw_n is not None and str(raw_n).strip() != "":
+            try:
+                n = int(str(raw_n).strip())
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid parameter 'n'")
+        size = str(form.get("size")).strip() if form.get("size") else None
+        quality = str(form.get("quality")).strip() if form.get("quality") else None
+        response_format = (
+            str(form.get("response_format")).strip()
+            if form.get("response_format")
+            else "url"
+        )
+        thinking_level = (
+            str(form.get("thinking_level")).strip()
+            if form.get("thinking_level")
+            else None
+        )
+        aspect_ratio_explicit = (
+            str(form.get("aspect_ratio") or form.get("aspectRatio") or "").strip()
+            or None
+        )
+
+        img_entries = list(form.getlist("image")) + list(form.getlist("image[]"))
+        for entry in img_entries:
+            raw_images.append(await _read_upload_image_bytes(entry, field_name="image"))
+        mask_entry = form.get("mask")
+        if mask_entry is not None and mask_entry != "":
+            mask_bytes = await _read_upload_image_bytes(mask_entry, field_name="mask")
+
+    if not raw_images:
+        raise HTTPException(
+            status_code=400, detail="At least one source image must be provided"
+        )
+    if not prompt:
+        raise HTTPException(status_code=400, detail="Prompt cannot be empty")
+
+    if mask_bytes is not None:
+        raw_images.append(mask_bytes)
+        prompt = (
+            f"{prompt}\n\n"
+            "[Edit Mask Guidance: Apply the requested edit strictly to the masked/transparent "
+            "region indicated by the final reference mask image while preserving all other areas.]"
+        )
+
+    return await _execute_openai_images_request(
+        raw_model=raw_model,
+        prompt=prompt,
+        images=raw_images,
+        n=n,
+        size=size,
+        quality=quality,
+        response_format=response_format,
+        thinking_level=thinking_level,
+        aspect_ratio_explicit=aspect_ratio_explicit,
+        raw_request=raw_request,
     )
 
 
@@ -1802,8 +2001,21 @@ class FlowVideoEditRequest(BaseModel):
     referenceMediaIds: Optional[List[str]] = None
     aspectRatio: str = "16:9"
     resolution: str = "720p"
+    mode: Optional[str] = None
+    modelKey: Optional[str] = None
     trimStartSeconds: Optional[float] = None
     trimEndSeconds: Optional[float] = None
+
+
+class FlowMediaDeleteRequest(BaseModel):
+    mediaIds: List[str]
+    projectId: Optional[str] = None
+    tokenId: Optional[int] = None
+
+
+class FlowProjectCreateRequest(BaseModel):
+    title: Optional[str] = None
+    tokenId: Optional[int] = None
 
 
 TTS_MODEL_KEY_MAP = {
@@ -2424,17 +2636,28 @@ async def flow_edit_video(
             )
 
         res_key = str(request.resolution or "720p").strip().lower()
+        edit_mode = str(request.mode or "").strip().lower()
+        use_entry_key = edit_mode in {"entry", "edit_entry", "macaron_cookie_edit_entry"}
         if res_key in {"360p", "360", "video_resolution_360p"}:
             target_resolution = "VIDEO_RESOLUTION_360P"
-            model_key = "macaron_cookie_edit_360p"
+            default_edit_key = (
+                "macaron_cookie_edit_entry_360p"
+                if use_entry_key
+                else "macaron_cookie_edit_360p"
+            )
         elif res_key in {"720p", "720", "hd", "video_resolution_720p"}:
             target_resolution = "VIDEO_RESOLUTION_720P"
-            model_key = "macaron_cookie_edit"
+            default_edit_key = (
+                "macaron_cookie_edit_entry"
+                if use_entry_key
+                else "macaron_cookie_edit"
+            )
         else:
             raise HTTPException(
                 status_code=400,
                 detail=f"Unsupported video edit resolution: {request.resolution}",
             )
+        model_key = str(request.modelKey or "").strip() or default_edit_key
 
         trim_start_ms: Optional[int] = None
         trim_end_ms: Optional[int] = None
@@ -2628,6 +2851,274 @@ async def flow_edit_video(
             "url": completed["video_url"],
             "frontendRpc": "jIps6",
         }
+
+
+async def _select_flow_control_context(
+    *,
+    media_id: Optional[str] = None,
+    token_id: Optional[int] = None,
+    project_id: Optional[str] = None,
+):
+    handler = _ensure_generation_handler()
+    origin = (
+        await handler._get_video_media_origin(media_id)
+        if media_id and hasattr(handler, "_get_video_media_origin")
+        else None
+    )
+    preferred_token_id = token_id if token_id is not None else (origin[0] if origin else None)
+
+    token = None
+    if preferred_token_id is not None and hasattr(handler.token_manager, "get_token"):
+        try:
+            candidate = await handler.token_manager.get_token(int(preferred_token_id))
+            if candidate and getattr(candidate, "is_active", True):
+                token = candidate
+        except Exception:
+            token = None
+
+    if token is None:
+        token = await handler.load_balancer.select_token(
+            preferred_token_id=preferred_token_id,
+            reserve=False,
+            enforce_concurrency_filter=False,
+            track_pending=False,
+        )
+    if not token:
+        raise HTTPException(status_code=503, detail="No available Flow token")
+
+    token = await handler.token_manager.ensure_valid_token(token)
+    if not token:
+        raise HTTPException(status_code=503, detail="Failed to validate Flow token")
+
+    resolved_project_id = str(project_id or "").strip() or None
+    if (
+        not resolved_project_id
+        and origin
+        and origin[1]
+        and (origin[0] is None or origin[0] == token.id)
+    ):
+        resolved_project_id = origin[1]
+    if not resolved_project_id:
+        resolved_project_id = getattr(token, "current_project_id", None) or None
+
+    return handler, token, resolved_project_id
+
+
+@router.get("/v1/flow/media/{media_id}")
+async def flow_get_media(
+    media_id: str,
+    project_id: Optional[str] = Query(None),
+    token_id: Optional[int] = Query(None),
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Fetch Flow media metadata & URLs via as29s."""
+    normalized_id = _normalize_flow_video_media_id(media_id)
+    if not normalized_id:
+        raise HTTPException(status_code=400, detail="media_id cannot be empty")
+    handler, token, resolved_project_id = await _select_flow_control_context(
+        media_id=normalized_id,
+        token_id=token_id,
+        project_id=project_id,
+    )
+    try:
+        if hasattr(handler, "_refresh_token_credentials_snapshot"):
+            await handler._refresh_token_credentials_snapshot(token)
+        result = await handler.flow_client.get_media(
+            token.at,
+            normalized_id,
+            google_cookies=getattr(token, "google_cookies", None),
+            token_id=token.id,
+            project_id=resolved_project_id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
+    finally:
+        if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
+            try:
+                await handler.token_manager.persist_rotated_cookies(token)
+            except Exception:
+                pass
+
+    return {
+        "mediaId": result.get("name") or normalized_id,
+        "projectId": result.get("projectId") or resolved_project_id or "",
+        "tokenId": token.id,
+        "videoUrl": ((result.get("video") or {}).get("fifeUrl") or ""),
+        "imageUrl": (((result.get("image") or {}).get("generatedImage") or {}).get("fifeUrl") or ""),
+        "audioUrl": ((result.get("audio") or {}).get("fifeUrl") or ""),
+        "frontendRpc": result.get("frontendRpc") or "as29s",
+    }
+
+
+@router.delete("/v1/flow/media/{media_id}")
+async def flow_delete_single_media(
+    media_id: str,
+    project_id: Optional[str] = Query(None),
+    token_id: Optional[int] = Query(None),
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Delete a Flow media item via cz8Z4b."""
+    normalized_id = _normalize_flow_video_media_id(media_id)
+    if not normalized_id:
+        raise HTTPException(status_code=400, detail="media_id cannot be empty")
+    handler, token, resolved_project_id = await _select_flow_control_context(
+        media_id=normalized_id,
+        token_id=token_id,
+        project_id=project_id,
+    )
+    try:
+        if hasattr(handler, "_refresh_token_credentials_snapshot"):
+            await handler._refresh_token_credentials_snapshot(token)
+        await handler.flow_client.delete_media(
+            getattr(token, "st", "") or "",
+            [normalized_id],
+            google_cookies=getattr(token, "google_cookies", None),
+            token_id=token.id,
+            project_id=resolved_project_id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
+    finally:
+        if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
+            try:
+                await handler.token_manager.persist_rotated_cookies(token)
+            except Exception:
+                pass
+
+    return {
+        "deleted": [normalized_id],
+        "projectId": resolved_project_id or "",
+        "tokenId": token.id,
+        "frontendRpc": "cz8Z4b",
+    }
+
+
+@router.post("/v1/flow/media/delete")
+async def flow_delete_media_batch(
+    request: FlowMediaDeleteRequest,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Batch delete Flow media items via cz8Z4b."""
+    normalized_ids = [
+        _normalize_flow_video_media_id(item)
+        for item in (request.mediaIds or [])
+        if _normalize_flow_video_media_id(item)
+    ]
+    if not normalized_ids:
+        raise HTTPException(status_code=400, detail="mediaIds cannot be empty")
+    handler, token, resolved_project_id = await _select_flow_control_context(
+        media_id=normalized_ids[0],
+        token_id=request.tokenId,
+        project_id=request.projectId,
+    )
+    try:
+        if hasattr(handler, "_refresh_token_credentials_snapshot"):
+            await handler._refresh_token_credentials_snapshot(token)
+        await handler.flow_client.delete_media(
+            getattr(token, "st", "") or "",
+            normalized_ids,
+            google_cookies=getattr(token, "google_cookies", None),
+            token_id=token.id,
+            project_id=resolved_project_id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
+    finally:
+        if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
+            try:
+                await handler.token_manager.persist_rotated_cookies(token)
+            except Exception:
+                pass
+
+    return {
+        "deleted": normalized_ids,
+        "projectId": resolved_project_id or "",
+        "tokenId": token.id,
+        "frontendRpc": "cz8Z4b",
+    }
+
+
+@router.post("/v1/flow/projects")
+async def flow_create_project(
+    request: FlowProjectCreateRequest,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Create a new Flow project via jHPbke."""
+    title = str(request.title or "").strip() or f"Flow2API Project {int(time.time())}"
+    handler, token, _ = await _select_flow_control_context(token_id=request.tokenId)
+    try:
+        if hasattr(handler, "_refresh_token_credentials_snapshot"):
+            await handler._refresh_token_credentials_snapshot(token)
+        created_project_id = await handler.flow_client.create_project(
+            getattr(token, "st", "") or "",
+            title,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
+    finally:
+        if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
+            try:
+                await handler.token_manager.persist_rotated_cookies(token)
+            except Exception:
+                pass
+
+    return {
+        "projectId": created_project_id,
+        "title": title,
+        "tokenId": token.id,
+        "frontendRpc": "jHPbke",
+    }
+
+
+@router.delete("/v1/flow/projects/{project_id}")
+async def flow_delete_project(
+    project_id: str,
+    token_id: Optional[int] = Query(None),
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Delete a Flow project via QI2zvc."""
+    cleaned_project_id = str(project_id or "").strip()
+    if not cleaned_project_id:
+        raise HTTPException(status_code=400, detail="project_id cannot be empty")
+    handler, token, _ = await _select_flow_control_context(
+        token_id=token_id,
+        project_id=cleaned_project_id,
+    )
+    try:
+        if hasattr(handler, "_refresh_token_credentials_snapshot"):
+            await handler._refresh_token_credentials_snapshot(token)
+        await handler.flow_client.delete_project(
+            getattr(token, "st", "") or "",
+            cleaned_project_id,
+            google_cookies=getattr(token, "google_cookies", None),
+            token_id=token.id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
+    finally:
+        if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
+            try:
+                await handler.token_manager.persist_rotated_cookies(token)
+            except Exception:
+                pass
+
+    return {
+        "deleted": True,
+        "projectId": cleaned_project_id,
+        "tokenId": token.id,
+        "frontendRpc": "QI2zvc",
+    }
 
 
 @router.post("/v1/audio/speech")

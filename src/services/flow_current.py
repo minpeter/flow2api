@@ -811,6 +811,8 @@ class CurrentFlowClientMixin:
         # same duration/mode without the suffix before repeating the same request.
         if "_relaxed" in model_keys[0]:
             model_keys.append(model_keys[0].replace("_relaxed", ""))
+        elif "_low_priority" in model_keys[0]:
+            model_keys.append(model_keys[0].replace("_low_priority", ""))
         attempt_budget = max(max_retries, len(model_keys))
         fallback_model_key: Optional[str] = None
         unusual_activity_hits = 0
