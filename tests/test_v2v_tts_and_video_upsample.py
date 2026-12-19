@@ -1191,6 +1191,84 @@ class ScottyUploadAndV2VEditTests(unittest.IsolatedAsyncioTestCase):
             dummy_client._is_trusted_scotty_upload_url("http://flow.google.com/upload")
         )
 
+        # 8. Live p0UkFb & jwpduf suffixed upsampled media ID (<uuid>_720p_upsampled) & completion detection
+        upsampled_id = f"{src_uuid}_720p_upsampled"
+        upsample_submit_payload = [
+            [[None, None, None, "", 3]],
+            23453,
+            None,
+            [
+                [
+                    upsampled_id,
+                    "proj-1",
+                    "67c38856-0386-4e06-86b8-c03fcebc0abb",
+                    None,
+                    None,
+                    [[1797673135, 251731000], None, None, None, None, None, None, None, [1]],
+                ]
+            ],
+        ]
+        sub = dummy_client._normalize_frontend_video_submission(
+            upsample_submit_payload,
+            project_id="proj-1",
+            aspect_ratio="VIDEO_ASPECT_RATIO_LANDSCAPE",
+            model_key="omni_upsampler_360p",
+            rpc_id="p0UkFb",
+            exclude_video_media_id=src_uuid,
+        )
+        self.assertEqual(sub["operations"][0]["name"], upsampled_id)
+
+        # jwpduf completed record without inline URL (byte size at meta[13], status [3] at meta[8])
+        jwpduf_done = [
+            None,
+            23453,
+            [
+                [
+                    upsampled_id,
+                    "proj-1",
+                    "67c38856-0386-4e06-86b8-c03fcebc0abb",
+                    None,
+                    None,
+                    [
+                        [1797673135, 251731000],
+                        None, None, None, None, None,
+                        None, None, [3], 1, None, None, None, 1115301,
+                    ],
+                    None,
+                    [[None, 0], [None, None, []], [upsampled_id]],
+                ]
+            ],
+        ]
+        polled_done = dummy_client._normalize_frontend_video_status(jwpduf_done, sub["operations"])
+        self.assertEqual(polled_done["operations"][0]["status"], "MEDIA_GENERATION_STATUS_SUCCESSFUL")
+        self.assertEqual(polled_done["operations"][0]["progress"], 100)
+
+        # jwpduf still active when byte size is absent
+        jwpduf_active = [
+            None,
+            23453,
+            [
+                [
+                    upsampled_id,
+                    "proj-1",
+                    "67c38856-0386-4e06-86b8-c03fcebc0abb",
+                    None,
+                    None,
+                    [[1797673135, 251731000], None, None, None, None, None, None, None, [1]],
+                ]
+            ],
+        ]
+        polled_active = dummy_client._normalize_frontend_video_status(jwpduf_active, sub["operations"])
+        self.assertEqual(polled_active["operations"][0]["status"], "MEDIA_GENERATION_STATUS_ACTIVE")
+
+        # _extract_video_media_id_from_url preserves _720p_upsampled suffix
+        self.assertEqual(
+            GenerationHandler._extract_video_media_id_from_url(
+                f"https://flow-content.google/video/{upsampled_id}?Expires=123"
+            ),
+            upsampled_id,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

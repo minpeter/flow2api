@@ -1942,7 +1942,9 @@ class GenerationHandler:
 
     @staticmethod
     def _extract_video_media_id_from_url(video_url: Optional[str]) -> str:
-        match = re.search(r"/video/([0-9a-fA-F-]{36})", video_url or "")
+        match = re.search(
+            r"/video/([0-9a-fA-F-]{36}(?:_[A-Za-z0-9_]+)?)", video_url or ""
+        )
         return match.group(1) if match else ""
 
     @staticmethod

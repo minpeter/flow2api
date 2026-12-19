@@ -790,6 +790,38 @@ class FlowFrontendMixin:
             )
         )
 
+    @staticmethod
+    def _is_frontend_video_id(value: Any) -> bool:
+        return bool(
+            isinstance(value, str)
+            and re.fullmatch(
+                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:_[A-Za-z0-9_]+)?",
+                value,
+                re.IGNORECASE,
+            )
+        )
+
+    @staticmethod
+    def _is_frontend_video_record_completed(record: Any) -> bool:
+        """Detect completed jwpduf records (such as p0UkFb upsamples) that omit inline video URLs."""
+        if not isinstance(record, list) or len(record) <= 5:
+            return False
+        meta = record[5]
+        if not isinstance(meta, list) or len(meta) <= 13:
+            return False
+        byte_size = meta[13]
+        if not isinstance(byte_size, int) or byte_size <= 0:
+            return False
+        status_complete = len(meta) > 8 and meta[8] == [3]
+        media_listed = (
+            len(record) > 7
+            and isinstance(record[7], list)
+            and len(record[7]) > 2
+            and isinstance(record[7][2], list)
+            and str(record[0]) in record[7][2]
+        )
+        return status_complete or media_listed
+
     @classmethod
     def _find_uuid_value(
         cls,
@@ -1373,7 +1405,7 @@ class FlowFrontendMixin:
             if isinstance(value, list):
                 if (
                     len(value) >= 3
-                    and cls._is_uuid(value[0])
+                    and cls._is_frontend_video_id(value[0])
                     and (project_id is None or str(value[1] or "") == project_id)
                     and cls._is_uuid(value[2])
                 ):
@@ -1382,7 +1414,7 @@ class FlowFrontendMixin:
                 if (
                     project_id is not None
                     and len(value) >= 2
-                    and cls._is_uuid(value[0])
+                    and cls._is_frontend_video_id(value[0])
                     and str(value[0]) != project_id
                     and str(value[1] or "") == project_id
                 ):
@@ -1438,8 +1470,10 @@ class FlowFrontendMixin:
             )
         video_url = cls._find_flow_content_url(payload, "video")
         excluded_id = str(exclude_video_media_id or "").strip().lower()
-        if video_url and excluded_id and excluded_id in video_url.lower():
-            video_url = ""
+        if video_url and excluded_id:
+            url_id_match = re.search(r"/video/([^/?#]+)", video_url)
+            if url_id_match and url_id_match.group(1).strip().lower() == excluded_id:
+                video_url = ""
         if video_url and not operations:
             return {
                 "direct_media": True,
@@ -1501,10 +1535,17 @@ class FlowFrontendMixin:
             )
             video_url = cls._find_flow_content_url(record, "video")
             error_code = cls._extract_frontend_rpc_error_code(record)
-            status = "MEDIA_GENERATION_STATUS_SUCCESSFUL" if video_url else (
-                "MEDIA_GENERATION_STATUS_FAILED"
-                if error_code
-                else "MEDIA_GENERATION_STATUS_ACTIVE"
+            is_completed = bool(video_url) or (
+                not error_code and cls._is_frontend_video_record_completed(record)
+            )
+            status = (
+                "MEDIA_GENERATION_STATUS_SUCCESSFUL"
+                if is_completed
+                else (
+                    "MEDIA_GENERATION_STATUS_FAILED"
+                    if error_code
+                    else "MEDIA_GENERATION_STATUS_ACTIVE"
+                )
             )
             metadata = dict(previous_operation.get("metadata") or {})
             video_info = (
@@ -1548,7 +1589,7 @@ class FlowFrontendMixin:
                         else previous.get("projectId", "")
                     ),
                     "status": status,
-                    "progress": 100 if video_url else 45,
+                    "progress": 100 if is_completed else 45,
                     "frontendRpc": "jwpduf",
                 }
             )
