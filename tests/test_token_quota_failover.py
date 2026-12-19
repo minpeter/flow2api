@@ -367,6 +367,32 @@ class TokenCooldownPollingTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(selected, [1, 2, 1, 2])
 
+    async def test_all_cooled_tokens_prefer_lower_risk_streak_over_heavily_throttled(self):
+        handler, _ = _build_handler([_token(1), _token(2), _token(3)], set())
+        lb = handler.load_balancer
+        # Token 1 repeatedly hit risk limit (streak=4), while tokens 2 & 3 hit once (streak=1)
+        for _ in range(4):
+            lb.mark_risk_cooldown(1, "image")
+        lb.mark_risk_cooldown(2, "image")
+        lb.mark_risk_cooldown(3, "image")
+
+        for _ in range(10):
+            picked = await lb.select_token(for_image_generation=True)
+            self.assertIn(picked.id, (2, 3))
+
+        # Polling mode also avoids high-streak token 1 while lower-streak tokens 2 & 3 exist
+        with patch.object(
+            type(config),
+            "call_logic_mode",
+            new_callable=PropertyMock,
+            return_value="polling",
+        ):
+            polled = [
+                (await lb.select_token(for_image_generation=True)).id
+                for _ in range(4)
+            ]
+        self.assertEqual(polled, [2, 3, 2, 3])
+
 
 if __name__ == "__main__":
     unittest.main()

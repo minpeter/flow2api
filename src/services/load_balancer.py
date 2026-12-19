@@ -366,15 +366,33 @@ class LoadBalancer:
                 for_image_generation=for_image_generation,
                 for_video_generation=for_video_generation,
             )
+            in_cooldown = self._in_quota_cooldown(
+                token.id, scope, getattr(token, "credits", None)
+            )
+            key = (token.id, scope) if scope is not None else None
+            risk_streak = (
+                self._risk_streak.get(key, 0) if (in_cooldown and key is not None) else 0
+            )
+            quota_exhausted = bool(
+                in_cooldown
+                and key is not None
+                and key in self._quota_credits
+                and risk_streak == 0
+            )
+            cooldown_rank = (
+                (1, 1 if quota_exhausted else 0, risk_streak)
+                if in_cooldown
+                else (0, 0, 0)
+            )
             available_tokens.append(
                 {
-                "token": token,
-                "inflight": inflight,
-                "remaining": remaining,
-                "needs_refresh": self.token_manager.needs_at_refresh(token),
-                    "quota_cooldown": self._in_quota_cooldown(
-                        token.id, scope, getattr(token, "credits", None)
-                    ),
+                    "token": token,
+                    "inflight": inflight,
+                    "remaining": remaining,
+                    "needs_refresh": self.token_manager.needs_at_refresh(token),
+                    "quota_cooldown": in_cooldown,
+                    "risk_streak": risk_streak,
+                    "cooldown_rank": cooldown_rank,
                     "random": random.random(),
                 }
             )
@@ -400,8 +418,11 @@ class LoadBalancer:
                 scenario = "video"
 
             ordered_candidates = []
+            min_cooldown_rank = min(item["cooldown_rank"] for item in available_tokens)
             round_robin_candidates = [
-                item for item in available_tokens if not item["quota_cooldown"]
+                item
+                for item in available_tokens
+                if item["cooldown_rank"] == min_cooldown_rank
             ] or available_tokens
             first_candidate = await self._select_round_robin(
                 round_robin_candidates, scenario
@@ -442,8 +463,8 @@ class LoadBalancer:
         if ready_candidates and refresh_candidates:
             available_tokens = ready_candidates + refresh_candidates
 
-        # 配额冷却中的 token 排到最后（稳定排序，保持上面的顺序）
-        available_tokens.sort(key=lambda item: 1 if item["quota_cooldown"] else 0)
+        # 配额/风控冷却中的 token 排到最后；全员冷却时按连续风控次数从低到高排序，避免反复撞最受限账号
+        available_tokens.sort(key=lambda item: item["cooldown_rank"])
         if preferred_token_id is not None:
             available_tokens.sort(
                 key=lambda item: 0 if item["token"].id == preferred_token_id else 1
