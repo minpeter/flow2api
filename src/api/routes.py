@@ -235,6 +235,11 @@ class NormalizedGenerationRequest:
     thinking_level: Optional[str] = None
     segment_edits: Optional[List[Any]] = None
     aspect_ratio_override: Optional[str] = None
+    count: int = 1
+    seed: Optional[int] = None
+    video_bytes: Optional[bytes] = None
+    video_mime_type: Optional[str] = None
+    video_duration_seconds: Optional[float] = None
 
 
 def set_generation_handler(handler: GenerationHandler):
@@ -712,7 +717,7 @@ async def _append_openai_reference_images(
 
 async def _extract_prompt_and_images_from_gemini_contents(
     contents: List[GeminiContent],
-) -> tuple[str, List[bytes]]:
+) -> tuple[str, List[bytes], Optional[bytes], Optional[str]]:
     if not contents:
         raise HTTPException(status_code=400, detail="contents cannot be empty")
 
@@ -727,6 +732,8 @@ async def _extract_prompt_and_images_from_gemini_contents(
 
     prompt_parts: List[str] = []
     images: List[bytes] = []
+    video_bytes: Optional[bytes] = None
+    video_mime_type: Optional[str] = None
 
     for part in target_content.parts:
         if part.text:
@@ -735,12 +742,17 @@ async def _extract_prompt_and_images_from_gemini_contents(
                 prompt_parts.append(text)
         elif part.inlineData is not None:
             mime_type = part.inlineData.mimeType.lower()
-            if not mime_type.startswith("image/"):
+            if mime_type.startswith("image/"):
+                images.append(base64.b64decode(part.inlineData.data))
+            elif mime_type.startswith("video/"):
+                if video_bytes is None:
+                    video_bytes = base64.b64decode(part.inlineData.data)
+                    video_mime_type = mime_type
+            else:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Unsupported inlineData mime type: {part.inlineData.mimeType}",
                 )
-            images.append(base64.b64decode(part.inlineData.data))
         elif part.fileData is not None:
             file_uri = (part.fileData.fileUri or "").strip()
             if file_uri.startswith("extend://") or file_uri.startswith("edit://"):
@@ -754,7 +766,7 @@ async def _extract_prompt_and_images_from_gemini_contents(
             images.append(await _load_image_bytes_from_uri(part.fileData.fileUri))
 
     prompt = "\n".join(part for part in prompt_parts if part).strip()
-    return prompt, images
+    return prompt, images, video_bytes, video_mime_type
 
 
 def _extract_gemini_video_media_id(
@@ -845,10 +857,60 @@ def _get_request_base_url(request: Request) -> Optional[str]:
     return f"{proto}://{host}"
 
 
+def _extract_request_count_and_seed(request: Any) -> tuple[int, Optional[int]]:
+    """Extract optional batch count (`n` / `candidateCount`) and `seed` from OpenAI/Gemini requests."""
+    raw_count: Any = None
+    raw_seed: Any = None
+    extra = getattr(request, "__pydantic_extra__", None) or {}
+    if isinstance(extra, dict):
+        raw_count = extra.get("n")
+        raw_seed = extra.get("seed")
+    if raw_count is None:
+        raw_count = getattr(request, "n", None)
+    if raw_seed is None:
+        raw_seed = getattr(request, "seed", None)
+
+    gen_cfg = getattr(request, "generationConfig", None)
+    if gen_cfg is None and isinstance(extra, dict):
+        gen_cfg = extra.get("generationConfig")
+    if gen_cfg is not None:
+        if isinstance(gen_cfg, dict):
+            if raw_count is None:
+                raw_count = gen_cfg.get("candidateCount") or gen_cfg.get("candidate_count")
+            if raw_seed is None:
+                raw_seed = gen_cfg.get("seed")
+        else:
+            gen_extra = getattr(gen_cfg, "__pydantic_extra__", None) or {}
+            if raw_count is None:
+                raw_count = (
+                    getattr(gen_cfg, "candidateCount", None)
+                    or gen_extra.get("candidateCount")
+                    or gen_extra.get("candidate_count")
+                )
+            if raw_seed is None:
+                raw_seed = getattr(gen_cfg, "seed", None) or gen_extra.get("seed")
+
+    count = 1
+    if raw_count is not None:
+        try:
+            count = max(1, min(4, int(raw_count)))
+        except (TypeError, ValueError):
+            count = 1
+
+    seed: Optional[int] = None
+    if raw_seed is not None:
+        try:
+            seed = int(raw_seed)
+        except (TypeError, ValueError):
+            seed = None
+    return count, seed
+
+
 async def _normalize_openai_request(
     request: ChatCompletionRequest,
 ) -> NormalizedGenerationRequest:
     extras = extract_generation_extras(request)
+    count, seed = _extract_request_count_and_seed(request)
     if request.messages:
         (
             prompt,
@@ -871,6 +933,8 @@ async def _normalize_openai_request(
             thinking_level=extras.get("thinking_level"),
             segment_edits=extras.get("segment_edits"),
             aspect_ratio_override=extras.get("aspect_ratio"),
+            count=count,
+            seed=seed,
         )
 
     if request.contents:
@@ -889,12 +953,13 @@ async def _normalize_gemini_request(
     model: str,
     request: GeminiGenerateContentRequest,
 ) -> NormalizedGenerationRequest:
-    prompt, images = await _extract_prompt_and_images_from_gemini_contents(
-        request.contents
+    prompt, images, video_bytes, video_mime_type = (
+        await _extract_prompt_and_images_from_gemini_contents(request.contents)
     )
     video_media_id = _extract_gemini_video_media_id(request, request.contents)
     resolved_model = _resolve_request_model(model, request, images=images)
     extras = extract_generation_extras(request)
+    count, seed = _extract_request_count_and_seed(request)
     system_instruction = _extract_text_from_gemini_content(request.systemInstruction)
     model_config = MODEL_CONFIG.get(resolved_model)
     media_model = bool(
@@ -922,6 +987,10 @@ async def _normalize_gemini_request(
         thinking_level=extras.get("thinking_level"),
         segment_edits=extras.get("segment_edits"),
         aspect_ratio_override=extras.get("aspect_ratio"),
+        count=count,
+        seed=seed,
+        video_bytes=video_bytes,
+        video_mime_type=video_mime_type,
     )
 
 
@@ -942,6 +1011,11 @@ async def _collect_non_stream_result(
     thinking_level: Optional[str] = None,
     segment_edits: Optional[List[Any]] = None,
     aspect_ratio_override: Optional[str] = None,
+    count: int = 1,
+    seed: Optional[int] = None,
+    video_bytes: Optional[bytes] = None,
+    video_mime_type: Optional[str] = None,
+    video_duration_seconds: Optional[float] = None,
 ) -> str:
     handler = _ensure_generation_handler()
     result = None
@@ -952,6 +1026,16 @@ async def _collect_non_stream_result(
         extra_kwargs["segment_edits"] = segment_edits
     if aspect_ratio_override is not None:
         extra_kwargs["aspect_ratio_override"] = aspect_ratio_override
+    if count and int(count) > 1:
+        extra_kwargs["count"] = int(count)
+    if seed is not None:
+        extra_kwargs["seed"] = seed
+    if video_bytes is not None:
+        extra_kwargs["video_bytes"] = video_bytes
+    if video_mime_type is not None:
+        extra_kwargs["video_mime_type"] = video_mime_type
+    if video_duration_seconds is not None:
+        extra_kwargs["video_duration_seconds"] = video_duration_seconds
 
     async for chunk in handler.handle_generation(
         model=model,
@@ -1054,6 +1138,35 @@ def _extract_openai_message_content(payload: Dict[str, Any]) -> str:
     return content if isinstance(content, str) else ""
 
 
+def _extract_urls_from_openai_payload(payload: Dict[str, Any]) -> List[str]:
+    direct_urls = payload.get("urls")
+    if isinstance(direct_urls, list):
+        cleaned = [str(u).strip() for u in direct_urls if isinstance(u, str) and u.strip()]
+        if cleaned:
+            return cleaned
+
+    urls: List[str] = []
+    for choice in payload.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        msg = choice.get("message") or {}
+        content = msg.get("content") if isinstance(msg, dict) else ""
+        if not isinstance(content, str) or not content.strip():
+            continue
+        found_imgs = MARKDOWN_IMAGE_RE.findall(content)
+        if found_imgs:
+            urls.extend(u.strip() for u in found_imgs if u.strip())
+            continue
+        found_vids = HTML_VIDEO_RE.findall(content)
+        if found_vids:
+            urls.extend(u.strip() for u in found_vids if u.strip())
+    if urls:
+        return urls
+
+    single = _extract_url_from_openai_payload(payload)
+    return [single] if single else []
+
+
 def _extract_url_from_openai_payload(payload: Dict[str, Any]) -> Optional[str]:
     direct_url = payload.get("url")
     if isinstance(direct_url, str) and direct_url.strip():
@@ -1152,6 +1265,29 @@ async def _build_gemini_success_payload(
     payload: Dict[str, Any],
     response_model: str,
 ) -> Dict[str, Any]:
+    choices = payload.get("choices") or []
+    if len(choices) > 1:
+        candidates: List[Dict[str, Any]] = []
+        for idx, choice in enumerate(choices):
+            msg = choice.get("message", {}) if isinstance(choice, dict) else {}
+            text = msg.get("content", "") if isinstance(msg, dict) else ""
+            candidates.append(
+                {
+                    "content": {
+                        "role": "model",
+                        "parts": await _build_gemini_parts_from_output(
+                            text if isinstance(text, str) else ""
+                        ),
+                    },
+                    "finishReason": "STOP",
+                    "index": idx,
+                }
+            )
+        return {
+            "candidates": candidates,
+            "modelVersion": response_model,
+        }
+
     output = _extract_openai_message_content(payload)
     return {
         "candidates": [
@@ -1223,6 +1359,16 @@ async def _iterate_openai_stream(
         extra_kwargs["segment_edits"] = normalized.segment_edits
     if normalized.aspect_ratio_override is not None:
         extra_kwargs["aspect_ratio_override"] = normalized.aspect_ratio_override
+    if normalized.count and normalized.count > 1:
+        extra_kwargs["count"] = normalized.count
+    if normalized.seed is not None:
+        extra_kwargs["seed"] = normalized.seed
+    if normalized.video_bytes is not None:
+        extra_kwargs["video_bytes"] = normalized.video_bytes
+    if normalized.video_mime_type is not None:
+        extra_kwargs["video_mime_type"] = normalized.video_mime_type
+    if normalized.video_duration_seconds is not None:
+        extra_kwargs["video_duration_seconds"] = normalized.video_duration_seconds
 
     async for chunk in handler.handle_generation(
         model=normalized.model,
@@ -1256,6 +1402,16 @@ async def _iterate_gemini_stream(
         extra_kwargs["segment_edits"] = normalized.segment_edits
     if normalized.aspect_ratio_override is not None:
         extra_kwargs["aspect_ratio_override"] = normalized.aspect_ratio_override
+    if normalized.count and normalized.count > 1:
+        extra_kwargs["count"] = normalized.count
+    if normalized.seed is not None:
+        extra_kwargs["seed"] = normalized.seed
+    if normalized.video_bytes is not None:
+        extra_kwargs["video_bytes"] = normalized.video_bytes
+    if normalized.video_mime_type is not None:
+        extra_kwargs["video_mime_type"] = normalized.video_mime_type
+    if normalized.video_duration_seconds is not None:
+        extra_kwargs["video_duration_seconds"] = normalized.video_duration_seconds
 
     async for chunk in handler.handle_generation(
         model=normalized.model,
@@ -1470,6 +1626,11 @@ async def create_chat_completion(
                 thinking_level=normalized.thinking_level,
                 segment_edits=normalized.segment_edits,
                 aspect_ratio_override=normalized.aspect_ratio_override,
+                count=normalized.count,
+                seed=normalized.seed,
+                video_bytes=normalized.video_bytes,
+                video_mime_type=normalized.video_mime_type,
+                video_duration_seconds=normalized.video_duration_seconds,
             )
         )
         return _build_openai_json_response(payload)
@@ -1488,48 +1649,130 @@ class OpenAIImageGenerationRequest(BaseModel):
     quality: Optional[str] = None
     response_format: Optional[str] = "url"
     thinking_level: Optional[str] = None
+    aspect_ratio: Optional[str] = None
+    seed: Optional[int] = None
 
+
+_OPENAI_IMAGE_MODEL_ALIASES: Dict[str, str] = {
+    "dall-e-2": "nano-banana-3",
+    "dall-e-3": "nano-banana-3",
+    "gpt-image-1": "nano-banana-3",
+    "gpt-image-1.5": "nano-banana-3",
+    "imagen-3.0-generate-002": "nano-banana-3",
+    "imagen-4.0-generate-001": "nano-banana-3",
+}
+
+_ASPECT_NAME_TO_IMAGE_ENUM: Dict[str, str] = {
+    "square": "IMAGE_ASPECT_RATIO_SQUARE",
+    "portrait": "IMAGE_ASPECT_RATIO_PORTRAIT",
+    "landscape": "IMAGE_ASPECT_RATIO_LANDSCAPE",
+    "three-four": "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR",
+    "four-three": "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE",
+    "two-three": "IMAGE_ASPECT_RATIO_PORTRAIT_TWO_THREE",
+    "three-two": "IMAGE_ASPECT_RATIO_LANDSCAPE_THREE_TWO",
+    "four-five": "IMAGE_ASPECT_RATIO_PORTRAIT_FOUR_FIVE",
+    "five-four": "IMAGE_ASPECT_RATIO_LANDSCAPE_FIVE_FOUR",
+    "ultrawide": "IMAGE_ASPECT_RATIO_ULTRAWIDE",
+    "one-four": "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_FOUR",
+    "four-one": "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_ONE",
+    "one-eight": "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_EIGHT",
+    "eight-one": "IMAGE_ASPECT_RATIO_LANDSCAPE_EIGHT_ONE",
+}
 
 _OPENAI_IMAGE_SIZE_TO_RATIO: Dict[str, str] = {
     "1024x1024": "IMAGE_ASPECT_RATIO_SQUARE",
     "512x512": "IMAGE_ASPECT_RATIO_SQUARE",
+    "256x256": "IMAGE_ASPECT_RATIO_SQUARE",
     "2048x2048": "IMAGE_ASPECT_RATIO_SQUARE",
+    "4096x4096": "IMAGE_ASPECT_RATIO_SQUARE",
     "1:1": "IMAGE_ASPECT_RATIO_SQUARE",
     "square": "IMAGE_ASPECT_RATIO_SQUARE",
     "1792x1024": "IMAGE_ASPECT_RATIO_LANDSCAPE",
     "1536x1024": "IMAGE_ASPECT_RATIO_LANDSCAPE",
+    "1920x1080": "IMAGE_ASPECT_RATIO_LANDSCAPE",
     "16:9": "IMAGE_ASPECT_RATIO_LANDSCAPE",
     "landscape": "IMAGE_ASPECT_RATIO_LANDSCAPE",
     "1024x1792": "IMAGE_ASPECT_RATIO_PORTRAIT",
     "1024x1536": "IMAGE_ASPECT_RATIO_PORTRAIT",
+    "1080x1920": "IMAGE_ASPECT_RATIO_PORTRAIT",
     "9:16": "IMAGE_ASPECT_RATIO_PORTRAIT",
     "portrait": "IMAGE_ASPECT_RATIO_PORTRAIT",
     "1024x768": "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE",
     "4:3": "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE",
+    "four-three": "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE",
     "768x1024": "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR",
     "3:4": "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR",
+    "three-four": "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR",
+    "832x1248": "IMAGE_ASPECT_RATIO_PORTRAIT_TWO_THREE",
+    "2:3": "IMAGE_ASPECT_RATIO_PORTRAIT_TWO_THREE",
+    "two-three": "IMAGE_ASPECT_RATIO_PORTRAIT_TWO_THREE",
+    "1248x832": "IMAGE_ASPECT_RATIO_LANDSCAPE_THREE_TWO",
+    "3:2": "IMAGE_ASPECT_RATIO_LANDSCAPE_THREE_TWO",
+    "three-two": "IMAGE_ASPECT_RATIO_LANDSCAPE_THREE_TWO",
+    "896x1152": "IMAGE_ASPECT_RATIO_PORTRAIT_FOUR_FIVE",
+    "4:5": "IMAGE_ASPECT_RATIO_PORTRAIT_FOUR_FIVE",
+    "four-five": "IMAGE_ASPECT_RATIO_PORTRAIT_FOUR_FIVE",
+    "1152x896": "IMAGE_ASPECT_RATIO_LANDSCAPE_FIVE_FOUR",
+    "5:4": "IMAGE_ASPECT_RATIO_LANDSCAPE_FIVE_FOUR",
+    "five-four": "IMAGE_ASPECT_RATIO_LANDSCAPE_FIVE_FOUR",
+    "2560x1080": "IMAGE_ASPECT_RATIO_ULTRAWIDE",
+    "21:9": "IMAGE_ASPECT_RATIO_ULTRAWIDE",
+    "ultrawide": "IMAGE_ASPECT_RATIO_ULTRAWIDE",
+    "1:4": "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_FOUR",
+    "one-four": "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_FOUR",
+    "4:1": "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_ONE",
+    "four-one": "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_ONE",
+    "1:8": "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_EIGHT",
+    "one-eight": "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_EIGHT",
+    "8:1": "IMAGE_ASPECT_RATIO_LANDSCAPE_EIGHT_ONE",
+    "eight-one": "IMAGE_ASPECT_RATIO_LANDSCAPE_EIGHT_ONE",
 }
+
+
+def _normalize_image_aspect_ratio_enum(raw: Optional[str]) -> Optional[str]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    upper = text.upper()
+    if upper.startswith("IMAGE_ASPECT_RATIO_"):
+        return upper
+    lower = text.lower()
+    if lower in _OPENAI_IMAGE_SIZE_TO_RATIO:
+        return _OPENAI_IMAGE_SIZE_TO_RATIO[lower]
+    mapped = ASPECT_RATIO_MAP.get(text) or ASPECT_RATIO_MAP.get(lower)
+    if mapped and mapped in _ASPECT_NAME_TO_IMAGE_ENUM:
+        return _ASPECT_NAME_TO_IMAGE_ENUM[mapped]
+    return None
 
 
 def _resolve_openai_images_model_and_ratio(
     request: OpenAIImageGenerationRequest,
 ) -> tuple[str, Optional[str]]:
     raw_model = str(request.model or "nano-banana-3").strip()
-    resolved = resolve_model_name(raw_model, model_config=MODEL_CONFIG)
+    aliased_model = _OPENAI_IMAGE_MODEL_ALIASES.get(raw_model.lower(), raw_model)
+    resolved = resolve_model_name(aliased_model, model_config=MODEL_CONFIG)
     if resolved not in MODEL_CONFIG:
         # Try common image suffixes when caller sends a family base name like "nano-banana-3"
         for candidate in (
             f"{resolved}-square",
             f"{resolved}-landscape",
-            "gemini-3.1-flash-image-thinking-low-square",
         ):
             if candidate in MODEL_CONFIG:
                 resolved = candidate
                 break
 
+    if resolved not in MODEL_CONFIG or MODEL_CONFIG[resolved].get("type") != "image":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported image model: {raw_model}",
+        )
+
     size_key = str(request.size or "").strip().lower()
     quality_key = str(request.quality or "").strip().lower()
-    aspect_ratio_override = _OPENAI_IMAGE_SIZE_TO_RATIO.get(size_key)
+    aspect_ratio_override = (
+        _normalize_image_aspect_ratio_enum(request.aspect_ratio)
+        or _normalize_image_aspect_ratio_enum(size_key)
+    )
 
     # Upgrade to -2k / -4k model variant if explicitly requested via quality or size
     want_suffix = None
@@ -1557,6 +1800,7 @@ async def _execute_openai_images_request(
     thinking_level: Optional[str],
     aspect_ratio_explicit: Optional[str],
     raw_request: Request,
+    seed: Optional[int] = None,
 ):
     drain_err = _check_generation_drain()
     if drain_err is not None:
@@ -1574,14 +1818,14 @@ async def _execute_openai_images_request(
         quality=quality,
         response_format=response_format,
         thinking_level=thinking_level,
+        aspect_ratio=aspect_ratio_explicit,
+        seed=seed,
     )
     model, aspect_ratio_override = _resolve_openai_images_model_and_ratio(proxy_req)
     if aspect_ratio_explicit:
-        norm_ar = _normalize_tool_aspect_ratio(aspect_ratio_explicit)
-        if norm_ar:
-            aspect_ratio_override = _OPENAI_IMAGE_SIZE_TO_RATIO.get(
-                norm_ar.lower(), norm_ar
-            )
+        norm_enum = _normalize_image_aspect_ratio_enum(aspect_ratio_explicit)
+        if norm_enum:
+            aspect_ratio_override = norm_enum
 
     deprecated_msg = _get_deprecated_model_error(model) or _get_deprecated_model_error(
         proxy_req.model
@@ -1611,11 +1855,15 @@ async def _execute_openai_images_request(
             detail=f"Unsupported response_format: {response_format}",
         )
 
-    count = max(1, min(int(n or 1), 4))
+    total_count = max(1, min(int(n or 1), 10))
     request_base_url = _get_request_base_url(raw_request)
     items: List[Dict[str, Any]] = []
+    remaining = total_count
+    batch_offset = 0
 
-    for _ in range(count):
+    while remaining > 0:
+        batch_size = min(remaining, 4)
+        batch_seed = (seed + batch_offset) if seed is not None else None
         payload = _parse_handler_result(
             await _collect_non_stream_result(
                 model,
@@ -1624,13 +1872,19 @@ async def _execute_openai_images_request(
                 base_url_override=request_base_url,
                 thinking_level=thinking_level,
                 aspect_ratio_override=aspect_ratio_override,
+                count=batch_size,
+                seed=batch_seed,
             )
         )
         if "error" in payload:
+            if items:
+                break
             return _build_openai_json_response(payload)
 
-        image_url = _extract_url_from_openai_payload(payload)
-        if not image_url:
+        batch_urls = _extract_urls_from_openai_payload(payload)
+        if not batch_urls:
+            if items:
+                break
             return JSONResponse(
                 status_code=502,
                 content={
@@ -1641,26 +1895,39 @@ async def _execute_openai_images_request(
                 },
             )
 
-        if resp_fmt == "b64_json":
-            if image_url.startswith("data:image"):
-                match = DATA_URL_RE.match(image_url)
-                b64_str = match.group("data") if match else ""
-            else:
-                img_bytes = await retrieve_image_data(image_url)
-                if not img_bytes:
-                    return JSONResponse(
-                        status_code=502,
-                        content={
-                            "error": {
-                                "message": "Failed to fetch generated image bytes for b64_json",
-                                "type": "server_error",
-                            }
-                        },
+        for image_url in batch_urls[:remaining]:
+            if resp_fmt == "b64_json":
+                if image_url.startswith("data:image"):
+                    match = DATA_URL_RE.match(image_url)
+                    b64_str = match.group("data") if match else ""
+                else:
+                    img_bytes = (
+                        await _read_local_tmp_cache_bytes(image_url)
+                        if "/tmp/" in image_url
+                        else None
                     )
-                b64_str = base64.b64encode(img_bytes).decode("ascii")
-            items.append({"b64_json": b64_str, "revised_prompt": cleaned_prompt})
-        else:
-            items.append({"url": image_url, "revised_prompt": cleaned_prompt})
+                    if not img_bytes:
+                        img_bytes = await retrieve_image_data(image_url)
+                    if not img_bytes:
+                        return JSONResponse(
+                            status_code=502,
+                            content={
+                                "error": {
+                                    "message": "Failed to fetch generated image bytes for b64_json",
+                                    "type": "server_error",
+                                }
+                            },
+                        )
+                    b64_str = base64.b64encode(img_bytes).decode("ascii")
+                items.append({"b64_json": b64_str, "revised_prompt": cleaned_prompt})
+            else:
+                items.append({"url": image_url, "revised_prompt": cleaned_prompt})
+
+        got_count = min(len(batch_urls), remaining)
+        remaining -= got_count
+        batch_offset += got_count
+        if got_count == 0:
+            break
 
     return JSONResponse(
         content={
@@ -1686,8 +1953,9 @@ async def create_image_generation(
         quality=request.quality,
         response_format=request.response_format,
         thinking_level=request.thinking_level,
-        aspect_ratio_explicit=None,
+        aspect_ratio_explicit=request.aspect_ratio,
         raw_request=raw_request,
+        seed=request.seed,
     )
 
 
@@ -1877,6 +2145,11 @@ async def generate_content(
                     thinking_level=normalized.thinking_level,
                     segment_edits=normalized.segment_edits,
                     aspect_ratio_override=normalized.aspect_ratio_override,
+                    count=normalized.count,
+                    seed=normalized.seed,
+                    video_bytes=normalized.video_bytes,
+                    video_mime_type=normalized.video_mime_type,
+                    video_duration_seconds=normalized.video_duration_seconds,
                 )
             )
         )
@@ -2005,6 +2278,7 @@ class FlowVideoEditRequest(BaseModel):
     modelKey: Optional[str] = None
     trimStartSeconds: Optional[float] = None
     trimEndSeconds: Optional[float] = None
+    durationSeconds: Optional[float] = None
 
 
 class FlowMediaDeleteRequest(BaseModel):
@@ -2691,10 +2965,10 @@ async def flow_edit_video(
         raw_images = [
             img for img in (request.images or []) if str(img or "").strip()
         ]
-        if len(raw_ref_ids) + len(raw_images) > 3:
+        if len(raw_ref_ids) + len(raw_images) > 5:
             raise HTTPException(
                 status_code=400,
-                detail="Video edit supports at most 3 reference images",
+                detail="Video edit supports at most 5 reference images",
             )
 
         aspect_ratio = _normalize_flow_video_aspect_ratio(request.aspectRatio)
@@ -2786,6 +3060,7 @@ async def flow_edit_video(
                         if target_resolution == "VIDEO_RESOLUTION_360P"
                         else None
                     ),
+                    video_duration_seconds=request.durationSeconds,
                     token_id=token.id,
                     token_video_concurrency=getattr(token, "video_concurrency", None),
                     google_cookies=getattr(token, "google_cookies", None),
@@ -3059,6 +3334,7 @@ async def flow_create_project(
             getattr(token, "st", "") or "",
             title,
             google_cookies=getattr(token, "google_cookies", None),
+            token_id=token.id,
         )
     except HTTPException:
         raise

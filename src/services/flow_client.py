@@ -778,26 +778,30 @@ class _FlowClientBase(FlowFrontendMixin):
         redact_sensitive_logs: bool = False,
         impersonate: str = "chrome",
         cookie_jar: Optional[CookieJar] = None,
+        proxy_url_override: Optional[str] = None,
     ) -> str:
         """执行原始文本请求（如 SSE），返回响应文本。"""
         fingerprint = self._request_fingerprint_ctx.get()
 
         proxy_url = None
         if not force_no_proxy:
-            if self.proxy_manager:
-                if hasattr(self.proxy_manager, "get_request_proxy_url"):
-                    proxy_url = await self.proxy_manager.get_request_proxy_url()
-                else:
-                    proxy_url = await self.proxy_manager.get_proxy_url()
+            if proxy_url_override is not None:
+                proxy_url = str(proxy_url_override).strip() or None
+            else:
+                if self.proxy_manager:
+                    if hasattr(self.proxy_manager, "get_request_proxy_url"):
+                        proxy_url = await self.proxy_manager.get_request_proxy_url()
+                    else:
+                        proxy_url = await self.proxy_manager.get_proxy_url()
 
-            if (
-                respect_fingerprint_proxy
-                and isinstance(fingerprint, dict)
-                and "proxy_url" in fingerprint
-            ):
-                proxy_url = fingerprint.get("proxy_url")
-                if proxy_url == "":
-                    proxy_url = None
+                if (
+                    respect_fingerprint_proxy
+                    and isinstance(fingerprint, dict)
+                    and "proxy_url" in fingerprint
+                ):
+                    proxy_url = fingerprint.get("proxy_url")
+                    if proxy_url == "":
+                        proxy_url = None
 
         request_timeout = timeout or self.timeout
 
@@ -5490,7 +5494,19 @@ class _FlowClientBase(FlowFrontendMixin):
             "capsolver",
         ]:
             existing_fingerprint = self.get_request_fingerprint() or {}
-            proxy_url = str(existing_fingerprint.get("proxy_url") or "").strip()
+            proxy_url = ""
+            if hasattr(self, "_resolve_token_proxy_url"):
+                try:
+                    proxy_url = (
+                        await self._resolve_token_proxy_url(token_id, for_captcha=True)
+                        or ""
+                    )
+                except Exception as e:
+                    debug_logger.log_warning(
+                        f"[reCAPTCHA] Failed to resolve token proxy for API captcha: {e}"
+                    )
+            if not proxy_url:
+                proxy_url = str(existing_fingerprint.get("proxy_url") or "").strip()
             if not proxy_url and self.proxy_manager:
                 try:
                     proxy_url = await self.proxy_manager.get_request_proxy_url()

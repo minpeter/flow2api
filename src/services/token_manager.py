@@ -442,6 +442,7 @@ class TokenManager:
             token.st,
             project_name,
             google_cookies=token.google_cookies,
+            token_id=token.id,
         )
         debug_logger.log_info(
             f"[PROJECT] Created pooled project for token {token.id}: {project_name} ({project_id})"
@@ -1916,7 +1917,10 @@ class TokenManager:
 
     async def record_usage(self, token_id: int, is_video: bool = False):
         """Record token usage"""
-        await self.db.update_token(token_id, use_count=1, last_used_at=datetime.now())
+        if hasattr(self.db, "increment_token_use_count"):
+            await self.db.increment_token_use_count(token_id, last_used_at=datetime.now())
+        else:
+            await self.db.update_token(token_id, use_count=1, last_used_at=datetime.now())
 
         if is_video:
             await self.db.increment_token_stats(token_id, "video")

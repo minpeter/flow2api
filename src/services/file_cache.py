@@ -2,13 +2,15 @@
 
 import os
 import asyncio
+import base64
 import hashlib
 import time
+import uuid
 import mimetypes
 from pathlib import Path
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote_to_bytes
 from curl_cffi.requests import AsyncSession
 from ..core.config import config
 from ..core.logger import debug_logger
@@ -345,6 +347,28 @@ class FileCache:
                     except Exception:
                         pass
 
+                # Direct support for data: URIs (base64 inline media)
+                if str(url or "").strip().lower().startswith("data:"):
+                    raw_data_uri = str(url).strip()
+                    comma_idx = raw_data_uri.find(",")
+                    if comma_idx <= 0:
+                        raise ValueError("Invalid data URI for caching")
+                    header_part = raw_data_uri[5:comma_idx].lower()
+                    payload_part = raw_data_uri[comma_idx + 1 :]
+                    if ";base64" in header_part:
+                        content_bytes = base64.b64decode(payload_part)
+                    else:
+                        content_bytes = unquote_to_bytes(payload_part)
+                    if not content_bytes:
+                        raise ValueError("Empty data URI payload")
+                    await asyncio.to_thread(
+                        self._write_cached_content, file_path, content_bytes
+                    )
+                    debug_logger.log_info(
+                        f"File cached (data URI): {filename} ({len(content_bytes)} bytes)"
+                    )
+                    return filename
+
                 # Download file
                 debug_logger.log_info(f"Downloading file from: {url}")
 
@@ -362,8 +386,8 @@ class FileCache:
                         timeout=60,
                         proxy=proxy_url,
                         headers=headers,
-                        impersonate="chrome120",
-                        verify=False,
+                        impersonate="chrome",
+                        verify=True,
                     )
 
                     if response.status_code == 200 and response.content:
@@ -382,7 +406,10 @@ class FileCache:
                 except Exception as e:
                     debug_logger.log_warning(f"curl_cffi failed: {str(e)}, trying wget...")
 
-                # Try method 2: wget command (thread-offloaded)
+                # Try method 2: wget command (thread-offloaded, atomic temp file)
+                tmp_part_path = file_path.with_name(
+                    f".{file_path.name}.part.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+                )
                 try:
                     import subprocess
 
@@ -390,7 +417,7 @@ class FileCache:
                         "wget",
                         "-q",
                         "-O",
-                        str(file_path),
+                        str(tmp_part_path),
                         "--timeout=60",
                         "--tries=3",
                         f"--user-agent={headers.get('User-Agent', '')}",
@@ -423,15 +450,18 @@ class FileCache:
                         subprocess.run, wget_cmd, capture_output=True, timeout=90, env=env
                     )
 
-                    if result.returncode == 0 and file_path.exists():
-                        file_size = file_path.stat().st_size
+                    if result.returncode == 0 and tmp_part_path.exists():
+                        file_size = tmp_part_path.stat().st_size
                         if file_size > 0:
+                            os.replace(tmp_part_path, file_path)
                             debug_logger.log_info(
                                 f"File cached (wget): {filename} ({file_size} bytes)"
                             )
                             return filename
+                        tmp_part_path.unlink(missing_ok=True)
                         raise Exception("Downloaded file is empty")
 
+                    tmp_part_path.unlink(missing_ok=True)
                     error_msg = (
                         result.stderr.decode("utf-8", errors="ignore")
                         if result.stderr
@@ -440,11 +470,16 @@ class FileCache:
                     debug_logger.log_warning(f"wget failed: {error_msg}, trying curl...")
 
                 except FileNotFoundError:
+                    tmp_part_path.unlink(missing_ok=True)
                     debug_logger.log_warning("wget not found, trying curl...")
                 except Exception as e:
+                    tmp_part_path.unlink(missing_ok=True)
                     debug_logger.log_warning(f"wget failed: {str(e)}, trying curl...")
 
-                # Try method 3: system curl command (thread-offloaded)
+                # Try method 3: system curl command (thread-offloaded, atomic temp file)
+                tmp_curl_path = file_path.with_name(
+                    f".{file_path.name}.part.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+                )
                 try:
                     import subprocess
 
@@ -453,7 +488,7 @@ class FileCache:
                         "-L",
                         "-s",
                         "-o",
-                        str(file_path),
+                        str(tmp_curl_path),
                         "--max-time",
                         "60",
                         "-H",
@@ -486,15 +521,18 @@ class FileCache:
                         subprocess.run, curl_cmd, capture_output=True, timeout=90
                     )
 
-                    if result.returncode == 0 and file_path.exists():
-                        file_size = file_path.stat().st_size
+                    if result.returncode == 0 and tmp_curl_path.exists():
+                        file_size = tmp_curl_path.stat().st_size
                         if file_size > 0:
+                            os.replace(tmp_curl_path, file_path)
                             debug_logger.log_info(
                                 f"File cached (curl): {filename} ({file_size} bytes)"
                             )
                             return filename
+                        tmp_curl_path.unlink(missing_ok=True)
                         raise Exception("Downloaded file is empty")
 
+                    tmp_curl_path.unlink(missing_ok=True)
                     error_msg = (
                         result.stderr.decode("utf-8", errors="ignore")
                         if result.stderr
@@ -503,6 +541,7 @@ class FileCache:
                     raise Exception(f"curl command failed: {error_msg}")
 
                 except FileNotFoundError as e:
+                    tmp_curl_path.unlink(missing_ok=True)
                     normalized_error = self._normalize_cache_error(e)
                     debug_logger.log_error(
                         error_message=f"Failed to download file: {str(e)}",
@@ -511,6 +550,7 @@ class FileCache:
                     )
                     raise Exception(normalized_error) from e
                 except Exception as e:
+                    tmp_curl_path.unlink(missing_ok=True)
                     normalized_error = self._normalize_cache_error(e)
                     debug_logger.log_error(
                         error_message=f"Failed to download file: {str(e)}",

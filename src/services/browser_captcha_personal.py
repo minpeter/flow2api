@@ -9253,11 +9253,30 @@ class BrowserCaptchaService:
                 )
         await self._cleanup_runtime_profile_dirs_after_shutdown(reason=reason)
 
-    async def _resolve_personal_proxy(self):
+    async def _resolve_personal_proxy(self, token_id: Optional[int] = None):
         """Read proxy config for personal captcha browser.
-        Priority: captcha browser_proxy > request proxy."""
+        Priority: token captcha_proxy_url/proxy_url > captcha browser_proxy > request proxy."""
         if not self.db:
             return None, None, None, None, None
+        effective_token_id = token_id if token_id is not None else getattr(self, "_active_token_id", None)
+        if effective_token_id is not None:
+            try:
+                token_obj = await self.db.get_token(int(effective_token_id))
+                if token_obj is not None:
+                    token_proxy = (
+                        str(getattr(token_obj, "captcha_proxy_url", "") or "").strip()
+                        or str(getattr(token_obj, "proxy_url", "") or "").strip()
+                    )
+                    if token_proxy:
+                        debug_logger.log_info(
+                            f"[BrowserCaptcha] Personal 使用 Token #{effective_token_id} 专属代理: "
+                            f"{_redact_proxy_url(token_proxy)}"
+                        )
+                        return _parse_proxy_url(token_proxy)
+            except Exception as e:
+                debug_logger.log_warning(
+                    f"[BrowserCaptcha] 读取 Token #{effective_token_id} 代理配置失败: {e}"
+                )
         try:
             captcha_cfg = await self.db.get_captcha_config()
             browser_proxy_pool = str(
@@ -9387,8 +9406,8 @@ class BrowserCaptchaService:
                 timeout=RECAPTCHA_SCRIPT_DOWNLOAD_TIMEOUT_SECONDS,
                 proxy=proxy_url,
                 headers={"Accept": "*/*"},
-                impersonate="chrome120",
-                verify=False,
+                impersonate="chrome",
+                verify=True,
             )
 
         if response.status_code != 200 or not response.content:
@@ -9840,8 +9859,8 @@ class BrowserCaptchaService:
                 timeout=RECAPTCHA_SCRIPT_DOWNLOAD_TIMEOUT_SECONDS,
                 proxy=proxy_url,
                 headers={"Accept": "*/*"},
-                impersonate="chrome120",
-                verify=False,
+                impersonate="chrome",
+                verify=True,
             )
 
         if response.status_code != 200 or not response.content:

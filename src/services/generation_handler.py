@@ -898,7 +898,7 @@ MODEL_CONFIG = {
         "aspect_ratio": "VIDEO_ASPECT_RATIO_LANDSCAPE",
         "supports_images": True,
         "min_images": 0,
-        "max_images": 3,
+        "max_images": 5,
         "use_v2_model_config": True,
         "allow_tier_upgrade": False,
         "reference_model_key": "macaron_cookie_r2v_8s",
@@ -912,7 +912,7 @@ MODEL_CONFIG = {
         "aspect_ratio": "VIDEO_ASPECT_RATIO_PORTRAIT",
         "supports_images": True,
         "min_images": 0,
-        "max_images": 3,
+        "max_images": 5,
         "use_v2_model_config": True,
         "allow_tier_upgrade": False,
         "reference_model_key": "macaron_cookie_r2v_8s",
@@ -1497,6 +1497,7 @@ def _apply_current_flow_model_catalog():
         min_images: int = 1,
         start_model_key: Optional[str] = None,
         upsample: Optional[Dict[str, str]] = None,
+        resolution: Optional[str] = None,
     ) -> Dict[str, Any]:
         cfg = _make_i2v_config(
             model_key,
@@ -1509,6 +1510,8 @@ def _apply_current_flow_model_catalog():
         )
         if start_model_key:
             cfg["start_model_key"] = start_model_key
+        if resolution:
+            cfg["resolution"] = resolution
         return cfg
 
     def r2v(model_key: str, aspect_ratio: str) -> Dict[str, Any]:
@@ -1524,8 +1527,13 @@ def _apply_current_flow_model_catalog():
             "allow_tier_upgrade": False,
         }
 
-    def extend(model_key: str, aspect_ratio: str) -> Dict[str, Any]:
-        return {
+    def extend(
+        model_key: str,
+        aspect_ratio: str,
+        *,
+        resolution: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        entry: Dict[str, Any] = {
             "type": "video",
             "video_type": "extend",
             "model_key": model_key,
@@ -1534,6 +1542,9 @@ def _apply_current_flow_model_catalog():
             "use_v2_model_config": True,
             "allow_tier_upgrade": False,
         }
+        if resolution:
+            entry["resolution"] = resolution
+        return entry
 
     def edit(
         model_key: str,
@@ -1548,7 +1559,7 @@ def _apply_current_flow_model_catalog():
             "aspect_ratio": aspect_ratio,
             "supports_images": True,
             "min_images": 0,
-            "max_images": 3,
+            "max_images": 5,
             "use_v2_model_config": True,
             "allow_tier_upgrade": False,
         }
@@ -1638,9 +1649,9 @@ def _apply_current_flow_model_catalog():
     # (2026-12-15) lists a *_360p key for every variant, exposed as "-360p" models.
     # "-1080p" and "-4k" variants chain the p0UkFb video upsampler after generation
     # (gracefully falling back to the 720p clip if upstream rejects upsampling).
-    for model_suffix, key_suffix, label, upsample_cfg in (
-        ("", "", "", None),
-        ("-360p", "_360p", " · 360p", None),
+    for model_suffix, key_suffix, label, upsample_cfg, base_resolution in (
+        ("", "", "", None, None),
+        ("-360p", "_360p", " · 360p", None, "VIDEO_RESOLUTION_360P"),
         (
             "-360p-720p",
             "_360p",
@@ -1649,6 +1660,7 @@ def _apply_current_flow_model_catalog():
                 "resolution": "VIDEO_RESOLUTION_720P",
                 "model_key": "omni_upsampler_360p",
             },
+            "VIDEO_RESOLUTION_360P",
         ),
         (
             "-1080p",
@@ -1658,6 +1670,7 @@ def _apply_current_flow_model_catalog():
                 "resolution": "VIDEO_RESOLUTION_1080P",
                 "model_key": "veo_3_1_upsampler_1080p",
             },
+            None,
         ),
         (
             "-4k",
@@ -1667,6 +1680,7 @@ def _apply_current_flow_model_catalog():
                 "resolution": "VIDEO_RESOLUTION_4K",
                 "model_key": "veo_3_1_upsampler_4k",
             },
+            None,
         ),
     ):
         for seconds in range(3, 16):
@@ -1680,10 +1694,12 @@ def _apply_current_flow_model_catalog():
                     "aspect_ratio": ratio,
                     "supports_images": True,
                     "min_images": 0,
-                    "max_images": 3,
+                    "max_images": 5,
                     "use_v2_model_config": True,
                     "allow_tier_upgrade": False,
                 }
+                if base_resolution:
+                    cfg["resolution"] = base_resolution
                 if upsample_cfg is not None:
                     cfg["upsample"] = dict(upsample_cfg)
                 register(
@@ -1694,9 +1710,9 @@ def _apply_current_flow_model_catalog():
 
     # Omni 1.2 Flash Start-Frame I2V (eb1hJf, macaron_cookie_i2v_{3..15}s[_360p])
     # and First+Last Frame Interpolation (nprQif, macaron_cookie_i2v_fl_{3..10}s[_360p]).
-    for model_suffix, key_suffix, label, upsample_cfg in (
-        ("", "", "", None),
-        ("-360p", "_360p", " · 360p", None),
+    for model_suffix, key_suffix, label, upsample_cfg, base_resolution in (
+        ("", "", "", None, None),
+        ("-360p", "_360p", " · 360p", None, "VIDEO_RESOLUTION_360P"),
         (
             "-1080p",
             "",
@@ -1705,6 +1721,7 @@ def _apply_current_flow_model_catalog():
                 "resolution": "VIDEO_RESOLUTION_1080P",
                 "model_key": "veo_3_1_upsampler_1080p",
             },
+            None,
         ),
         (
             "-4k",
@@ -1714,6 +1731,7 @@ def _apply_current_flow_model_catalog():
                 "resolution": "VIDEO_RESOLUTION_4K",
                 "model_key": "veo_3_1_upsampler_4k",
             },
+            None,
         ),
     ):
         for seconds in range(3, 16):
@@ -1729,6 +1747,7 @@ def _apply_current_flow_model_catalog():
                             max_images=2,
                             start_model_key=start_key,
                             upsample=dict(upsample_cfg) if upsample_cfg else None,
+                            resolution=base_resolution,
                         ),
                         f"Omni 1.2 Flash I2V · {seconds}s · {orientation}{label}",
                     )
@@ -1741,6 +1760,7 @@ def _apply_current_flow_model_catalog():
                             max_images=2,
                             start_model_key=start_key,
                             upsample=dict(upsample_cfg) if upsample_cfg else None,
+                            resolution=base_resolution,
                         ),
                         f"Omni 1.2 Flash First+Last Frame · {seconds}s · {orientation}{label}",
                     )
@@ -1753,6 +1773,7 @@ def _apply_current_flow_model_catalog():
                             max_images=1,
                             start_model_key=start_key,
                             upsample=dict(upsample_cfg) if upsample_cfg else None,
+                            resolution=base_resolution,
                         ),
                         f"Omni 1.2 Flash I2V · {seconds}s · {orientation}{label}",
                     )
@@ -1851,13 +1872,17 @@ def _apply_current_flow_model_catalog():
         # Omni 1.2 Flash native extend (fZytfe, macaron_cookie_extend_{3..10}s) returns the cumulative clip
         # with audio, vocal timbre and beat continued in one take.
         for seconds in range(3, 11):
-            for model_suffix, key_suffix, label in (
-                ("", "", ""),
-                ("-360p", "_360p", " · 360p"),
+            for model_suffix, key_suffix, label, base_res in (
+                ("", "", "", None),
+                ("-360p", "_360p", " · 360p", "VIDEO_RESOLUTION_360P"),
             ):
                 register(
                     f"omni-1.2-flash-extend-{seconds}s-{orientation}{model_suffix}",
-                    extend(f"macaron_cookie_extend_{seconds}s{key_suffix}", ratio),
+                    extend(
+                        f"macaron_cookie_extend_{seconds}s{key_suffix}",
+                        ratio,
+                        resolution=base_res,
+                    ),
                     f"Omni 1.2 Flash Extend · {seconds}s · {orientation}{label}",
                 )
 
@@ -1902,7 +1927,7 @@ def _apply_current_flow_model_catalog():
             "aspect_ratio": landscape,
             "supports_images": True,
             "min_images": 0,
-            "max_images": 3,
+            "max_images": 5,
             "use_v2_model_config": True,
             "allow_tier_upgrade": False,
         },
@@ -1920,7 +1945,7 @@ def _apply_current_flow_model_catalog():
             "aspect_ratio": landscape,
             "supports_images": True,
             "min_images": 0,
-            "max_images": 3,
+            "max_images": 5,
             "use_v2_model_config": True,
             "allow_tier_upgrade": False,
             "upsample": {
@@ -1941,7 +1966,7 @@ def _apply_current_flow_model_catalog():
             "aspect_ratio": landscape,
             "supports_images": True,
             "min_images": 0,
-            "max_images": 3,
+            "max_images": 5,
             "use_v2_model_config": True,
             "allow_tier_upgrade": False,
             "upsample": {
@@ -1960,9 +1985,10 @@ def _apply_current_flow_model_catalog():
             "reference_model_key": "macaron_cookie_r2v_8s_360p",
             "reference_duration": 8,
             "aspect_ratio": landscape,
+            "resolution": "VIDEO_RESOLUTION_360P",
             "supports_images": True,
             "min_images": 0,
-            "max_images": 3,
+            "max_images": 5,
             "use_v2_model_config": True,
             "allow_tier_upgrade": False,
             "upsample": {
@@ -2615,6 +2641,11 @@ class GenerationHandler:
         thinking_level: Optional[str] = None,
         segment_edits: Optional[List[Any]] = None,
         aspect_ratio_override: Optional[str] = None,
+        count: int = 1,
+        seed: Optional[int] = None,
+        video_bytes: Optional[bytes] = None,
+        video_mime_type: Optional[str] = None,
+        video_duration_seconds: Optional[float] = None,
     ) -> AsyncGenerator:
         """统一生成入口
 
@@ -2895,6 +2926,11 @@ class GenerationHandler:
                 thinking_level=thinking_level,
                 segment_edits=segment_edits,
                 aspect_ratio_override=aspect_ratio_override,
+                count=count,
+                seed=seed,
+                video_bytes=video_bytes,
+                video_mime_type=video_mime_type,
+                video_duration_seconds=video_duration_seconds,
                 generation_type=generation_type,
                 request_operation=request_operation,
                 request_payload=request_payload,
@@ -2923,6 +2959,11 @@ class GenerationHandler:
         thinking_level: Optional[str],
         segment_edits: Optional[List[Any]],
         aspect_ratio_override: Optional[str],
+        count: int = 1,
+        seed: Optional[int] = None,
+        video_bytes: Optional[bytes] = None,
+        video_mime_type: Optional[str] = None,
+        video_duration_seconds: Optional[float] = None,
         generation_type: str,
         request_operation: str,
         request_payload: Dict[str, Any],
@@ -3170,6 +3211,9 @@ class GenerationHandler:
                         pending_token_state=pending_token_state,
                         thinking_level=thinking_level,
                         segment_edits=segment_edits,
+                        aspect_ratio_override=aspect_ratio_override,
+                        count=count,
+                        seed=seed,
                     ):
                         yield chunk
                 elif generation_type == "svg":
@@ -3223,6 +3267,9 @@ class GenerationHandler:
                         request_log_state=request_log_state,
                         pending_token_state=pending_token_state,
                         video_media_id=video_media_id,
+                        video_bytes=video_bytes,
+                        video_mime_type=video_mime_type,
+                        video_duration_seconds=video_duration_seconds,
                     ):
                         yield chunk
                 perf_trace["generation_pipeline_ms"] = int(
@@ -4482,11 +4529,19 @@ class GenerationHandler:
         pending_token_state: Optional[Dict[str, bool]] = None,
         thinking_level: Optional[str] = None,
         segment_edits: Optional[List[Any]] = None,
+        aspect_ratio_override: Optional[str] = None,
+        count: int = 1,
+        seed: Optional[int] = None,
     ) -> AsyncGenerator:
-        """处理图片生成 (同步返回)"""
+        """处理图片生成 (同步返回，支持 1..4 批量原生 ogiZ0b)"""
 
         if response_state is None:
             response_state = self._create_response_state()
+
+        effective_aspect_ratio = (
+            str(aspect_ratio_override or "").strip() or model_config["aspect_ratio"]
+        )
+        batch_count = max(1, min(4, int(count or 1)))
 
         image_trace: Optional[Dict[str, Any]] = None
         if isinstance(perf_trace, dict):
@@ -4545,7 +4600,7 @@ class GenerationHandler:
                         token=token,
                         project_id=project_id,
                         images=images,
-                        aspect_ratio=model_config["aspect_ratio"],
+                        aspect_ratio=effective_aspect_ratio,
                     )
                 )
                 image_inputs = _build_image_inputs(media_ids)
@@ -4596,6 +4651,10 @@ class GenerationHandler:
                 extra_gen_kwargs["thinking_level"] = effective_thinking_level
             if segment_edits is not None:
                 extra_gen_kwargs["segment_edits"] = segment_edits
+            if batch_count > 1:
+                extra_gen_kwargs["count"] = batch_count
+            if seed is not None:
+                extra_gen_kwargs["seed"] = seed
 
             native_2k_used = False
 
@@ -4628,7 +4687,7 @@ class GenerationHandler:
                                 project_id=project_id,
                                 prompt=prompt,
                                 model_name=model_config["model_name"],
-                                aspect_ratio=model_config["aspect_ratio"],
+                                aspect_ratio=effective_aspect_ratio,
                                 image_inputs=current_image_inputs,
                                 token_id=token.id,
                                 token_image_concurrency=token.image_concurrency,
@@ -4657,7 +4716,7 @@ class GenerationHandler:
                                 project_id=project_id,
                                 prompt=prompt,
                                 model_name=model_config["model_name"],
-                                aspect_ratio=model_config["aspect_ratio"],
+                                aspect_ratio=effective_aspect_ratio,
                                 image_inputs=current_image_inputs,
                                 token_id=token.id,
                                 token_image_concurrency=token.image_concurrency,
@@ -4670,7 +4729,7 @@ class GenerationHandler:
                         project_id=project_id,
                         prompt=prompt,
                         model_name=model_config["model_name"],
-                        aspect_ratio=model_config["aspect_ratio"],
+                        aspect_ratio=effective_aspect_ratio,
                         image_inputs=current_image_inputs,
                         token_id=token.id,
                         token_image_concurrency=token.image_concurrency,
@@ -4712,7 +4771,7 @@ class GenerationHandler:
                             token=token,
                             project_id=project_id,
                             images=images,
-                            aspect_ratio=model_config["aspect_ratio"],
+                            aspect_ratio=effective_aspect_ratio,
                             bypass_cache=True,
                         )
                     )
@@ -4761,7 +4820,7 @@ class GenerationHandler:
                 progress=72,
             )
 
-            # 提取URL和mediaId
+            # 提取URL和mediaId（支持批量 1..4 张）
             media = result.get("media", [])
             if not media:
                 self._mark_generation_failed(
@@ -4770,284 +4829,237 @@ class GenerationHandler:
                 yield self._create_error_response("生成结果为空", status_code=502)
                 return
 
-            image_url = media[0]["image"]["generatedImage"]["fifeUrl"]
-            media_id = media[0].get("name")  # 用于 upsample
-            response_state["generated_assets"] = {
-                "type": "image",
-                "origin_image_url": image_url,
-            }
+            target_media = media[:batch_count] if batch_count > 1 else media[:1]
+            final_urls: List[str] = []
+            origin_urls: List[str] = []
+            upsample_total_ms = 0
+            cache_total_ms = 0
+            any_upscaled_info: Optional[Dict[str, Any]] = None
 
-            # 检查是否需要 upsample (原生 2K 成功时跳过 SPrCad)
-            if upsample_resolution and media_id:
-                upsample_started_at = time.time()
-                upper_res = str(upsample_resolution).upper()
-                if "8K" in upper_res or upper_res.endswith("_E"):
-                    resolution_name = "8K"
-                elif "4K" in upper_res:
-                    resolution_name = "4K"
-                else:
-                    resolution_name = "2K"
-                await self._update_request_log_progress(
-                    request_log_state,
-                    token_id=token.id,
-                    status_text=f"upsampling_{resolution_name.lower()}",
-                    progress=82,
-                )
-                if stream:
-                    yield self._create_stream_chunk(
-                        f"正在放大图片到 {resolution_name}...\n"
-                    )
+            for item_idx, media_item in enumerate(target_media):
+                item_image_url = media_item["image"]["generatedImage"]["fifeUrl"]
+                item_media_id = media_item.get("name")
+                origin_urls.append(item_image_url)
+                item_final_url: Optional[str] = None
 
-                # 4K/2K 图片重试逻辑 - 使用配置的最大重试次数
-                max_retries = config.flow_max_retries
-                for retry_attempt in range(max_retries):
-                    try:
-                        lb = getattr(self, "load_balancer", None)
-                        if lb is not None and hasattr(lb, "pace_account_start"):
-                            await lb.pace_account_start(
-                                token.id,
-                                is_upscale_2k=(resolution_name == "2K"),
-                            )
-                        # 调用 upsample API
-                        encoded_image = await self.flow_client.upsample_image(
-                            at=token.at,
-                            project_id=project_id,
-                            media_id=media_id,
-                            target_resolution=upsample_resolution,
-                            user_paygate_tier=normalized_tier,
-                            session_id=generation_session_id,
+                # 检查是否需要 upsample (原生 2K 成功时跳过 SPrCad)
+                if upsample_resolution and item_media_id:
+                    upsample_started_at = time.time()
+                    upper_res = str(upsample_resolution).upper()
+                    if "8K" in upper_res or upper_res.endswith("_E"):
+                        resolution_name = "8K"
+                    elif "4K" in upper_res:
+                        resolution_name = "4K"
+                    else:
+                        resolution_name = "2K"
+                    if item_idx == 0:
+                        await self._update_request_log_progress(
+                            request_log_state,
                             token_id=token.id,
-                            google_cookies=getattr(token, "google_cookies", None),
+                            status_text=f"upsampling_{resolution_name.lower()}",
+                            progress=82,
                         )
-
-                        if encoded_image:
-                            debug_logger.log_info(
-                                f"[UPSAMPLE] 图片已放大到 {resolution_name}"
+                        if stream:
+                            yield self._create_stream_chunk(
+                                f"正在放大图片到 {resolution_name}...\n"
                             )
 
+                    max_retries = config.flow_max_retries
+                    for retry_attempt in range(max_retries):
+                        try:
+                            lb = getattr(self, "load_balancer", None)
+                            if lb is not None and hasattr(lb, "pace_account_start"):
+                                await lb.pace_account_start(
+                                    token.id,
+                                    is_upscale_2k=(resolution_name == "2K"),
+                                )
+                            encoded_image = await self.flow_client.upsample_image(
+                                at=token.at,
+                                project_id=project_id,
+                                media_id=item_media_id,
+                                target_resolution=upsample_resolution,
+                                user_paygate_tier=normalized_tier,
+                                session_id=generation_session_id,
+                                token_id=token.id,
+                                google_cookies=getattr(token, "google_cookies", None),
+                            )
+
+                            if encoded_image:
+                                debug_logger.log_info(
+                                    f"[UPSAMPLE] 图片已放大到 {resolution_name}"
+                                )
+                                if stream and item_idx == 0:
+                                    yield self._create_stream_chunk(
+                                        f"✅ 图片已放大到 {resolution_name}\n"
+                                    )
+                                if str(encoded_image).startswith("https://"):
+                                    item_final_url = encoded_image
+                                    any_upscaled_info = {
+                                        "resolution": resolution_name,
+                                        "url": encoded_image,
+                                        "delivery_mode": "frontend_url",
+                                    }
+                                    break
+                                try:
+                                    if item_idx == 0:
+                                        await self._update_request_log_progress(
+                                            request_log_state,
+                                            token_id=token.id,
+                                            status_text="caching_image",
+                                            progress=90,
+                                        )
+                                        if stream:
+                                            yield self._create_stream_chunk(
+                                                f"缓存 {resolution_name} 图片中...\n"
+                                            )
+                                    cached_filename = (
+                                        await self.file_cache.cache_base64_image(
+                                            encoded_image, resolution_name
+                                        )
+                                    )
+                                    cached_url = f"{self._get_base_url(response_state)}/tmp/{cached_filename}"
+                                    item_final_url = cached_url
+                                    any_upscaled_info = {
+                                        "resolution": resolution_name,
+                                        "local_url": cached_url,
+                                        "url": cached_url,
+                                    }
+                                    if stream and item_idx == 0:
+                                        yield self._create_stream_chunk(
+                                            f"✅ {resolution_name} 图片缓存成功\n"
+                                        )
+                                    break
+                                except Exception as e:
+                                    debug_logger.log_error(
+                                        f"Failed to cache {resolution_name} image: {str(e)}"
+                                    )
+                                    base64_url = f"data:image/jpeg;base64,{encoded_image}"
+                                    item_final_url = base64_url
+                                    any_upscaled_info = {
+                                        "resolution": resolution_name,
+                                        "local_url": None,
+                                        "url": item_image_url,
+                                        "delivery_mode": "inline_base64_fallback",
+                                    }
+                                    if stream and item_idx == 0:
+                                        cache_error = self._normalize_error_message(
+                                            e, max_length=120
+                                        )
+                                        yield self._create_stream_chunk(
+                                            f"⚠️ 缓存失败: {cache_error}，返回内联图片...\n"
+                                        )
+                                    break
+                            else:
+                                debug_logger.log_warning("[UPSAMPLE] 返回结果为空")
+                                if stream and item_idx == 0:
+                                    yield self._create_stream_chunk(
+                                        f"⚠️ 放大失败，返回原图...\n"
+                                    )
+                                break
+
+                        except Exception as e:
+                            error_str = str(e)
+                            debug_logger.log_error(
+                                f"[UPSAMPLE] 放大失败 (尝试 {retry_attempt + 1}/{max_retries}): {error_str}"
+                            )
+                            retry_reason = self.flow_client._get_retry_reason(error_str)
+                            if retry_reason and retry_attempt < max_retries - 1:
+                                if stream and item_idx == 0:
+                                    yield self._create_stream_chunk(
+                                        f"⚠️ 放大遇到{retry_reason}，正在重试 ({retry_attempt + 2}/{max_retries})...\n"
+                                    )
+                                await asyncio.sleep(1)
+                                continue
+                            else:
+                                if stream and item_idx == 0:
+                                    yield self._create_stream_chunk(
+                                        f"⚠️ 放大失败: {error_str}，返回原图...\n"
+                                    )
+                                break
+                    upsample_total_ms += int((time.time() - upsample_started_at) * 1000)
+                    if item_final_url is None and any_upscaled_info is None:
+                        any_upscaled_info = {
+                            "resolution": resolution_name,
+                            "failed": True,
+                            "delivery_mode": "origin_fallback",
+                        }
+
+                if item_final_url is None:
+                    item_local_url = item_image_url
+                    cache_started_at = time.time()
+                    if config.cache_enabled:
+                        if item_idx == 0:
+                            await self._update_request_log_progress(
+                                request_log_state,
+                                token_id=token.id,
+                                status_text="caching_image",
+                                progress=90,
+                            )
                             if stream:
+                                yield self._create_stream_chunk("正在缓存 1K 图片文件...\n")
+                        try:
+                            cached_filename = await self.file_cache.download_and_cache(
+                                item_image_url, "image"
+                            )
+                            item_local_url = (
+                                f"{self._get_base_url(response_state)}/tmp/{cached_filename}"
+                            )
+                            if stream and item_idx == 0:
                                 yield self._create_stream_chunk(
-                                    f"✅ 图片已放大到 {resolution_name}\n"
+                                    "✅ 1K 图片缓存成功,准备返回缓存地址...\n"
                                 )
-
-                            # 2K/4K 图片统一落盘为真实文件，日志里只保留链接。
-                            response_state["generated_assets"] = {
-                                "type": "image",
-                                "origin_image_url": image_url,
-                                "upscaled_image": {"resolution": resolution_name},
-                            }
-
-                            if str(encoded_image).startswith("https://"):
-                                response_state["url"] = encoded_image
-                                response_state["generated_assets"]["upscaled_image"][
-                                    "url"
-                                ] = encoded_image
-                                response_state["generated_assets"]["upscaled_image"][
-                                    "delivery_mode"
-                                ] = "frontend_url"
-                                self._mark_generation_succeeded(generation_result)
-                                if stream:
-                                    yield self._create_stream_chunk(
-                                        f"![Generated Image]({encoded_image})",
-                                        finish_reason="stop",
-                                    )
-                                else:
-                                    yield self._create_completion_response(
-                                        encoded_image,
-                                        media_type="image",
-                                    )
-                                if image_trace is not None:
-                                    image_trace["upsample_ms"] = int(
-                                        (time.time() - upsample_started_at) * 1000
-                                    )
-                                return
-
-                            try:
-                                await self._update_request_log_progress(
-                                    request_log_state,
-                                    token_id=token.id,
-                                    status_text="caching_image",
-                                    progress=90,
+                        except Exception as e:
+                            debug_logger.log_error(f"Failed to cache 1K image: {str(e)}")
+                            item_local_url = item_image_url
+                            if stream and item_idx == 0:
+                                cache_error = self._normalize_error_message(
+                                    e, max_length=120
                                 )
-                                if stream:
-                                    yield self._create_stream_chunk(
-                                        f"缓存 {resolution_name} 图片中...\n"
-                                    )
-                                cached_filename = (
-                                    await self.file_cache.cache_base64_image(
-                                        encoded_image, resolution_name
-                                    )
-                                )
-                                local_url = f"{self._get_base_url(response_state)}/tmp/{cached_filename}"
-                                response_state["url"] = local_url
-                                response_state["generated_assets"]["upscaled_image"][
-                                    "local_url"
-                                ] = local_url
-                                response_state["generated_assets"]["upscaled_image"][
-                                    "url"
-                                ] = local_url
-                                self._mark_generation_succeeded(generation_result)
-                                if stream:
-                                    yield self._create_stream_chunk(
-                                        f"✅ {resolution_name} 图片缓存成功\n"
-                                    )
-                                    yield self._create_stream_chunk(
-                                        f"![Generated Image]({local_url})",
-                                        finish_reason="stop",
-                                    )
-                                else:
-                                    yield self._create_completion_response(
-                                        local_url, media_type="image"
-                                    )
-                                if image_trace is not None:
-                                    image_trace["upsample_ms"] = int(
-                                        (time.time() - upsample_started_at) * 1000
-                                    )
-                                return
-                            except Exception as e:
-                                debug_logger.log_error(
-                                    f"Failed to cache {resolution_name} image: {str(e)}"
-                                )
-                                response_state["url"] = image_url
-                                response_state["generated_assets"]["upscaled_image"][
-                                    "local_url"
-                                ] = None
-                                response_state["generated_assets"]["upscaled_image"][
-                                    "url"
-                                ] = image_url
-                                response_state["generated_assets"]["upscaled_image"][
-                                    "delivery_mode"
-                                ] = "inline_base64_fallback"
-                                self._mark_generation_succeeded(generation_result)
-                                base64_url = f"data:image/jpeg;base64,{encoded_image}"
-                                if stream:
-                                    cache_error = self._normalize_error_message(
-                                        e, max_length=120
-                                    )
-                                    yield self._create_stream_chunk(
-                                        f"⚠️ 缓存失败: {cache_error}，返回内联图片...\n"
-                                    )
-                                    yield self._create_stream_chunk(
-                                        f"![Generated Image]({base64_url})",
-                                        finish_reason="stop",
-                                    )
-                                else:
-                                    yield self._create_completion_response(
-                                        base64_url, media_type="image"
-                                    )
-                                if image_trace is not None:
-                                    image_trace["upsample_ms"] = int(
-                                        (time.time() - upsample_started_at) * 1000
-                                    )
-                                return
-                        else:
-                            debug_logger.log_warning("[UPSAMPLE] 返回结果为空")
-                            if stream:
                                 yield self._create_stream_chunk(
-                                    f"⚠️ 放大失败，返回原图...\n"
+                                    f"⚠️ 缓存失败: {cache_error}\n正在返回源链接...\n"
                                 )
-                            break  # 空结果不重试
+                    elif stream and item_idx == 0:
+                        yield self._create_stream_chunk("缓存已关闭,正在返回官方图片链接...\n")
+                    cache_total_ms += int((time.time() - cache_started_at) * 1000)
+                    item_final_url = item_local_url
 
-                    except Exception as e:
-                        error_str = str(e)
-                        debug_logger.log_error(
-                            f"[UPSAMPLE] 放大失败 (尝试 {retry_attempt + 1}/{max_retries}): {error_str}"
-                        )
-                        
-                        # 检查是否是可重试错误（403、reCAPTCHA、超时等）
-                        retry_reason = self.flow_client._get_retry_reason(error_str)
-                        if retry_reason and retry_attempt < max_retries - 1:
-                            if stream:
-                                yield self._create_stream_chunk(
-                                    f"⚠️ 放大遇到{retry_reason}，正在重试 ({retry_attempt + 2}/{max_retries})...\n"
-                                )
-                            # 等待一小段时间后重试
-                            await asyncio.sleep(1)
-                            continue
-                        else:
-                            if stream:
-                                yield self._create_stream_chunk(
-                                    f"⚠️ 放大失败: {error_str}，返回原图...\n"
-                                )
-                            break
-                if image_trace is not None:
-                    image_trace["upsample_ms"] = int(
-                        (time.time() - upsample_started_at) * 1000
-                    )
-                # 放大失败回退原图时记录失败标记，便于调用方感知实际交付分辨率
-                if upsample_resolution and media_id:
-                    response_state.setdefault("generated_assets", {})[
-                        "upscaled_image"
-                    ] = {
-                        "resolution": resolution_name,
-                        "failed": True,
-                        "delivery_mode": "origin_fallback",
-                    }
+                final_urls.append(item_final_url)
 
-            local_url = image_url
-            cache_started_at = time.time()
-            if config.cache_enabled:
-                await self._update_request_log_progress(
-                    request_log_state,
-                    token_id=token.id,
-                    status_text="caching_image",
-                    progress=90,
-                )
-                if stream:
-                    yield self._create_stream_chunk("正在缓存 1K 图片文件...\n")
-                try:
-                    cached_filename = await self.file_cache.download_and_cache(
-                        image_url, "image"
-                    )
-                    local_url = (
-                        f"{self._get_base_url(response_state)}/tmp/{cached_filename}"
-                    )
-                    if stream:
-                        yield self._create_stream_chunk(
-                            "✅ 1K 图片缓存成功,准备返回缓存地址...\n"
-                        )
-                except Exception as e:
-                    debug_logger.log_error(f"Failed to cache 1K image: {str(e)}")
-                    local_url = image_url
-                    if stream:
-                        cache_error = self._normalize_error_message(e, max_length=120)
-                        yield self._create_stream_chunk(
-                            f"⚠️ 缓存失败: {cache_error}\n正在返回源链接...\n"
-                        )
-            elif stream:
-                yield self._create_stream_chunk("缓存已关闭,正在返回官方图片链接...\n")
             if image_trace is not None:
-                image_trace["cache_image_ms"] = int(
-                    (time.time() - cache_started_at) * 1000
-                )
+                if upsample_total_ms:
+                    image_trace["upsample_ms"] = upsample_total_ms
+                if cache_total_ms:
+                    image_trace["cache_image_ms"] = cache_total_ms
+                image_trace["output_image_count"] = len(final_urls)
 
-            # 返回结果
-            # 存储URL用于日志记录
-            response_state["url"] = local_url
-            final_assets = {
+            primary_url = final_urls[0]
+            response_state["url"] = primary_url
+            response_state["urls"] = list(final_urls)
+            final_assets: Dict[str, Any] = {
                 "type": "image",
-                "origin_image_url": image_url,
-                "final_image_url": local_url,
+                "origin_image_url": origin_urls[0],
+                "final_image_url": primary_url,
             }
+            if len(final_urls) > 1:
+                final_assets["origin_image_urls"] = list(origin_urls)
+                final_assets["final_image_urls"] = list(final_urls)
             if native_2k_used:
                 final_assets["native_2k"] = True
-            # 保留放大失败回退标记（如有），便于调用方感知实际交付分辨率
-            upscaled_marker = (response_state.get("generated_assets") or {}).get(
-                "upscaled_image"
-            )
-            if upscaled_marker:
-                final_assets["upscaled_image"] = upscaled_marker
+            if any_upscaled_info:
+                final_assets["upscaled_image"] = any_upscaled_info
             response_state["generated_assets"] = final_assets
             self._mark_generation_succeeded(generation_result)
 
             if stream:
-                yield self._create_stream_chunk(
-                    f"![Generated Image]({local_url})", finish_reason="stop"
+                markdown_body = "\n".join(
+                    f"![Generated Image]({u})" for u in final_urls
                 )
+                yield self._create_stream_chunk(markdown_body, finish_reason="stop")
             else:
                 yield self._create_completion_response(
-                    local_url,  # 直接传URL,让方法内部格式化
+                    primary_url,
                     media_type="image",
+                    urls=final_urls if len(final_urls) > 1 else None,
                 )
 
         finally:
@@ -5227,6 +5239,9 @@ class GenerationHandler:
         request_log_state: Optional[Dict[str, Any]] = None,
         pending_token_state: Optional[Dict[str, bool]] = None,
         video_media_id: Optional[str] = None,
+        video_bytes: Optional[bytes] = None,
+        video_mime_type: Optional[str] = None,
+        video_duration_seconds: Optional[float] = None,
     ) -> AsyncGenerator:
         """处理视频生成 (异步轮询)"""
 
@@ -5335,8 +5350,20 @@ class GenerationHandler:
                     yield self._create_error_response(error_msg, status_code=400)
                     return
 
-            # Edit (V2V): 需要源视频 mediaId，支持 0-3 张可选参考图
+            # Edit (V2V): 需要源视频 mediaId 或内联视频 bytes，支持 0-5 张可选参考图
             elif video_type == "edit":
+                if not video_media_id and video_bytes:
+                    if stream:
+                        yield self._create_stream_chunk("上传源视频到 Flow...\n")
+                    await self._refresh_token_credentials_snapshot(token)
+                    video_media_id = await self.flow_client.upload_video(
+                        token.at,
+                        video_bytes,
+                        project_id=project_id,
+                        mime_type=video_mime_type or "video/mp4",
+                        token_id=token.id,
+                        google_cookies=getattr(token, "google_cookies", None),
+                    )
                 if not video_media_id:
                     error_msg = (
                         "视频编辑需要提供源视频的 mediaGenerationId，"
@@ -5470,6 +5497,8 @@ class GenerationHandler:
                 yield self._create_stream_chunk("提交视频生成任务...\n")
             submit_started_at = time.time()
 
+            video_resolution = model_config.get("resolution")
+
             async def _submit_video_with_images():
                 await self._refresh_token_credentials_snapshot(token)
                 if video_type == "i2v" and start_media_id:
@@ -5487,6 +5516,7 @@ class GenerationHandler:
                             token_id=token.id,
                             token_video_concurrency=token.video_concurrency,
                             google_cookies=getattr(token, "google_cookies", None),
+                            resolution=video_resolution,
                         )
                     explicit_start_key = str(
                         model_config.get("start_model_key") or ""
@@ -5512,6 +5542,7 @@ class GenerationHandler:
                         token_id=token.id,
                         token_video_concurrency=token.video_concurrency,
                         google_cookies=getattr(token, "google_cookies", None),
+                        resolution=video_resolution,
                     )
                 if video_type == "r2v" and reference_images:
                     return await self.flow_client.generate_video_reference_images(
@@ -5525,6 +5556,7 @@ class GenerationHandler:
                         token_id=token.id,
                         token_video_concurrency=token.video_concurrency,
                         google_cookies=getattr(token, "google_cookies", None),
+                        resolution=video_resolution,
                     )
                 if video_type == "omni" and reference_images:
                     return await self.flow_client.generate_video_reference_images(
@@ -5540,6 +5572,7 @@ class GenerationHandler:
                         token_id=token.id,
                         token_video_concurrency=token.video_concurrency,
                         google_cookies=getattr(token, "google_cookies", None),
+                        resolution=video_resolution,
                     )
                 if video_type == "edit":
                     return await self.flow_client.generate_video_edit(
@@ -5554,7 +5587,8 @@ class GenerationHandler:
                             if reference_images
                             else None
                         ),
-                        resolution=model_config.get("resolution"),
+                        resolution=video_resolution,
+                        video_duration_seconds=video_duration_seconds,
                         token_id=token.id,
                         token_video_concurrency=token.video_concurrency,
                         google_cookies=getattr(token, "google_cookies", None),
@@ -5595,6 +5629,18 @@ class GenerationHandler:
 
             # Extend: 视频续写
             elif video_type == "extend":
+                if not video_media_id and video_bytes:
+                    if stream:
+                        yield self._create_stream_chunk("上传源视频到 Flow...\n")
+                    await self._refresh_token_credentials_snapshot(token)
+                    video_media_id = await self.flow_client.upload_video(
+                        token.at,
+                        video_bytes,
+                        project_id=project_id,
+                        mime_type=video_mime_type or "video/mp4",
+                        token_id=token.id,
+                        google_cookies=getattr(token, "google_cookies", None),
+                    )
                 if not video_media_id:
                     error_msg = "视频续写需要提供源视频的 mediaGenerationId，请在 image_url 中传入 extend://VIDEO_MEDIA_ID"
                     if stream:
@@ -5610,6 +5656,7 @@ class GenerationHandler:
                     yield self._create_stream_chunk(
                         f"视频续写任务提交中，源视频: {video_media_id[:8]}...\n"
                     )
+                await self._refresh_token_credentials_snapshot(token)
                 result = await self.flow_client.generate_video_extend(
                     at=token.at,
                     project_id=project_id,
@@ -5620,10 +5667,13 @@ class GenerationHandler:
                     user_paygate_tier=normalized_tier,
                     token_id=token.id,
                     token_video_concurrency=token.video_concurrency,
+                    google_cookies=getattr(token, "google_cookies", None),
+                    resolution=video_resolution,
                 )
 
             # T2V 或 R2V无图: 纯文本生成
             else:
+                await self._refresh_token_credentials_snapshot(token)
                 result = await self.flow_client.generate_video_text(
                     at=token.at,
                     project_id=project_id,
@@ -5635,6 +5685,7 @@ class GenerationHandler:
                     token_id=token.id,
                     token_video_concurrency=token.video_concurrency,
                     google_cookies=getattr(token, "google_cookies", None),
+                    resolution=video_resolution,
                 )
             if video_trace is not None:
                 video_trace["submit_generation_ms"] = int(
@@ -5654,10 +5705,6 @@ class GenerationHandler:
                         getattr(token, "id", None),
                         project_id,
                     )
-                await self.token_manager.record_usage(token.id, is_video=True)
-                await self.token_manager.record_success(token.id)
-                if getattr(self, "load_balancer", None):
-                    self.load_balancer.clear_quota_cooldown(token.id, "video")
                 if self.proxy_manager and hasattr(
                     self.proxy_manager,
                     "record_attempt_success",
@@ -5668,7 +5715,6 @@ class GenerationHandler:
                         str(fingerprint.get("proxy_url") or "").strip(),
                     )
 
-                duration = time.time() - submit_started_at
                 response_state["url"] = direct_video_url
                 response_state["generated_assets"] = {
                     "type": "video",
@@ -5678,33 +5724,6 @@ class GenerationHandler:
                 await self._update_request_log_progress(
                     request_log_state,
                     token_id=token.id,
-                    status_text="completed",
-                    progress=100,
-                )
-                prompt_for_log = (
-                    prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
-                )
-                await self._log_request(
-                    token.id,
-                    "generate_video",
-                    {
-                        "model": model_key,
-                        "prompt": prompt_for_log,
-                        "delivery_mode": "frontend_direct_media",
-                    },
-                    {
-                        "status": "success",
-                        "model": model_key,
-                        "prompt": prompt_for_log,
-                        "url": direct_video_url,
-                        "performance": {
-                            "status": "success",
-                            "total_ms": int(duration * 1000),
-                        },
-                    },
-                    200,
-                    duration,
-                    log_id=request_log_state.get("id"),
                     status_text="completed",
                     progress=100,
                 )
@@ -6357,6 +6376,7 @@ class GenerationHandler:
         content: str,
         media_type: str = "image",
         is_availability_check: bool = False,
+        urls: Optional[List[str]] = None,
     ) -> str:
         """创建非流式响应
 
@@ -6364,6 +6384,7 @@ class GenerationHandler:
             content: 媒体URL或纯文本消息
             media_type: 媒体类型 ("image" 或 "video")
             is_availability_check: 是否为可用性检查响应 (纯文本消息)
+            urls: 批量图片生成时的全部URL列表
 
         Returns:
             JSON格式的响应
@@ -6373,7 +6394,25 @@ class GenerationHandler:
 
         # 可用性检查或纯文本/JSON工具响应: 返回纯文本消息
         if is_availability_check or media_type == "text":
-            formatted_content = content
+            choices = [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": "stop",
+                }
+            ]
+        elif media_type == "image" and urls and len(urls) > 1:
+            choices = [
+                {
+                    "index": idx,
+                    "message": {
+                        "role": "assistant",
+                        "content": f"![Generated Image]({u})",
+                    },
+                    "finish_reason": "stop",
+                }
+                for idx, u in enumerate(urls)
+            ]
         else:
             # 媒体生成: 根据媒体类型格式化内容为Markdown
             if media_type == "video":
@@ -6382,20 +6421,23 @@ class GenerationHandler:
                 )
             else:  # image
                 formatted_content = f"![Generated Image]({content})"
+            choices = [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": formatted_content},
+                    "finish_reason": "stop",
+                }
+            ]
 
-        response = {
+        response: Dict[str, Any] = {
             "id": f"chatcmpl-{int(time.time())}",
             "object": "chat.completion",
             "created": int(time.time()),
             "model": "flow2api",
-            "choices": [
-                {
-                "index": 0,
-                    "message": {"role": "assistant", "content": formatted_content},
-                    "finish_reason": "stop",
-                }
-            ],
+            "choices": choices,
         }
+        if urls and len(urls) > 1:
+            response["urls"] = list(urls)
 
         return json.dumps(response, ensure_ascii=False)
 

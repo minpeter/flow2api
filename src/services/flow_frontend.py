@@ -667,6 +667,8 @@ class FlowFrontendMixin:
         thinking_level: Optional[Any] = None,
         segment_edits: Optional[List[Any]] = None,
         image_resolution: Optional[Any] = None,
+        count: int = 1,
+        seed: Optional[int] = None,
     ) -> List[Any]:
         formatted_refs: List[List[Any]] = []
         for image_input in image_inputs or []:
@@ -686,41 +688,55 @@ class FlowFrontendMixin:
             formatted_refs.append([media_id, None, None, None, input_type])
 
         client_context = self._frontend_project_context(project_id, recaptcha_token)
-        seed = random.randint(1, 2147483647)
-        request: List[Any] = [
-            None,
-            None,
-            formatted_refs or None,
-            seed,
-            self._map_frontend_image_aspect_ratio(aspect_ratio),
-            model_name,
-            None,
-            client_context,
-            [[[prompt]]],
-            None,
-            None,
-            None,
-            session_id,
-            str(uuid.uuid4()).upper(),
-        ]
-
+        batch_count = max(1, min(4, int(count or 1)))
+        aspect_enum = self._map_frontend_image_aspect_ratio(aspect_ratio)
         thinking_enum = self._normalize_thinking_level(thinking_level)
         if thinking_enum is None and formatted_refs:
             thinking_enum = 4
         encoded_segments = self._encode_frontend_segment_edits(segment_edits)
         resolution_enum = self._normalize_native_resolution(image_resolution)
 
-        if resolution_enum is not None:
-            request.extend([thinking_enum, encoded_segments, None, resolution_enum])
-        elif encoded_segments is not None:
-            request.extend([thinking_enum, encoded_segments])
-        elif thinking_enum is not None:
-            request.append(thinking_enum)
+        base_seed: Optional[int] = None
+        if seed is not None:
+            try:
+                base_seed = max(1, min(2147483647, int(seed)))
+            except (TypeError, ValueError):
+                base_seed = None
+
+        requests: List[List[Any]] = []
+        for idx in range(batch_count):
+            if base_seed is not None:
+                item_seed = ((base_seed - 1 + idx) % 2147483647) + 1
+            else:
+                item_seed = random.randint(1, 2147483647)
+            request: List[Any] = [
+                None,
+                None,
+                formatted_refs or None,
+                item_seed,
+                aspect_enum,
+                model_name,
+                None,
+                client_context,
+                [[[prompt]]],
+                None,
+                None,
+                None,
+                session_id,
+                str(uuid.uuid4()).upper(),
+            ]
+            if resolution_enum is not None:
+                request.extend([thinking_enum, encoded_segments, None, resolution_enum])
+            elif encoded_segments is not None:
+                request.extend([thinking_enum, encoded_segments])
+            elif thinking_enum is not None:
+                request.append(thinking_enum)
+            requests.append(request)
 
         return [
             None,
-            [request],
-            1,
+            requests,
+            batch_count,
             client_context,
             [session_id],
         ]
@@ -1263,6 +1279,7 @@ class FlowFrontendMixin:
         video_media_id: Optional[str] = None,
         resolution: Optional[str] = None,
         output_spec: Optional[Any] = None,
+        video_duration_seconds: Optional[float] = None,
     ) -> tuple[str, List[Any]]:
         prompt_value = self._frontend_prompt(prompt)
         prompt_message = [None, None, prompt_value]
@@ -1347,8 +1364,25 @@ class FlowFrontendMixin:
                 for media_id in (reference_media_ids or [])
                 if str(media_id or "").strip()
             ]
+            clean_video_id = str(video_media_id or "").strip()
+            if video_duration_seconds is not None and float(video_duration_seconds) > 0:
+                dur = float(video_duration_seconds)
+                whole_secs = int(dur)
+                nanos = int(round((dur - whole_secs) * 1_000_000_000))
+                end_units = int(round(dur * 1000))
+                source_segment: List[Any] = [
+                    None,
+                    clean_video_id,
+                    0,
+                    end_units,
+                    None,
+                    [],
+                    [whole_secs, nanos],
+                ]
+            else:
+                source_segment = [None, clean_video_id]
             request = [
-                [None, str(video_media_id or "").strip()],
+                source_segment,
                 prompt_message,
                 model_key,
                 aspect_value,
@@ -1641,22 +1675,69 @@ class FlowFrontendMixin:
         for cookie in refreshed.jar:
             cookie_jar.set_cookie(cookie)
 
+    async def _resolve_token_proxy_url(
+        self,
+        token_id: Optional[int] = None,
+        *,
+        for_captcha: bool = False,
+    ) -> Optional[str]:
+        """Resolve effective proxy URL with per-token proxy_url / captcha_proxy_url consistency."""
+        token_proxy: Optional[str] = None
+        if token_id is not None and getattr(self, "db", None) is not None:
+            try:
+                token = await self.db.get_token(int(token_id))
+            except Exception:
+                token = None
+            if token is not None:
+                if for_captcha:
+                    token_proxy = (
+                        str(getattr(token, "captcha_proxy_url", "") or "").strip()
+                        or str(getattr(token, "proxy_url", "") or "").strip()
+                        or None
+                    )
+                else:
+                    token_proxy = (
+                        str(getattr(token, "proxy_url", "") or "").strip()
+                        or str(getattr(token, "captcha_proxy_url", "") or "").strip()
+                        or None
+                    )
+
+        fingerprint = (
+            self.get_request_fingerprint()
+            if hasattr(self, "get_request_fingerprint")
+            else None
+        ) or {}
+
+        if for_captcha and token_proxy:
+            return token_proxy
+
+        if isinstance(fingerprint, dict) and "proxy_url" in fingerprint:
+            fp_proxy = str(fingerprint.get("proxy_url") or "").strip() or None
+            if fp_proxy:
+                return fp_proxy
+            if token_proxy:
+                return token_proxy
+            return None
+
+        if token_proxy:
+            return token_proxy
+
+        if getattr(self, "proxy_manager", None):
+            if hasattr(self.proxy_manager, "get_request_proxy_url"):
+                return await self.proxy_manager.get_request_proxy_url()
+            return await self.proxy_manager.get_proxy_url()
+        return None
+
     async def _load_flow_frontend_bootstrap(
         self,
         page_url: str,
         cookie_header: str,
         timeout: int,
         cookie_jar: Optional[CookieJar] = None,
+        token_id: Optional[int] = None,
     ) -> str:
-        proxy_url = None
-        if self.proxy_manager:
-            if hasattr(self.proxy_manager, "get_request_proxy_url"):
-                proxy_url = await self.proxy_manager.get_request_proxy_url()
-            else:
-                proxy_url = await self.proxy_manager.get_proxy_url()
+        proxy_url = await self._resolve_token_proxy_url(token_id)
         fingerprint = self.get_request_fingerprint() or {}
-        if "proxy_url" in fingerprint:
-            proxy_url = str(fingerprint.get("proxy_url") or "").strip() or None
         if isinstance(cookie_jar, FlowCookieJar):
             cookie_jar.add_runtime_cookies(fingerprint.get("session_cookies"), page_url)
         headers = {
@@ -1729,6 +1810,7 @@ class FlowFrontendMixin:
         project_id: Optional[str] = None,
         source_path: Optional[str] = None,
         cookie_storage: Optional[str] = None,
+        token_id: Optional[int] = None,
     ) -> Any:
         resolved_source_path = source_path or (
             f"/project/{project_id}" if project_id else "/projects"
@@ -1759,11 +1841,14 @@ class FlowFrontendMixin:
             frontend_session_id = cached_entry["frontend_session_id"]
             at_token = cached_entry.get("at_token") or ""
         else:
+            bootstrap_kwargs: Dict[str, Any] = {"cookie_jar": cookie_jar}
+            if token_id is not None:
+                bootstrap_kwargs["token_id"] = token_id
             bootstrap_text = await self._load_flow_frontend_bootstrap(
                 page_url,
                 bootstrap_cookie_header,
                 timeout,
-                cookie_jar=cookie_jar,
+                **bootstrap_kwargs,
             )
             self._remember_flow_cookies(original_cookies, cookie_jar)
             bootloader_match = re.search(
@@ -1828,6 +1913,7 @@ class FlowFrontendMixin:
         if at_token:
             request_fields["at"] = at_token
         request_body = urlencode(request_fields)
+        resolved_proxy_url = await self._resolve_token_proxy_url(token_id)
         try:
             response_text = await self._make_text_request(
                 method="POST",
@@ -1839,6 +1925,7 @@ class FlowFrontendMixin:
                 return_error_response=True,
                 redact_sensitive_logs=True,
                 cookie_jar=cookie_jar,
+                proxy_url_override=resolved_proxy_url,
             )
             xsrf_match = re.search(r'\["xsrf"\s*,\s*"((?:\\.|[^"\\])*)"', response_text)
             if xsrf_match:
@@ -1861,6 +1948,7 @@ class FlowFrontendMixin:
                     return_error_response=True,
                     redact_sensitive_logs=True,
                     cookie_jar=cookie_jar,
+                    proxy_url_override=resolved_proxy_url,
                 )
 
             frames = self._parse_batchexecute_frames(response_text)

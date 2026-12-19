@@ -737,8 +737,13 @@ class SessionQuarantineTests(unittest.IsolatedAsyncioTestCase):
         self.manager.persist_rotated_cookies = AsyncMock(return_value=None)
         self.manager.record_error = AsyncMock()
 
+        async def _select_token(*args, exclude_token_ids=None, **kwargs):
+            if exclude_token_ids and token.id in exclude_token_ids:
+                return None
+            return token
+
         load_balancer = SimpleNamespace(
-            select_token=AsyncMock(return_value=token),
+            select_token=AsyncMock(side_effect=_select_token),
             release_pending=AsyncMock(),
             clear_quota_cooldown=MagicMock(),
         )

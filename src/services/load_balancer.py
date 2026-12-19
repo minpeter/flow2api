@@ -5,11 +5,12 @@ tier-overkill cost routing, and LRU/least-used spreading."""
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import os
 import random
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Deque, Dict, Iterable, Optional
 
 from ..core.account_tiers import (
     get_paygate_tier_label,
@@ -130,8 +131,10 @@ class LoadBalancer:
         self._pacing_locks: Dict[int, asyncio.Lock] = {}
         self._warm_tokens: set[int] = set()
         self._warmup_locks: Dict[int, asyncio.Lock] = {}
-        # (token_id, "scope:family") -> active 24h chaining-window count
+        # (token_id, "scope:family") -> active 24h chaining-window count (kept synced with deque)
         self._window_usage_counts: Dict[tuple[int, str], int] = {}
+        # (token_id, "scope:family") -> deque[(unix_ts, weight)] for true 24h rolling decay
+        self._window_usage_events: Dict[tuple[int, str], Deque[tuple[float, int]]] = {}
 
     @staticmethod
     def _scope(for_image_generation: bool, for_video_generation: bool) -> Optional[str]:
@@ -206,16 +209,72 @@ class LoadBalancer:
                 debug_logger.log_info(
                     f"[LOAD_BALANCER] Restored {loaded} persisted quota cooldown(s) from SQLite"
                 )
-        if hasattr(db, "get_active_window_usage_map"):
+        if hasattr(db, "get_active_window_usage_events"):
+            try:
+                events_map = await db.get_active_window_usage_events()
+                if isinstance(events_map, dict):
+                    now_ts = time.time()
+                    cutoff = now_ts - 86400.0
+                    for wkey, events in events_map.items():
+                        dq = self._window_usage_events.setdefault(wkey, deque())
+                        dq.clear()
+                        total = 0
+                        for ts, weight in events:
+                            if float(ts) >= cutoff:
+                                w = max(1, int(weight))
+                                dq.append((float(ts), w))
+                                total += w
+                        self._window_usage_counts[wkey] = total
+            except Exception as exc:
+                debug_logger.log_warning(
+                    f"[LOAD_BALANCER] failed to load active 24h window events: {exc}"
+                )
+        elif hasattr(db, "get_active_window_usage_map"):
             try:
                 usage_map = await db.get_active_window_usage_map()
                 if isinstance(usage_map, dict):
-                    self._window_usage_counts.update(usage_map)
+                    now_ts = time.time()
+                    for wkey, count in usage_map.items():
+                        c = max(0, int(count or 0))
+                        self._window_usage_events[wkey] = deque([(now_ts, c)]) if c > 0 else deque()
+                        self._window_usage_counts[wkey] = c
             except Exception as exc:
                 debug_logger.log_warning(
                     f"[LOAD_BALANCER] failed to load active 24h window counts: {exc}"
                 )
         return loaded
+
+    def _get_rolling_window_usage(
+        self, wkey: tuple[int, str], *, now_ts: Optional[float] = None
+    ) -> int:
+        """Prune entries older than 24h from rolling deque and return current active usage."""
+        dq = self._window_usage_events.get(wkey)
+        if dq is None:
+            return int(self._window_usage_counts.get(wkey, 0) or 0)
+        cutoff = (now_ts if now_ts is not None else time.time()) - 86400.0
+        while dq and dq[0][0] < cutoff:
+            dq.popleft()
+        total = sum(w for _, w in dq)
+        if total > 0:
+            self._window_usage_counts[wkey] = total
+        else:
+            self._window_usage_counts.pop(wkey, None)
+            self._window_usage_events.pop(wkey, None)
+        return total
+
+    def _record_rolling_window_usage(
+        self, wkey: tuple[int, str], weight: int, *, now_ts: Optional[float] = None
+    ) -> int:
+        ts = now_ts if now_ts is not None else time.time()
+        cutoff = ts - 86400.0
+        dq = self._window_usage_events.setdefault(wkey, deque())
+        while dq and dq[0][0] < cutoff:
+            dq.popleft()
+        w = max(1, int(weight))
+        dq.append((ts, w))
+        total = sum(item_w for _, item_w in dq)
+        self._window_usage_counts[wkey] = total
+        return total
 
     def get_active_cooldowns_snapshot(self) -> list[dict]:
         """Return active quota, soft-throttle & risk cooldowns for monitoring API and Prometheus."""
@@ -390,7 +449,7 @@ class LoadBalancer:
             if fam:
                 wkey = (token_id, f"{scope}:{fam}")
                 weight = get_quota_unit_weight(fam, model=model)
-                self._window_usage_counts[wkey] = self._window_usage_counts.get(wkey, 0) + weight
+                self._record_rolling_window_usage(wkey, weight)
         return cleared_quota
 
     def release_probe_lease(
@@ -973,7 +1032,7 @@ class LoadBalancer:
                 cooldown_rank = (2, 0, 0)
 
             window_used = (
-                self._window_usage_counts.get((token.id, f"{scope}:{norm_family}"), 0)
+                self._get_rolling_window_usage((token.id, f"{scope}:{norm_family}"))
                 if (scope and norm_family)
                 else 0
             )

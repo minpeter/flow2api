@@ -264,7 +264,7 @@ class NonTokenErrorBanGuardTests(unittest.IsolatedAsyncioTestCase):
                 None,
                 "多图视频模型最多支持",
             ),
-            ("omni-1.2-flash", [b"1", b"2", b"3", b"4"], None, "Omni 模型最多支持"),
+            ("omni-1.2-flash", [b"1", b"2", b"3", b"4", b"5", b"6"], None, "Omni 模型最多支持"),
             ("omni-1.2-flash-extend", None, None, "视频续写需要提供源视频"),
             ("gemini-flow-layers", None, None, "图像拆图层需要至少提供"),
             ("gemini-flow-segments", None, None, "对象分割需要至少提供"),

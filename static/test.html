@@ -241,8 +241,10 @@ function normalizeModelId(modelId) {
 // Model family determines reference inputs independently of output resolution.
 function getModelFamily(modelId) {
   const norm = normalizeModelId(modelId);
+  if (norm.startsWith("gemini-flow-")) return "tool";
   if (norm.includes("image") || norm.includes("nano-banana")) return "image";
-  if (norm.includes("i2v") || norm.includes("interpolation")) return "i2v";
+  if (norm.includes("-edit")) return "edit";
+  if (norm.includes("-fl-") || norm.endsWith("-fl") || norm.includes("i2v") || norm.includes("interpolation")) return "i2v";
   if (norm.includes("r2v")) return "r2v";
   if (norm.includes("extend")) return "extend";
   if (norm.includes("omni") || norm.includes("abra")) return "omni";
@@ -252,7 +254,8 @@ function getModelFamily(modelId) {
 function classifyModel(modelId) {
   const family = getModelFamily(modelId);
   const norm = normalizeModelId(modelId);
-  if (family !== "image" && (norm.includes("4k") || norm.includes("1080p"))) return "upsample";
+  if (family === "tool") return "tool";
+  if (family !== "image" && (norm.includes("4k") || norm.includes("1080p") || norm.includes("360p-720p"))) return "upsample";
   return family;
 }
 
@@ -262,10 +265,12 @@ const MODEL_CATEGORIES = {
   "Gemini 3.1 Flash 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.1-flash-image") },
   "Nano Banana 2 Lite 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.1-flash-lite-image") },
   "Gemini 3.0 Pro 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.0-pro-image") },
+  "Flow 工具": { filter: m => classifyModel(m) === "tool" },
   "Veo 3.1 文生视频 (T2V)": { filter: m => classifyModel(m) === "t2v" },
-  "Veo 3.1 图生视频 (I2V)": { filter: m => classifyModel(m) === "i2v" },
+  "Veo 3.1 / Omni 图生视频 (I2V/FL)": { filter: m => classifyModel(m) === "i2v" },
   "Veo 3.1 多图视频 (R2V)": { filter: m => classifyModel(m) === "r2v" },
   "Omni 1.2 Flash 视频": { filter: m => classifyModel(m) === "omni" },
+  "视频编辑 (Edit)": { filter: m => classifyModel(m) === "edit" },
   "视频续写 (Extend)": { filter: m => classifyModel(m) === "extend" },
   "视频放大 (Upsample)": { filter: m => classifyModel(m) === "upsample" },
 };
@@ -275,7 +280,13 @@ const FALLBACK_MODELS = {
   "gemini-3.1-flash-image": "Image generation (alias) - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k, 8k",
   "gemini-3.1-flash-lite-image": "Nano Banana 2 Lite - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k, 8k",
   "gemini-3.0-pro-image": "Image generation (alias) - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k, 8k",
-  "omni-1.2-flash": "Video generation - Omni 1.2 Flash (3-15s, 720p/360p, optional 0-3 reference images)",
+  "gemini-flow-svg": "Flow Layered SVG generation",
+  "gemini-flow-layers": "Flow Image to Layers decomposition",
+  "gemini-flow-segments": "Flow Object Segmentation",
+  "omni-1.2-flash": "Video generation - Omni 1.2 Flash (3-15s, 720p/360p, optional 0-5 reference images)",
+  "omni-1.2-flash-i2v": "Video generation - Omni 1.2 Flash I2V (first frame)",
+  "omni-1.2-flash-fl": "Video generation - Omni 1.2 Flash First/Last frame (3-10s)",
+  "omni-1.2-flash-edit": "Video edit - Omni 1.2 Flash Video Edit (0-5 reference images)",
   "omni-1.2-flash-extend": "Video extend - Omni 1.2 Flash Extend (3-10s, 720p/360p)",
   "veo-3.1-lite": "Video generation - Veo 3.1 Lite (T2V / I2V / R2V)",
   "veo-3.1-lite-8s-landscape": "Video generation - Veo 3.1 Lite T2V 8s landscape",
@@ -325,20 +336,27 @@ function renderSidebarFallback() {
 }
 
 function getModelType(modelId) {
-  return getModelFamily(modelId) === "image" ? "image" : "video";
+  const fam = getModelFamily(modelId);
+  return (fam === "image" || fam === "tool") ? "image" : "video";
 }
 
 function getModelMeta(modelId) {
   // Determine supports_images, min/max from the model family
   const family = getModelFamily(modelId);
 
-  if (family === "image") return { type: "image", supportsImages: true, minImages: 0, maxImages: 5 };
+  if (family === "image" || family === "tool") return { type: "image", supportsImages: true, minImages: 0, maxImages: 5 };
   if (family === "i2v") return { type: "video", supportsImages: true, minImages: 1, maxImages: 2 };
-  if (family === "r2v" || family === "omni") {
+  if (family === "r2v") {
     return { type: "video", supportsImages: true, minImages: 0, maxImages: 3 };
   }
+  if (family === "omni") {
+    return { type: "video", supportsImages: true, minImages: 0, maxImages: 5 };
+  }
+  if (family === "edit") {
+    return { type: "video", supportsImages: true, minImages: 0, maxImages: 5, requiresVideoSource: true, videoPrefix: "edit://" };
+  }
   if (family === "extend") {
-    return { type: "video", supportsImages: false, minImages: 0, maxImages: 0, requiresVideoSource: true };
+    return { type: "video", supportsImages: false, minImages: 0, maxImages: 0, requiresVideoSource: true, videoPrefix: "extend://" };
   }
   return { type: "video", supportsImages: false, minImages: 0, maxImages: 0 };
 }
@@ -523,7 +541,8 @@ async function generate() {
     content.push({ type: "image_url", image_url: { url: dataUrl } });
   });
   if (videoMediaId) {
-    content.push({ type: "image_url", image_url: { url: `extend://${videoMediaId}` } });
+    const prefix = (STATE.modelConfig && STATE.modelConfig.videoPrefix) || "extend://";
+    content.push({ type: "image_url", image_url: { url: `${prefix}${videoMediaId}` } });
   }
 
   const messages = [{ role: "user", content: content.length === 1 ? prompt : content }];

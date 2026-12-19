@@ -1734,6 +1734,18 @@ class Database:
                 await db.execute(query, params)
                 await db.commit()
 
+    async def increment_token_use_count(
+        self, token_id: int, last_used_at: Optional[datetime] = None
+    ) -> None:
+        """Atomically increment tokens.use_count and update last_used_at."""
+        ts = last_used_at or datetime.now()
+        async with self._connect(write=True) as db:
+            await db.execute(
+                "UPDATE tokens SET use_count = COALESCE(use_count, 0) + 1, last_used_at = ? WHERE id = ?",
+                (ts, token_id),
+            )
+            await db.commit()
+
     @staticmethod
     def _build_preserve_paygate_tier_assignment(
         incoming_tier: Optional[str],
@@ -2382,6 +2394,35 @@ class Database:
         return compute_rolling_24h_quota_predictor(
             weighted_events, ceiling=ceiling, now_ts=ref_now
         )
+
+    async def get_active_window_usage_events(
+        self,
+    ) -> Dict[tuple[int, str], List[tuple[float, int]]]:
+        """Return {(token_id, 'scope:family'): [(unix_ts, weight), ...]} for the rolling 24h window."""
+        now_ts = time.time()
+        lookback_str = datetime.fromtimestamp(
+            now_ts - 86400, tz=timezone.utc
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        async with self._connect() as db:
+            cur = await db.execute(
+                """
+                SELECT token_id, scope, model_family, model, resolution, created_at
+                FROM quota_usage_events
+                WHERE created_at >= ?
+                ORDER BY created_at ASC
+                """,
+                (lookback_str,),
+            )
+            rows = await cur.fetchall()
+        result: Dict[tuple[int, str], List[tuple[float, int]]] = {}
+        for tid, scope, fam, raw_model, raw_res, raw_ts in rows:
+            parsed = self._parse_utc_ts(raw_ts)
+            if parsed is None or parsed < now_ts - 86400:
+                continue
+            key = (int(tid), f"{scope}:{fam}")
+            weight = get_quota_unit_weight(fam, raw_res, model=raw_model)
+            result.setdefault(key, []).append((parsed, weight))
+        return result
 
     async def get_active_window_usage_map(self) -> Dict[tuple[int, str], int]:
         """Return {(token_id, 'scope:family'): weighted_rolling_24h_units} for load-balancer initialization."""

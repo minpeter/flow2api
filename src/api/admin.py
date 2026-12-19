@@ -2034,7 +2034,7 @@ async def get_token_refresh_config(token: str = Depends(verify_admin_token)):
     return {
         "success": True,
         "config": {
-            "at_auto_refresh_enabled": True,
+            "at_auto_refresh_enabled": refresh_config.enabled,
             "protocol_refresh_enabled": refresh_config.enabled,
             "refresh_interval_minutes": refresh_config.refresh_interval_minutes,
         },
@@ -2069,7 +2069,7 @@ async def update_token_refresh_config(
         "success": True,
         "applied_to_tokens": applied,
         "config": {
-            "at_auto_refresh_enabled": True,
+            "at_auto_refresh_enabled": refresh_config.enabled,
             "protocol_refresh_enabled": refresh_config.enabled,
             "refresh_interval_minutes": refresh_config.refresh_interval_minutes,
         },

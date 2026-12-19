@@ -50,6 +50,27 @@ class ImageResultError(RuntimeError):
     outcome_unknown = True
 
 
+FLOW_PAYGATE_TIER_BY_NUMBER: Dict[int, str] = {
+    1: "PAYGATE_TIER_ONE",
+    2: "PAYGATE_TIER_TWO",
+    3: "PAYGATE_TIER_NOT_PAID",
+    8: "PAYGATE_TIER_TIER1P5",
+}
+
+
+def _extract_nzlxg_paygate_tier(values: Any, credits: int) -> str:
+    """Decode nzlxg PaygateTier enum from values[1] when present, falling back to credits."""
+    if isinstance(values, list) and len(values) > 1:
+        raw_tier = values[1]
+        if isinstance(raw_tier, int) and not isinstance(raw_tier, bool):
+            mapped = FLOW_PAYGATE_TIER_BY_NUMBER.get(raw_tier)
+            if mapped:
+                return mapped
+        elif isinstance(raw_tier, str) and raw_tier.strip().upper().startswith("PAYGATE_TIER_"):
+            return raw_tier.strip().upper()
+    return "PAYGATE_TIER_ONE" if credits > 0 else "PAYGATE_TIER_NOT_PAID"
+
+
 def _extract_nzlxg_next_refresh_at(values: Any) -> Optional[int]:
     """Extract next credit refresh Unix timestamp from nzlxg payload slot [6][0] when present."""
     if not isinstance(values, list) or len(values) <= 6:
@@ -178,6 +199,7 @@ class CurrentFlowClientMixin:
             project_id=project_id,
             source_path=source_path,
             cookie_storage=cookie_storage,
+            token_id=token_id,
         )
 
     async def st_to_at(
@@ -211,11 +233,13 @@ class CurrentFlowClientMixin:
         st: str,
         title: str,
         google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
     ) -> str:
         payload = await self._current_rpc(
             rpc_id="jHPbke",
             argument=["projects/*", [None, [title]], [None, 22]],
             google_cookies=google_cookies,
+            token_id=token_id,
             timeout=max(self._get_control_plane_timeout(), 20),
         )
         project_id = self._extract_flow_project_id(payload)
@@ -262,9 +286,7 @@ class CurrentFlowClientMixin:
         next_refresh_at = _extract_nzlxg_next_refresh_at(values)
         return {
             "credits": credits,
-            "userPaygateTier": (
-                "PAYGATE_TIER_ONE" if credits > 0 else "PAYGATE_TIER_NOT_PAID"
-            ),
+            "userPaygateTier": _extract_nzlxg_paygate_tier(values, credits),
             "nextRefreshAt": next_refresh_at,
             "frontendRpc": "nzlxg",
         }
@@ -431,6 +453,8 @@ class CurrentFlowClientMixin:
         thinking_level: Optional[Any] = None,
         segment_edits: Optional[List[Any]] = None,
         image_resolution: Optional[Any] = None,
+        count: int = 1,
+        seed: Optional[int] = None,
     ) -> tuple[dict, str, Dict[str, Any]]:
         # Older internal callers may still use the retired Nano Banana 2 key.
         # Update it before submission; never retry an unavailable current model
@@ -487,6 +511,8 @@ class CurrentFlowClientMixin:
                         thinking_level=thinking_level,
                         segment_edits=segment_edits,
                         image_resolution=image_resolution,
+                        count=count,
+                        seed=seed,
                     ),
                     google_cookies=google_cookies,
                     token_id=token_id,
@@ -636,7 +662,9 @@ class CurrentFlowClientMixin:
                 direct = self._find_media_url(payload) or self._find_encoded_media(payload)
                 if direct:
                     return direct
-                op_id = self._find_uuid_value(payload, excluded={project_id})
+                op_id = self._find_uuid_value(
+                    payload, excluded={project_id, normalized_media}
+                )
                 return await self._poll_async_image_media(
                     project_id=project_id,
                     media_id=normalized_media,
@@ -654,7 +682,12 @@ class CurrentFlowClientMixin:
                 project_id=project_id,
                 timeout=timeout,
             )
-            return self._find_media_url(payload) or self._find_encoded_media(payload)
+            result = self._find_media_url(payload) or self._find_encoded_media(payload)
+            if not result:
+                raise RuntimeError(
+                    "Flow frontend image upsample (SPrCad) returned no image URL or encoded payload"
+                )
+            return result
         finally:
             await self._notify_browser_captcha_request_finished(browser_id)
 
@@ -802,6 +835,7 @@ class CurrentFlowClientMixin:
         end_media_id: Optional[str] = None,
         video_media_id: Optional[str] = None,
         resolution: Optional[str] = None,
+        video_duration_seconds: Optional[float] = None,
     ) -> dict:
         await self._frontend_cookie(google_cookies, token_id)
         max_retries = max(1, int(self._get_runtime_config().flow_max_retries or 1))
@@ -844,6 +878,7 @@ class CurrentFlowClientMixin:
                     end_media_id=end_media_id,
                     video_media_id=video_media_id,
                     resolution=resolution,
+                    video_duration_seconds=video_duration_seconds,
                 )
                 payload = await self._current_rpc(
                     rpc_id=rpc_id,
@@ -927,6 +962,7 @@ class CurrentFlowClientMixin:
         token_id: Optional[int] = None,
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
+        resolution: Optional[str] = None,
     ) -> dict:
         return await self._current_generate_video(
             project_id=project_id,
@@ -934,6 +970,7 @@ class CurrentFlowClientMixin:
             model_key=model_key,
             aspect_ratio=aspect_ratio,
             mode="text",
+            resolution=resolution,
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
@@ -951,6 +988,7 @@ class CurrentFlowClientMixin:
         token_id: Optional[int] = None,
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
+        resolution: Optional[str] = None,
     ) -> dict:
         media_ids = [
             str(item.get("mediaId") or item.get("name") or "").strip()
@@ -964,6 +1002,7 @@ class CurrentFlowClientMixin:
             aspect_ratio=aspect_ratio,
             mode="references",
             reference_media_ids=media_ids,
+            resolution=resolution,
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
@@ -983,6 +1022,7 @@ class CurrentFlowClientMixin:
         token_id: Optional[int] = None,
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
+        resolution: Optional[str] = None,
     ) -> dict:
         return await self._current_generate_video(
             project_id=project_id,
@@ -992,6 +1032,7 @@ class CurrentFlowClientMixin:
             mode="start_end",
             start_media_id=start_media_id,
             end_media_id=end_media_id,
+            resolution=resolution,
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
@@ -1010,6 +1051,7 @@ class CurrentFlowClientMixin:
         token_id: Optional[int] = None,
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
+        resolution: Optional[str] = None,
     ) -> dict:
         return await self._current_generate_video(
             project_id=project_id,
@@ -1018,12 +1060,17 @@ class CurrentFlowClientMixin:
             aspect_ratio=aspect_ratio,
             mode="start",
             start_media_id=start_media_id,
+            resolution=resolution,
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
         )
 
-    async def _resolve_current_proxy_url(self) -> Optional[str]:
+    async def _resolve_current_proxy_url(
+        self, token_id: Optional[int] = None
+    ) -> Optional[str]:
+        if hasattr(self, "_resolve_token_proxy_url"):
+            return await self._resolve_token_proxy_url(token_id)
         proxy_url = None
         if getattr(self, "proxy_manager", None):
             if hasattr(self.proxy_manager, "get_request_proxy_url"):
@@ -1130,7 +1177,7 @@ class CurrentFlowClientMixin:
             raise RuntimeError(
                 "Refusing to download Flow media from untrusted host"
             )
-        proxy_url = await self._resolve_current_proxy_url()
+        proxy_url = await self._resolve_current_proxy_url(token_id=token_id)
         cookie_storage = await self._resolve_flow_frontend_cookie_storage(
             google_cookies=google_cookies,
             token_id=token_id,
@@ -1356,6 +1403,7 @@ class CurrentFlowClientMixin:
             bootstrap_cookie_header,
             timeout=max(30, min(int(timeout or 180), 60)),
             cookie_jar=cookie_jar,
+            token_id=token_id,
         )
         self._remember_flow_cookies(cookie_storage, cookie_jar)
         at_token = self._extract_stream_chat_at_token(bootstrap_text) or ""
@@ -1364,7 +1412,7 @@ class CurrentFlowClientMixin:
                 "Flow frontend bootstrap XSRF token is unavailable for video upload"
             )
 
-        proxy_url = await self._resolve_current_proxy_url()
+        proxy_url = await self._resolve_current_proxy_url(token_id=token_id)
         fingerprint = (
             self.get_request_fingerprint()
             if hasattr(self, "get_request_fingerprint")
@@ -1526,6 +1574,7 @@ class CurrentFlowClientMixin:
         token_id: Optional[int] = None,
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
+        resolution: Optional[str] = None,
     ) -> dict:
         return await self._current_generate_video(
             project_id=project_id,
@@ -1534,6 +1583,7 @@ class CurrentFlowClientMixin:
             aspect_ratio=aspect_ratio,
             mode="extend",
             video_media_id=video_media_id,
+            resolution=resolution,
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
@@ -1550,6 +1600,7 @@ class CurrentFlowClientMixin:
         *,
         reference_media_ids: Optional[List[str]] = None,
         resolution: Optional[str] = None,
+        video_duration_seconds: Optional[float] = None,
         token_id: Optional[int] = None,
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
@@ -1563,6 +1614,7 @@ class CurrentFlowClientMixin:
             video_media_id=video_media_id,
             reference_media_ids=reference_media_ids,
             resolution=resolution,
+            video_duration_seconds=video_duration_seconds,
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
@@ -1583,6 +1635,7 @@ class CurrentFlowClientMixin:
         token_id: Optional[int] = None,
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
+        resolution: Optional[str] = None,
     ) -> Dict[str, Any]:
         return await self._current_generate_video(
             project_id=project_id,
@@ -1591,6 +1644,7 @@ class CurrentFlowClientMixin:
             aspect_ratio=aspect_ratio,
             mode="references",
             reference_media_ids=reference_media_ids,
+            resolution=resolution,
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
