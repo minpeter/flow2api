@@ -3410,12 +3410,25 @@ class GenerationHandler:
         is_daily_model_quota: bool,
         tier: Optional[str] = None,
     ) -> float:
-        """Resolve cooldown TTL: upstream reset -> rolling 24h weighted predictor -> 6h fallback."""
-        from .load_balancer import QUOTA_COOLDOWN_SECONDS
+        """Resolve cooldown TTL: upstream reset -> adaptive 2h->3h->4h probe ladder (informed by rolling predictor)."""
+        from .load_balancer import QUOTA_COOLDOWN_LADDER_SECONDS, QUOTA_COOLDOWN_SECONDS
 
         parsed = parse_upstream_reset_seconds(error)
         if parsed is not None:
             return parsed
+
+        lb = getattr(self, "load_balancer", None)
+        if lb is not None and hasattr(lb, "get_adaptive_quota_cooldown_seconds"):
+            base_cd = float(
+                lb.get_adaptive_quota_cooldown_seconds(
+                    token_id,
+                    scope,
+                    model=model if is_daily_model_quota else None,
+                )
+            )
+        else:
+            base_cd = float(QUOTA_COOLDOWN_LADDER_SECONDS[0])
+        jitter = random.uniform(60.0, 180.0)
 
         if is_daily_model_quota:
             db = getattr(self.token_manager, "db", None)
@@ -3431,41 +3444,19 @@ class GenerationHandler:
                         token_id, scope, model, ceiling=official_cap
                     )
                     if isinstance(pred, dict) and pred.get("active"):
-                        rem = int(
-                            pred.get("predicted_recovery_in_seconds")
-                            or pred.get("next_slot_in_seconds")
-                            or pred.get("oldest_ageout_seconds")
-                            or 0
-                        )
+                        # Only trust headroom ETA when tracked rolling usage >= ceiling;
+                        # never fall back to 1-slot oldest_ageout (causes premature 15m hammering).
+                        rem = int(pred.get("predicted_recovery_in_seconds") or 0)
                         if rem > 0:
-                            jitter = random.uniform(60.0, 180.0)
                             return max(
-                                900.0,
+                                base_cd,
                                 min(float(QUOTA_COOLDOWN_SECONDS), rem + jitter),
                             )
                 except Exception as pred_err:
                     debug_logger.log_warning(
                         f"[QUOTA_WINDOW] failed computing rolling 24h predictor for token {token_id}: {pred_err}"
                     )
-            else:
-                legacy_getter = (
-                    getattr(db, "get_chaining_window_for_token", None)
-                    if db is not None
-                    else None
-                )
-                if callable(legacy_getter):
-                    try:
-                        win = await legacy_getter(token_id, scope, model)
-                        if isinstance(win, dict) and win.get("active"):
-                            rem = int(win.get("seconds_until_reset") or 0)
-                            if rem > 0:
-                                jitter = random.uniform(120.0, 300.0)
-                                return max(900.0, min(float(QUOTA_COOLDOWN_SECONDS), rem + jitter))
-                    except Exception as win_err:
-                        debug_logger.log_warning(
-                            f"[QUOTA_WINDOW] failed computing chaining 24h window for token {token_id}: {win_err}"
-                        )
-        return float(QUOTA_COOLDOWN_SECONDS)
+        return min(float(QUOTA_COOLDOWN_SECONDS) + 180.0, base_cd + jitter)
 
     async def probe_token_quota(
         self,
@@ -3592,6 +3583,7 @@ class GenerationHandler:
                         "image",
                         seconds=cooldown_seconds,
                         model=model_key if is_daily_model_quota else None,
+                        force_update=True,
                     )
                 if hasattr(self, "_record_quota_telemetry_event"):
                     await self._record_quota_telemetry_event(

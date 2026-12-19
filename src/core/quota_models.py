@@ -355,9 +355,10 @@ def compute_rolling_24h_quota_predictor(
             recovery_sec = full_reset
     elif cd_rem > 0:
         # Actively in upstream quota cooldown even though tracked rolling units < cap:
-        # slots start aging out at oldest_ageout; keep ETA bounded by active cooldown.
+        # empirically Google Flow stays locked for hours even after single slots age out,
+        # so recovery ETA tracks the active cooldown / next scheduled probe rather than 1-slot ageout.
         next_slot_sec = oldest_ageout
-        recovery_sec = min(cd_rem, oldest_ageout) if oldest_ageout > 0 else cd_rem
+        recovery_sec = cd_rem
 
     if cap is not None:
         utilization_pct = round(min(999.0, 100.0 * used_units / cap), 1)

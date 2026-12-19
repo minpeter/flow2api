@@ -28,8 +28,11 @@ from ..core.quota_models import (
 )
 from .concurrency_manager import ConcurrencyManager
 
-# Fallback cooldown duration when neither upstream reset timestamp nor chaining window t0 is known
-QUOTA_COOLDOWN_SECONDS = 6 * 3600
+# Adaptive daily/model quota cooldown ladder (2h -> 3h -> 4h cap):
+# empirically Google Flow keeps per-model daily quota locked 3h-5h+ even as individual slots age out,
+# so 2h avoids premature 15m hammering while preventing blind 6h idle lockouts when an account recovers early.
+QUOTA_COOLDOWN_LADDER_SECONDS = (2 * 3600, 3 * 3600, 4 * 3600)
+QUOTA_COOLDOWN_SECONDS = 4 * 3600
 # Minimum interval between single-flight recovery probes once all candidates are in quota cooldown
 QUOTA_PROBE_INTERVAL_SECONDS = 3600
 # Single-flight probe lease duration (acquired before any await to prevent concurrent probe bursts)
@@ -105,6 +108,8 @@ class LoadBalancer:
         self._quota_credits: Dict[tuple[int, str], int] = {}
         # Keys explicitly marked as quota / daily model limit exhausted
         self._quota_exhausted: set[tuple[int, str]] = set()
+        # Consecutive quota exhaustion streak per (token_id, scope_key) for adaptive 2h->3h->4h backoff
+        self._quota_hit_streak: Dict[tuple[int, str], int] = {}
         # Keys marked as soft velocity throttled (USER_REQUESTS_THROTTLED)
         self._soft_throttle_keys: set[tuple[int, str]] = set()
         # Last probe monotonic timestamp per quota-exhausted key
@@ -463,6 +468,18 @@ class LoadBalancer:
             return False
         return True
 
+    def get_adaptive_quota_cooldown_seconds(
+        self,
+        token_id: int,
+        scope: str,
+        model: Optional[str] = None,
+    ) -> float:
+        """Return next adaptive quota cooldown TTL (2h -> 3h -> 4h) based on consecutive quota hits."""
+        key = self._quota_scope_key(token_id, scope, model=model)
+        streak = max(0, int(self._quota_hit_streak.get(key, 0)))
+        idx = min(streak, len(QUOTA_COOLDOWN_LADDER_SECONDS) - 1)
+        return float(QUOTA_COOLDOWN_LADDER_SECONDS[idx])
+
     def mark_quota_cooldown(
         self,
         token_id: int,
@@ -478,17 +495,23 @@ class LoadBalancer:
         now = time.monotonic()
         proposed_exp = now + float(seconds)
         existing_exp = self._quota_cooldown.get(key)
-
-        # CAS guard: if already in active quota cooldown and not forced, never extend longer from concurrent 429s
-        if (
-            not force_update
-            and existing_exp is not None
+        was_active_quota = (
+            existing_exp is not None
             and existing_exp > now
             and key in self._quota_exhausted
-        ):
+        )
+
+        # CAS guard: if already in active quota cooldown and not forced, never extend longer from concurrent 429s
+        if not force_update and was_active_quota:
             effective_exp = min(existing_exp, proposed_exp)
         else:
             effective_exp = proposed_exp
+
+        if force_update or not was_active_quota:
+            self._quota_hit_streak[key] = min(
+                len(QUOTA_COOLDOWN_LADDER_SECONDS),
+                int(self._quota_hit_streak.get(key, 0)) + 1,
+            )
 
         effective_seconds = max(1.0, effective_exp - now)
         self._quota_cooldown[key] = effective_exp
@@ -622,6 +645,7 @@ class LoadBalancer:
         for state in (
             self._quota_cooldown,
             self._quota_credits,
+            self._quota_hit_streak,
             self._risk_streak,
             self._risk_penalty_memory,
             self._quota_last_probe,

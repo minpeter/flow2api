@@ -196,6 +196,7 @@ class TestQuotaModelsAndChainingWindow(unittest.TestCase):
         self.assertAlmostEqual(at_cap["predicted_recovery_in_seconds"], 2 * 3600, delta=2)
 
         # Active upstream quota cooldown below nominal cap: never falsely resets to 0
+        # or reports 1-slot ageout (4 min) as recovery ETA while locked for hours
         cd_pred = compute_rolling_24h_quota_predictor(
             events, ceiling=10, now_ts=now, cooldown_remaining_seconds=7200
         )
@@ -203,6 +204,12 @@ class TestQuotaModelsAndChainingWindow(unittest.TestCase):
         self.assertEqual(cd_pred["window_used_units"], 5)
         self.assertEqual(cd_pred["remaining_units"], 0)
         self.assertEqual(cd_pred["predicted_recovery_in_seconds"], 7200)
+
+        cd_long = compute_rolling_24h_quota_predictor(
+            [(now - (86400 - 240), 1)], ceiling=600, now_ts=now, cooldown_remaining_seconds=14400
+        )
+        self.assertEqual(cd_long["next_slot_in_seconds"], 240)
+        self.assertEqual(cd_long["predicted_recovery_in_seconds"], 14400)
 
     def test_parse_upstream_reset_seconds(self):
         now = 1_800_000_000.0
@@ -504,6 +511,35 @@ class TestLoadBalancerResilience(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(lb._window_usage_counts[(1, "image:nano-banana-3")], 3)
         lb.record_generation_success(1, scope="image", model="gemini-3.1-flash-image-2k")
         self.assertEqual(lb._window_usage_counts[(1, "image:nano-banana-2.1")], 1)
+
+    async def test_adaptive_quota_cooldown_ladder_and_reset(self):
+        lb = self._make_lb([])
+        # 1st hit -> 2h, 2nd consecutive hit -> 3h, 3rd+ -> 4h cap
+        self.assertEqual(
+            lb.get_adaptive_quota_cooldown_seconds(1, "image", model="nano-banana-3"),
+            2 * 3600,
+        )
+        lb.mark_quota_cooldown(1, "image", seconds=2 * 3600, model="nano-banana-3")
+        # Concurrent hit while already active does NOT advance streak
+        lb.mark_quota_cooldown(1, "image", seconds=2 * 3600, model="nano-banana-3")
+        self.assertEqual(
+            lb.get_adaptive_quota_cooldown_seconds(1, "image", model="nano-banana-3"),
+            3 * 3600,
+        )
+        # Forced probe re-hit advances streak to 4h cap
+        lb.mark_quota_cooldown(
+            1, "image", seconds=3 * 3600, model="nano-banana-3", force_update=True
+        )
+        self.assertEqual(
+            lb.get_adaptive_quota_cooldown_seconds(1, "image", model="nano-banana-3"),
+            4 * 3600,
+        )
+        # Success resets streak back to 2h
+        lb.record_generation_success(1, scope="image", model="nano-banana-3")
+        self.assertEqual(
+            lb.get_adaptive_quota_cooldown_seconds(1, "image", model="nano-banana-3"),
+            2 * 3600,
+        )
 
     async def test_warmup_gate_serializes_cold_token_until_first_success(self):
         lb = self._make_lb([])
