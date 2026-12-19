@@ -1367,6 +1367,7 @@ class FlowFrontendMixin:
         project_id: Optional[str] = None,
     ) -> List[List[Any]]:
         records: List[List[Any]] = []
+        relaxed_records: List[List[Any]] = []
 
         def walk(value: Any) -> None:
             if isinstance(value, list):
@@ -1378,6 +1379,14 @@ class FlowFrontendMixin:
                 ):
                     records.append(value)
                     return
+                if (
+                    project_id is not None
+                    and len(value) >= 2
+                    and cls._is_uuid(value[0])
+                    and str(value[0]) != project_id
+                    and str(value[1] or "") == project_id
+                ):
+                    relaxed_records.append(value)
                 for item in value:
                     walk(item)
             elif isinstance(value, dict):
@@ -1385,9 +1394,10 @@ class FlowFrontendMixin:
                     walk(item)
 
         walk(payload)
+        selected = records or relaxed_records
         unique: List[List[Any]] = []
         seen = set()
-        for record in records:
+        for record in selected:
             key = str(record[0])
             if key not in seen:
                 seen.add(key)
@@ -1438,8 +1448,22 @@ class FlowFrontendMixin:
                 "frontendRpc": rpc_id,
             }
         if not operations:
+            error_code = cls._extract_frontend_rpc_error_code(payload)
+            if error_code:
+                raise RuntimeError(
+                    f"Flow frontend RPC rejected: rpc={rpc_id}, error={error_code}"
+                )
+            try:
+                preview = re.sub(
+                    r"\?[^\s\"'\]]+",
+                    "?<redacted>",
+                    json.dumps(payload, ensure_ascii=False),
+                )[:300]
+            except Exception:
+                preview = str(type(payload).__name__)
             raise RuntimeError(
-                "Flow frontend video RPC returned no generation operations"
+                f"Flow frontend video RPC returned no generation operations "
+                f"(rpc={rpc_id}, payload={preview})"
             )
         return {
             "operations": operations,

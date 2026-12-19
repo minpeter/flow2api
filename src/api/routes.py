@@ -1879,9 +1879,11 @@ def _raise_flow_image_tool_error(exc: Exception) -> None:
             "PUBLIC_ERROR_USER_QUOTA_REACHED",
             "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED",
             "PUBLIC_ERROR_DAILY_QUOTA_REACHED",
+            "PUBLIC_ERROR_UNUSUAL_ACTIVITY",
             "RESOURCE_EXHAUSTED",
             "ERROR_NO_SLOT_AVAILABLE",
             "TOO MUCH TRAFFIC",
+            "TOO_MUCH_TRAFFIC",
         )
     ):
         raise HTTPException(status_code=503, detail=msg) from exc
