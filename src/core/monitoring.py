@@ -355,6 +355,36 @@ TOKEN_VIDEO_INFLIGHT = Gauge(
     ["token_id"],
     registry=MAIN_REGISTRY,
 )
+TOKEN_MODEL_ROLLING_1H_SUCCESS = Gauge(
+    "flow2api_token_model_rolling_1h_success",
+    "Successful generations in the trailing 1 hour per token and model family.",
+    ["token_id", "model_family"],
+    registry=MAIN_REGISTRY,
+)
+TOKEN_MODEL_ROLLING_24H_SUCCESS = Gauge(
+    "flow2api_token_model_rolling_24h_success",
+    "Successful generations in the trailing 24 hours per token and model family.",
+    ["token_id", "model_family"],
+    registry=MAIN_REGISTRY,
+)
+TOKEN_MODEL_OBSERVED_24H_CEILING = Gauge(
+    "flow2api_token_model_observed_24h_ceiling",
+    "Observed median trailing-24h success count when quota exhaustion occurred.",
+    ["token_id", "model_family"],
+    registry=MAIN_REGISTRY,
+)
+TOKEN_QUOTA_EVENTS_7D = Gauge(
+    "flow2api_token_quota_events_7d",
+    "Quota/risk events recorded in the trailing 7 days per token and model family.",
+    ["token_id", "model_family", "event_type"],
+    registry=MAIN_REGISTRY,
+)
+TOKEN_MODEL_COOLDOWN_REMAINING_SECONDS = Gauge(
+    "flow2api_token_model_cooldown_remaining_seconds",
+    "Remaining cooldown seconds for a token and scope/model-family key.",
+    ["token_id", "scope_key"],
+    registry=MAIN_REGISTRY,
+)
 
 MAIN_UP.set(1.0)
 MAIN_PROCESS_START_TIME.set(_PROCESS_START_TIME)
@@ -389,7 +419,9 @@ def record_token_refresh(kind: str, result: str) -> None:
 
 
 async def update_main_runtime_metrics(
-    db: Any, concurrency_manager: Optional[Any] = None
+    db: Any,
+    concurrency_manager: Optional[Any] = None,
+    load_balancer: Optional[Any] = None,
 ) -> None:
     rows = await db.get_all_tokens_with_stats()
     now = datetime.now(timezone.utc)
@@ -535,11 +567,62 @@ async def update_main_runtime_metrics(
         REMOTE_BROWSER_TARGET_UP.set(0.0)
         REMOTE_BROWSER_TARGET_LATENCY_SECONDS.set(0.0)
 
+    TOKEN_MODEL_ROLLING_1H_SUCCESS.clear()
+    TOKEN_MODEL_ROLLING_24H_SUCCESS.clear()
+    TOKEN_MODEL_OBSERVED_24H_CEILING.clear()
+    TOKEN_QUOTA_EVENTS_7D.clear()
+    TOKEN_MODEL_COOLDOWN_REMAINING_SECONDS.clear()
+
+    active_cooldowns = (
+        load_balancer.get_active_cooldowns_snapshot()
+        if load_balancer is not None and hasattr(load_balancer, "get_active_cooldowns_snapshot")
+        else []
+    )
+    for cd in active_cooldowns:
+        TOKEN_MODEL_COOLDOWN_REMAINING_SECONDS.labels(
+            token_id=str(cd.get("token_id") or ""),
+            scope_key=str(cd.get("scope_key") or ""),
+        ).set(float(cd.get("remaining_seconds") or 0))
+
+    if hasattr(db, "get_quota_telemetry_summary"):
+        try:
+            quota_summary = await db.get_quota_telemetry_summary(
+                active_cooldowns=active_cooldowns
+            )
+            for row in quota_summary.get("per_account_models") or ():
+                tid = str(row.get("token_id") or "")
+                fam = str(row.get("model_family") or "")
+                if not tid or not fam:
+                    continue
+                TOKEN_MODEL_ROLLING_1H_SUCCESS.labels(
+                    token_id=tid, model_family=fam
+                ).set(float(row.get("last_1h_ok") or 0))
+                TOKEN_MODEL_ROLLING_24H_SUCCESS.labels(
+                    token_id=tid, model_family=fam
+                ).set(float(row.get("last_24h_ok") or 0))
+                TOKEN_QUOTA_EVENTS_7D.labels(
+                    token_id=tid, model_family=fam, event_type="quota"
+                ).set(float(row.get("quota_hits_7d") or 0))
+                TOKEN_QUOTA_EVENTS_7D.labels(
+                    token_id=tid, model_family=fam, event_type="risk"
+                ).set(float(row.get("risk_hits_7d") or 0))
+                ceiling = row.get("observed_24h_ceiling")
+                if isinstance(ceiling, dict) and ceiling.get("median") is not None:
+                    TOKEN_MODEL_OBSERVED_24H_CEILING.labels(
+                        token_id=tid, model_family=fam
+                    ).set(float(ceiling["median"]))
+        except Exception:
+            pass
+
 
 async def render_main_metrics(
-    db: Any, concurrency_manager: Optional[Any] = None
+    db: Any,
+    concurrency_manager: Optional[Any] = None,
+    load_balancer: Optional[Any] = None,
 ) -> bytes:
-    await update_main_runtime_metrics(db, concurrency_manager=concurrency_manager)
+    await update_main_runtime_metrics(
+        db, concurrency_manager=concurrency_manager, load_balancer=load_balancer
+    )
     return generate_latest(MAIN_REGISTRY)
 
 

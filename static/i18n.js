@@ -89,9 +89,21 @@
             const params = Object.create(null);
             names.forEach((name, index) => {
                 const value = match[index + 1];
-                params[name] = name === 'error' && depth < 4
-                    ? translateKnown(value, errorMessages, errorAliases, errorPatterns, depth + 1)
-                    : value;
+                if (name === 'error' && depth < 4) {
+                    params[name] = translateKnown(value, errorMessages, errorAliases, errorPatterns, depth + 1);
+                } else if (name === 'summary') {
+                    params[name] = String(value || '').split(',').map(part => {
+                        const trimmed = part.trim();
+                        const itemMatch = /^(#\d+\s+)(.+)$/.exec(trimmed);
+                        if (itemMatch) {
+                            const reason = itemMatch[2].trim();
+                            return itemMatch[1] + (catalog[locale][reason] ?? catalog['zh-CN'][reason] ?? reason);
+                        }
+                        return catalog[locale][trimmed] ?? catalog['zh-CN'][trimmed] ?? trimmed;
+                    }).join(', ');
+                } else {
+                    params[name] = value;
+                }
             });
             return translate(source, params);
         }

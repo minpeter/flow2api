@@ -218,7 +218,15 @@
     "视频生成成功但未获取到媒体地址": "视频生成成功但未获取到媒体地址",
     "Omni 模型最多支持 {0} 张参考图，当前提供了 {1} 张": "Omni 模型最多支持 {0} 张参考图，当前提供了 {1} 张",
     "多图视频模型最多支持 {0} 张参考图，当前提供了 {1} 张": "多图视频模型最多支持 {0} 张参考图，当前提供了 {1} 张",
-    "视频编辑模型最多支持 {0} 张参考图，当前提供了 {1} 张": "视频编辑模型最多支持 {0} 张参考图，当前提供了 {1} 张"
+    "视频编辑模型最多支持 {0} 张参考图，当前提供了 {1} 张": "视频编辑模型最多支持 {0} 张参考图，当前提供了 {1} 张",
+    "{error}（已尝试 {0} 个账号均失败: {summary}；没有其他可切换的账号）": "{error}（已尝试 {0} 个账号均失败: {summary}；没有其他可切换的账号）",
+    "{error}（已尝试 {0} 个账号均失败: {summary}）": "{error}（已尝试 {0} 个账号均失败: {summary}）",
+    "每日模型限额": "每日模型限额",
+    "配额耗尽": "配额耗尽",
+    "触发风控": "触发风控",
+    "代理连接异常": "代理连接异常",
+    "打码队列等待超时": "打码队列等待超时",
+    "已清除账号冷却状态": "已清除账号冷却状态"
   },
   "en": {
     "旧版本的邮箱不匹配报错直接丢弃，不再回显给前端。": "Discard legacy email-mismatch errors instead of returning them to the frontend.",
@@ -439,7 +447,15 @@
     "视频生成成功但未获取到媒体地址": "Video generation succeeded, but no media URL was returned",
     "Omni 模型最多支持 {0} 张参考图，当前提供了 {1} 张": "Omni models support at most {0} reference images, but {1} were provided",
     "多图视频模型最多支持 {0} 张参考图，当前提供了 {1} 张": "Multi-reference video models support at most {0} reference images, but {1} were provided",
-    "视频编辑模型最多支持 {0} 张参考图，当前提供了 {1} 张": "Video editing models support at most {0} reference images, but {1} were provided"
+    "视频编辑模型最多支持 {0} 张参考图，当前提供了 {1} 张": "Video editing models support at most {0} reference images, but {1} were provided",
+    "{error}（已尝试 {0} 个账号均失败: {summary}；没有其他可切换的账号）": "{error} (tried {0} accounts, all failed: {summary}; no other accounts available)",
+    "{error}（已尝试 {0} 个账号均失败: {summary}）": "{error} (tried {0} accounts, all failed: {summary})",
+    "每日模型限额": "daily model quota",
+    "配额耗尽": "quota exhausted",
+    "触发风控": "risk limited",
+    "代理连接异常": "proxy error",
+    "打码队列等待超时": "captcha queue timeout",
+    "已清除账号冷却状态": "Account cooldown cleared"
   },
   "ko": {
     "旧版本的邮箱不匹配报错直接丢弃，不再回显给前端。": "구버전의 이메일 불일치 오류는 프론트엔드로 반환하지 않고 무시합니다.",
@@ -660,6 +676,14 @@
     "视频生成成功但未获取到媒体地址": "영상 생성은 성공했으나 미디어 주소를 가져오지 못했습니다",
     "Omni 模型最多支持 {0} 张参考图，当前提供了 {1} 张": "Omni 모델은 최대 {0}장의 참고 이미지만 지원합니다 (현재 {1}장 제공됨)",
     "多图视频模型最多支持 {0} 张参考图，当前提供了 {1} 张": "다중 이미지 영상 모델은 최대 {0}장의 참고 이미지만 지원합니다 (현재 {1}장 제공됨)",
-    "视频编辑模型最多支持 {0} 张参考图，当前提供了 {1} 张": "영상 편집 모델은 최대 {0}장의 참고 이미지만 지원합니다 (현재 {1}장 제공됨)"
+    "视频编辑模型最多支持 {0} 张参考图，当前提供了 {1} 张": "영상 편집 모델은 최대 {0}장의 참고 이미지만 지원합니다 (현재 {1}장 제공됨)",
+    "{error}（已尝试 {0} 个账号均失败: {summary}；没有其他可切换的账号）": "{error} ({0}개 계정 모두 시도 실패: {summary}; 전환 가능한 다른 계정 없음)",
+    "{error}（已尝试 {0} 个账号均失败: {summary}）": "{error} ({0}개 계정 모두 시도 실패: {summary})",
+    "每日模型限额": "일일 모델 한도",
+    "配额耗尽": "할당량 소진",
+    "触发风控": "리스크 제한",
+    "代理连接异常": "프록시 연결 오류",
+    "打码队列等待超时": "캡차 대기 시간 초과",
+    "已清除账号冷却状态": "계정 쿨다운이 초기화되었습니다"
   }
 }

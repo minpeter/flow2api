@@ -2913,12 +2913,18 @@ class GenerationHandler:
                     return
 
                 is_video = generation_type == "video"
+                usage_scope = "video" if is_video else "image"
                 await self.token_manager.record_usage(token.id, is_video=is_video)
 
                 # 重置错误计数 (请求成功时递增成功计数并清空连续错误计数)
                 await self.token_manager.record_success(token.id)
-                self.load_balancer.clear_quota_cooldown(
-                    token.id, "video" if is_video else "image", model=model
+                was_quota_recovered = bool(
+                    self.load_balancer.clear_quota_cooldown(
+                        token.id, usage_scope, model=model
+                    )
+                )
+                await self._record_quota_telemetry_success(
+                    token, usage_scope, model, recovered=was_quota_recovered
                 )
                 egress_mgr = getattr(self, "egress_failover_manager", None)
                 if egress_mgr is not None and hasattr(egress_mgr, "record_generation_success"):
@@ -3024,9 +3030,11 @@ class GenerationHandler:
                 ):
                     scope = "image" if generation_type != "video" else "video"
                     if is_quota_error:
+                        err_lower = str(e or "").lower()
+                        is_per_model_daily = "per_model_daily_quota_reached" in err_lower
                         is_daily_model_quota = (
-                            "per_model_daily_quota_reached" in str(e or "").lower()
-                            or "daily_quota_reached" in str(e or "").lower()
+                            is_per_model_daily
+                            or "daily_quota_reached" in err_lower
                         )
                         credits = (
                             None
@@ -3039,11 +3047,32 @@ class GenerationHandler:
                             credits=credits,
                             model=model if is_daily_model_quota else None,
                         )
+                        event_type = (
+                            "per_model_daily_quota"
+                            if is_per_model_daily
+                            else ("daily_quota" if is_daily_model_quota else "user_quota")
+                        )
+                        await self._record_quota_telemetry_event(
+                            token,
+                            scope,
+                            model,
+                            event_type,
+                            credits=credits if credits is not None else getattr(token, "credits", None),
+                            detail=str(e)[:240],
+                        )
                         failover_reason = "每日模型限额" if is_daily_model_quota else "配额耗尽"
                         failover_notice = "当前账号配额已用尽，正在切换其他账号重试...\n"
                     else:
                         risk_failures += 1
                         self.load_balancer.mark_risk_cooldown(token.id, scope)
+                        await self._record_quota_telemetry_event(
+                            token,
+                            scope,
+                            model,
+                            "risk_cooldown",
+                            credits=getattr(token, "credits", None),
+                            detail=str(e)[:240],
+                        )
                         egress_mgr = getattr(self, "egress_failover_manager", None)
                         if egress_mgr is not None and hasattr(egress_mgr, "record_risk_rejection"):
                             try:
@@ -3214,6 +3243,77 @@ class GenerationHandler:
             return "没有可用的Token进行图片生成。所有Token都处于禁用、冷却、锁定或已过期状态。"
         else:
             return "没有可用的Token进行视频生成。所有Token都处于禁用、冷却、配额耗尽或已过期状态。"
+
+    async def _record_quota_telemetry_success(
+        self, token, scope: str, model: str, *, recovered: bool = False
+    ) -> None:
+        db = getattr(self.token_manager, "db", None)
+        if db is None:
+            return
+        try:
+            usage_fn = getattr(db, "record_quota_usage_event", None)
+            if callable(usage_fn):
+                res = usage_fn(token.id, scope, model)
+                if asyncio.iscoroutine(res):
+                    await res
+            if recovered:
+                ev_fn = getattr(db, "record_quota_event", None)
+                if callable(ev_fn):
+                    res = ev_fn(
+                        token.id,
+                        scope,
+                        model,
+                        "recovered",
+                        credits=getattr(token, "credits", None),
+                        detail="Recovered after cooldown",
+                    )
+                    if asyncio.iscoroutine(res):
+                        counts = await res
+                        debug_logger.log_info(
+                            f"[QUOTA_TELEMETRY] Token #{token.id} recovered on {model} "
+                            f"(rolling_24h={counts.get('rolling_24h')}, kst_day={counts.get('kst_day')})"
+                        )
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[QUOTA_TELEMETRY] failed to record success telemetry: {exc}"
+            )
+
+    async def _record_quota_telemetry_event(
+        self,
+        token,
+        scope: str,
+        model: str,
+        event_type: str,
+        *,
+        credits: Optional[int] = None,
+        detail: str = "",
+    ) -> None:
+        db = getattr(self.token_manager, "db", None)
+        if db is None:
+            return
+        try:
+            ev_fn = getattr(db, "record_quota_event", None)
+            if callable(ev_fn):
+                res = ev_fn(
+                    token.id,
+                    scope,
+                    model,
+                    event_type,
+                    credits=credits,
+                    detail=detail,
+                )
+                if asyncio.iscoroutine(res):
+                    counts = await res
+                    debug_logger.log_warning(
+                        f"[QUOTA_TELEMETRY] Token #{token.id} ({getattr(token, 'email', '')}) "
+                        f"hit {event_type} on {model}: rolling_24h={counts.get('rolling_24h')}, "
+                        f"rolling_1h={counts.get('rolling_1h')}, kst_day={counts.get('kst_day')}, "
+                        f"utc_day={counts.get('utc_day')}, credits={credits}"
+                    )
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[QUOTA_TELEMETRY] failed to record quota event: {exc}"
+            )
 
     @staticmethod
     def _is_quota_exhausted_error(error: Exception) -> bool:

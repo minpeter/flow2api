@@ -649,6 +649,217 @@ class ModelScopedQuotaFailFastAndStatsTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await db.close()
 
+    async def test_per_model_cooldown_groups_all_variants_of_same_upstream_family(self):
+        self.assertGreaterEqual(QUOTA_PROBE_INTERVAL_SECONDS, 3600)
+        handler, _ = _build_handler([_token(1), _token(2)], set())
+        seen_tokens = []
+
+        async def fake_image(self_handler, token, *args, generation_result=None, **kwargs):
+            seen_tokens.append(token.id)
+            raise RuntimeError(
+                "Flow frontend RPC rejected: rpc=ogiZ0b, error=PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED"
+            )
+            yield ""  # pragma: no cover
+
+        handler._handle_image_generation = fake_image.__get__(handler, GenerationHandler)
+
+        with patch("src.services.generation_handler.record_generation_result"):
+            # Exhaust both tokens using one Nano Banana 3 variant
+            chunks1 = [
+                c
+                async for c in handler.handle_generation(
+                    model="gemini-3.1-flash-image-thinking-medium-square",
+                    prompt="first",
+                    stream=False,
+                )
+            ]
+        self.assertEqual(set(seen_tokens), {1, 2})
+        self.assertEqual(json.loads(chunks1[-1])["error"]["status_code"], 503)
+
+        lb = handler.load_balancer
+        for same_family_variant in (
+            "nano-banana-3",
+            "gemini-3.1-flash-image-thinking-low-portrait",
+            "gemini-3.1-flash-image-thinking-high-four-five-2k",
+        ):
+            self.assertTrue(
+                lb._in_quota_cooldown(1, "image", credits=16730, model=same_family_variant),
+                same_family_variant,
+            )
+
+        for other_family_model in (
+            "gemini-3.1-flash-image-square",
+            "gemini-3.1-flash-lite-image-square",
+            "gemini-3.0-pro-image-landscape",
+        ):
+            self.assertFalse(
+                lb._in_quota_cooldown(1, "image", credits=16730, model=other_family_model),
+                other_family_model,
+            )
+
+        # Follow-up request with a DIFFERENT Nano Banana 3 variant must fail fast without hitting upstream!
+        seen_tokens.clear()
+        with patch("src.services.generation_handler.record_generation_result"):
+            chunks2 = [
+                c
+                async for c in handler.handle_generation(
+                    model="gemini-3.1-flash-image-thinking-low-portrait",
+                    prompt="second-variant",
+                    stream=False,
+                )
+            ]
+        self.assertEqual(seen_tokens, [])
+        err2 = json.loads(chunks2[-1])["error"]
+        self.assertEqual(err2["status_code"], 503)
+        self.assertEqual(err2["retry_after"], QUOTA_EXHAUSTED_RETRY_AFTER_SECONDS)
+
+    async def test_quota_cooldown_persists_across_load_balancer_restart(self):
+        import asyncio
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "flow_persist.db")
+            db1 = Database(db_path)
+            await db1.init_db()
+            try:
+                token_id = await db1.add_token(
+                    Token(
+                        st="st-persist",
+                        at="at-persist",
+                        email="persist@example.com",
+                        name="persist",
+                    )
+                )
+                tm1 = MagicMock()
+                tm1.db = db1
+                lb1 = LoadBalancer(tm1)
+                lb1.mark_quota_cooldown(
+                    token_id,
+                    "image",
+                    credits=None,
+                    model="gemini-3.1-flash-image-thinking-medium-square",
+                )
+                # Let scheduled SQLite upsert task complete
+                await asyncio.sleep(0.05)
+            finally:
+                await db1.close()
+
+            # Simulate process restart with fresh Database + LoadBalancer
+            db2 = Database(db_path)
+            await db2.init_db()
+            try:
+                tm2 = MagicMock()
+                tm2.db = db2
+                lb2 = LoadBalancer(tm2)
+                restored = await lb2.load_persisted_cooldowns()
+                self.assertEqual(restored, 1)
+                self.assertTrue(
+                    lb2._in_quota_cooldown(
+                        token_id,
+                        "image",
+                        credits=16730,
+                        model="gemini-3.1-flash-image-thinking-low-portrait",
+                    )
+                )
+                snapshot = lb2.get_active_cooldowns_snapshot()
+                self.assertEqual(len(snapshot), 1)
+                self.assertEqual(snapshot[0]["token_id"], token_id)
+                self.assertEqual(snapshot[0]["scope_key"], "image:nano-banana-3")
+                self.assertTrue(snapshot[0]["is_quota"])
+                self.assertGreater(snapshot[0]["remaining_seconds"], 0)
+
+                cleared = lb2.clear_quota_cooldown(
+                    token_id, "image", model="nano-banana-3"
+                )
+                self.assertTrue(cleared)
+                await asyncio.sleep(0.05)
+                remaining_rows = await db2.get_active_token_quota_cooldowns()
+                self.assertEqual(remaining_rows, [])
+            finally:
+                await db2.close()
+
+    async def test_quota_telemetry_events_summary_and_backfill(self):
+        db = Database(":memory:")
+        await db.init_db()
+        try:
+            token_id = await db.add_token(
+                Token(
+                    st="st-tel",
+                    at="at-tel",
+                    email="tel@example.com",
+                    name="tel",
+                    credits=16730,
+                )
+            )
+            # Seed request_logs to verify one-time backfill
+            async with db._connect(write=True) as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO request_logs (
+                        operation, request_body, response_body, status_code, duration,
+                        created_at, token_id
+                    ) VALUES
+                        ('generate_image', ?, '{}', 200, 5.0, datetime('now', '-30 minutes'), ?),
+                        ('generate_image', ?, '{}', 200, 5.0, datetime('now', '-2 hours'), ?),
+                        ('generate_image', ?, 'PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED', 503, 1.0, datetime('now', '-10 minutes'), ?)
+                    """,
+                    (
+                        json.dumps({"model": "gemini-3.1-flash-image-thinking-medium-square"}),
+                        token_id,
+                        json.dumps({"model": "gemini-3.1-flash-image-thinking-low-portrait"}),
+                        token_id,
+                        json.dumps({"model": "nano-banana-3"}),
+                        token_id,
+                    ),
+                )
+                await conn.commit()
+
+            backfilled = await db.backfill_quota_telemetry_from_request_logs()
+            self.assertEqual(backfilled, 2)
+            # Idempotent second run
+            self.assertEqual(await db.backfill_quota_telemetry_from_request_logs(), 0)
+
+            # Live usage + quota hit event
+            await db.record_quota_usage_event(
+                token_id, "image", "gemini-3.1-flash-image-thinking-high-portrait"
+            )
+            await db.record_quota_event(
+                token_id,
+                "image",
+                "gemini-3.1-flash-image-thinking-high-portrait",
+                "per_model_daily_quota",
+                credits=16730,
+                detail="PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED",
+            )
+
+            summary = await db.get_quota_telemetry_summary(
+                active_cooldowns=[
+                    {
+                        "token_id": token_id,
+                        "scope_key": "image:nano-banana-3",
+                        "remaining_seconds": 3600,
+                        "next_probe_seconds": 3500,
+                        "is_quota": True,
+                        "risk_streak": 0,
+                    }
+                ]
+            )
+            self.assertEqual(len(summary["per_account_models"]), 1)
+            row = summary["per_account_models"][0]
+            self.assertEqual(row["token_id"], token_id)
+            self.assertEqual(row["model_family"], "nano-banana-3")
+            self.assertEqual(row["last_1h_ok"], 2)
+            self.assertEqual(row["last_24h_ok"], 3)
+            self.assertEqual(row["observed_24h_ceiling"]["samples"], 2)
+            self.assertEqual(row["observed_24h_ceiling"]["max"], 3)
+            self.assertEqual(row["quota_hits_7d"], 2)
+            self.assertTrue(row["cooldown"]["active"])
+            self.assertEqual(row["cooldown"]["remaining_seconds"], 3600)
+            self.assertGreaterEqual(len(summary["recent_events"]), 2)
+        finally:
+            await db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

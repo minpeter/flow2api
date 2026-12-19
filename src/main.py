@@ -125,6 +125,18 @@ async def lifespan(app: FastAPI):
 
     # 启动时统一把数据库配置同步到内存，避免 personal/brower 相关运行时配置遗漏。
     await db.reload_config_to_memory()
+    try:
+        backfilled = await db.backfill_quota_telemetry_from_request_logs()
+        if backfilled:
+            print(f"Backfilled {backfilled} historical usage events for quota telemetry.")
+    except Exception as exc:
+        print(f"Warning: quota telemetry backfill failed: {exc}")
+    try:
+        restored_cooldowns = await load_balancer.load_persisted_cooldowns()
+        if restored_cooldowns:
+            print(f"Restored {restored_cooldowns} persisted quota cooldown(s).")
+    except Exception as exc:
+        print(f"Warning: failed to restore persisted quota cooldowns: {exc}")
     generation_handler.file_cache.set_timeout(config.cache_timeout)
     cache_cleanup_enabled = await generation_handler.file_cache.refresh_cleanup_task()
     captcha_config = await db.get_captcha_config()
@@ -295,6 +307,7 @@ model_catalog_sync_manager = ModelCatalogSyncManager(
 generation_handler.egress_failover_manager = egress_failover_manager
 generation_handler.model_catalog_sync = model_catalog_sync_manager
 admin.set_dependencies(token_manager, proxy_manager, db, concurrency_manager)
+admin.set_load_balancer(load_balancer)
 admin.set_egress_failover_manager(egress_failover_manager)
 admin.set_model_catalog_sync_manager(model_catalog_sync_manager)
 admin.set_generation_queue_manager(generation_queue)
@@ -416,7 +429,11 @@ async def test_page(request: Request):
 @app.get("/metrics")
 async def metrics():
     """Prometheus metrics endpoint for the main Flow2API service."""
-    payload = await render_main_metrics(db, concurrency_manager=concurrency_manager)
+    payload = await render_main_metrics(
+        db,
+        concurrency_manager=concurrency_manager,
+        load_balancer=load_balancer,
+    )
     return Response(content=payload, media_type=CONTENT_TYPE_LATEST)
 
 

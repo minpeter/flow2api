@@ -4,10 +4,11 @@ import asyncio
 import aiosqlite
 import json
 import os
+import re
 import sqlite3
 import time
 from contextlib import asynccontextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any, Tuple, Iterable
 from pathlib import Path
 from .account_tiers import (
@@ -17,6 +18,7 @@ from .account_tiers import (
     get_paygate_tier_rank,
 )
 from .config import DEFAULT_YESCAPTCHA_TASK_TYPE, normalize_yescaptcha_task_type
+from .quota_models import normalize_quota_model_family
 from .models import (
     Token,
     TokenStats,
@@ -1211,6 +1213,46 @@ class Database:
                 )
             """)
 
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS token_quota_cooldowns (
+                    token_id INTEGER NOT NULL,
+                    scope_key TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    credits INTEGER,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (token_id, scope_key)
+                )
+            """)
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS quota_usage_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    token_id INTEGER NOT NULL,
+                    scope TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    model_family TEXT NOT NULL
+                )
+            """)
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS quota_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    token_id INTEGER NOT NULL,
+                    scope TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    model_family TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    rolling_1h INTEGER NOT NULL DEFAULT 0,
+                    rolling_24h INTEGER NOT NULL DEFAULT 0,
+                    utc_day INTEGER NOT NULL DEFAULT 0,
+                    kst_day INTEGER NOT NULL DEFAULT 0,
+                    credits INTEGER,
+                    detail TEXT
+                )
+            """)
+
             # Create indexes
             await db.execute("CREATE INDEX IF NOT EXISTS idx_task_id ON tasks(task_id)")
             await db.execute(
@@ -1223,6 +1265,22 @@ class Database:
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_uploaded_image_cache_updated_at "
                 "ON uploaded_image_cache(updated_at, token_id, project_id, image_sha256)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_quota_usage_token_family_created "
+                "ON quota_usage_events(token_id, model_family, created_at DESC)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_quota_usage_created "
+                "ON quota_usage_events(created_at DESC)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_quota_events_token_family_created "
+                "ON quota_events(token_id, model_family, created_at DESC)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_quota_events_created "
+                "ON quota_events(created_at DESC)"
             )
             await db.execute("CREATE INDEX IF NOT EXISTS idx_token_st ON tokens(st)")
             await db.execute(
@@ -2011,6 +2069,522 @@ class Database:
                     (normalized_token_id, normalized_project_id, *chunk),
                 )
             await db.commit()
+
+    # Persisted quota cooldown & telemetry operations
+    async def upsert_token_quota_cooldown(
+        self,
+        token_id: int,
+        scope_key: str,
+        expires_at: float,
+        credits: Optional[int] = None,
+    ) -> None:
+        now = time.time()
+        async with self._connect(write=True) as db:
+            await db.execute(
+                """
+                INSERT INTO token_quota_cooldowns (token_id, scope_key, expires_at, credits, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(token_id, scope_key) DO UPDATE SET
+                    expires_at = excluded.expires_at,
+                    credits = excluded.credits,
+                    updated_at = excluded.updated_at
+                """,
+                (int(token_id), str(scope_key), float(expires_at), credits, now),
+            )
+            await db.commit()
+
+    async def delete_token_quota_cooldown(
+        self,
+        token_id: int,
+        scope_key: Optional[str] = None,
+        scope_prefix: Optional[str] = None,
+    ) -> None:
+        async with self._connect(write=True) as db:
+            if scope_key is not None:
+                await db.execute(
+                    "DELETE FROM token_quota_cooldowns WHERE token_id = ? AND scope_key = ?",
+                    (int(token_id), str(scope_key)),
+                )
+            elif scope_prefix is not None:
+                await db.execute(
+                    "DELETE FROM token_quota_cooldowns WHERE token_id = ? AND (scope_key = ? OR scope_key LIKE ?)",
+                    (int(token_id), str(scope_prefix), f"{scope_prefix}:%"),
+                )
+            else:
+                await db.execute(
+                    "DELETE FROM token_quota_cooldowns WHERE token_id = ?",
+                    (int(token_id),),
+                )
+            await db.commit()
+
+    async def get_active_token_quota_cooldowns(self) -> List[Dict[str, Any]]:
+        now = time.time()
+        async with self._connect(write=True) as db:
+            await db.execute(
+                "DELETE FROM token_quota_cooldowns WHERE expires_at <= ?", (now,)
+            )
+            await db.commit()
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                """
+                SELECT token_id, scope_key, expires_at, credits, updated_at
+                FROM token_quota_cooldowns
+                WHERE expires_at > ?
+                ORDER BY token_id, scope_key
+                """,
+                (now,),
+            )
+            rows = await cursor.fetchall()
+            return [dict(row) for row in rows]
+
+    @staticmethod
+    def _utc_now_str(dt: Optional[datetime] = None) -> str:
+        target = dt or datetime.now(timezone.utc)
+        if target.tzinfo is not None:
+            target = target.astimezone(timezone.utc)
+        return target.strftime("%Y-%m-%d %H:%M:%S")
+
+    @staticmethod
+    def _window_bounds(ref_utc: datetime) -> tuple[str, str, str, str]:
+        one_hour_ago = (ref_utc - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+        day_ago = (ref_utc - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+        utc_day_start = ref_utc.strftime("%Y-%m-%d 00:00:00")
+        kst_tz = timezone(timedelta(hours=9))
+        kst_day_start_utc = (
+            ref_utc.astimezone(kst_tz)
+            .replace(hour=0, minute=0, second=0, microsecond=0)
+            .astimezone(timezone.utc)
+            .strftime("%Y-%m-%d %H:%M:%S")
+        )
+        return one_hour_ago, day_ago, utc_day_start, kst_day_start_utc
+
+    async def record_quota_usage_event(
+        self,
+        token_id: int,
+        scope: str,
+        model: str,
+        *,
+        created_at: Optional[str] = None,
+    ) -> None:
+        model_str = str(model or "unknown").strip() or "unknown"
+        family = normalize_quota_model_family(model_str) or model_str
+        ts = created_at or self._utc_now_str()
+        prune_before = (datetime.now(timezone.utc) - timedelta(days=30)).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+        async with self._connect(write=True) as db:
+            await db.execute(
+                """
+                INSERT INTO quota_usage_events (created_at, token_id, scope, model, model_family)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (ts, int(token_id), str(scope), model_str, family),
+            )
+            if (int(time.time()) % 97) == 0:
+                await db.execute(
+                    "DELETE FROM quota_usage_events WHERE created_at < ?",
+                    (prune_before,),
+                )
+            await db.commit()
+
+    async def record_quota_event(
+        self,
+        token_id: int,
+        scope: str,
+        model: str,
+        event_type: str,
+        *,
+        credits: Optional[int] = None,
+        detail: str = "",
+        created_at: Optional[str] = None,
+    ) -> Dict[str, int]:
+        model_str = str(model or "unknown").strip() or "unknown"
+        family = normalize_quota_model_family(model_str) or model_str
+        ref_dt = datetime.now(timezone.utc)
+        if created_at:
+            try:
+                ref_dt = datetime.strptime(created_at[:19], "%Y-%m-%d %H:%M:%S").replace(
+                    tzinfo=timezone.utc
+                )
+            except Exception:
+                ref_dt = datetime.now(timezone.utc)
+        ts = created_at or self._utc_now_str(ref_dt)
+        one_h, one_d, utc_start, kst_start = self._window_bounds(ref_dt)
+        async with self._connect(write=True) as db:
+            cursor = await db.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN created_at >= ? AND created_at <= ? THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN created_at >= ? AND created_at <= ? THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN created_at >= ? AND created_at <= ? THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN created_at >= ? AND created_at <= ? THEN 1 ELSE 0 END), 0)
+                FROM quota_usage_events
+                WHERE token_id = ? AND model_family = ?
+                """,
+                (
+                    one_h,
+                    ts,
+                    one_d,
+                    ts,
+                    utc_start,
+                    ts,
+                    kst_start,
+                    ts,
+                    int(token_id),
+                    family,
+                ),
+            )
+            row = await cursor.fetchone()
+            r1h, r24h, utc_day, kst_day = (
+                int(row[0] or 0),
+                int(row[1] or 0),
+                int(row[2] or 0),
+                int(row[3] or 0),
+            )
+            await db.execute(
+                """
+                INSERT INTO quota_events (
+                    created_at, token_id, scope, model, model_family, event_type,
+                    rolling_1h, rolling_24h, utc_day, kst_day, credits, detail
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    int(token_id),
+                    str(scope),
+                    model_str,
+                    family,
+                    str(event_type),
+                    r1h,
+                    r24h,
+                    utc_day,
+                    kst_day,
+                    credits,
+                    str(detail or "")[:300],
+                ),
+            )
+            await db.commit()
+        return {
+            "rolling_1h": r1h,
+            "rolling_24h": r24h,
+            "utc_day": utc_day,
+            "kst_day": kst_day,
+        }
+
+    async def backfill_quota_telemetry_from_request_logs(self) -> int:
+        """One-time idempotent backfill of quota_usage_events and quota_events from request_logs."""
+        async with self._connect(write=True) as db:
+            cur = await db.execute("SELECT COUNT(*) FROM quota_usage_events")
+            existing = int((await cur.fetchone())[0] or 0)
+            if existing > 0:
+                return 0
+
+            cur = await db.execute(
+                """
+                SELECT created_at, token_id, operation, status_code, request_body, response_body
+                FROM request_logs
+                WHERE operation IN ('generate_image', 'generate_video', 'edit_video', 'extend_video')
+                ORDER BY id ASC
+                """
+            )
+            rows = await cur.fetchall()
+            if not rows:
+                return 0
+
+            usage_batch = []
+            quota_candidates = []
+            for ts, tid, op, code, req_body, resp_body in rows:
+                if not ts:
+                    continue
+                ts_norm = str(ts)[:19].replace("T", " ")
+                scope = "image" if op == "generate_image" else "video"
+                model = "unknown"
+                if req_body:
+                    try:
+                        parsed = json.loads(req_body)
+                        if isinstance(parsed, dict) and parsed.get("model"):
+                            model = str(parsed["model"])
+                    except Exception:
+                        pass
+                family = normalize_quota_model_family(model) or model
+                if code == 200 and tid is not None:
+                    usage_batch.append((ts_norm, int(tid), scope, model, family))
+                elif resp_body:
+                    resp_s = str(resp_body)
+                    if "PER_MODEL_DAILY_QUOTA_REACHED" in resp_s or "DAILY_QUOTA_REACHED" in resp_s:
+                        mentioned = [
+                            int(m)
+                            for m in re.findall(
+                                r"#(\d+)\s*(?:每日模型限额|일일 모델 한도|daily model quota)",
+                                resp_s,
+                            )
+                        ]
+                        if not mentioned and tid is not None:
+                            mentioned = [int(tid)]
+                        for m_tid in dict.fromkeys(mentioned):
+                            quota_candidates.append(
+                                (ts_norm, m_tid, scope, model, family, "per_model_daily_quota", resp_s[:240])
+                            )
+
+            if usage_batch:
+                await db.executemany(
+                    """
+                    INSERT INTO quota_usage_events (created_at, token_id, scope, model, model_family)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    usage_batch,
+                )
+
+            last_seen: Dict[tuple[int, str], datetime] = {}
+            for ts_norm, m_tid, scope, model, family, ev_type, detail in quota_candidates:
+                try:
+                    dt = datetime.strptime(ts_norm, "%Y-%m-%d %H:%M:%S").replace(
+                        tzinfo=timezone.utc
+                    )
+                except Exception:
+                    continue
+                prev = last_seen.get((m_tid, family))
+                if prev is not None and (dt - prev).total_seconds() < 600:
+                    continue
+                last_seen[(m_tid, family)] = dt
+                one_h, one_d, utc_start, kst_start = self._window_bounds(dt)
+                c = await db.execute(
+                    """
+                    SELECT
+                        COALESCE(SUM(CASE WHEN created_at >= ? AND created_at <= ? THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN created_at >= ? AND created_at <= ? THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN created_at >= ? AND created_at <= ? THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN created_at >= ? AND created_at <= ? THEN 1 ELSE 0 END), 0)
+                    FROM quota_usage_events
+                    WHERE token_id = ? AND model_family = ?
+                    """,
+                    (one_h, ts_norm, one_d, ts_norm, utc_start, ts_norm, kst_start, ts_norm, m_tid, family),
+                )
+                r1h, r24h, uday, kday = [int(x or 0) for x in (await c.fetchone())]
+                await db.execute(
+                    """
+                    INSERT INTO quota_events (
+                        created_at, token_id, scope, model, model_family, event_type,
+                        rolling_1h, rolling_24h, utc_day, kst_day, credits, detail
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                    """,
+                    (ts_norm, m_tid, scope, model, family, ev_type, r1h, r24h, uday, kday, detail),
+                )
+            await db.commit()
+            return len(usage_batch)
+
+    async def get_quota_telemetry_summary(
+        self, active_cooldowns: Optional[List[Dict[str, Any]]] = None
+    ) -> Dict[str, Any]:
+        """Compute per-account/per-model rolling usage, observed 24h ceilings, and active cooldowns."""
+        now_utc = datetime.now(timezone.utc)
+        now_str = self._utc_now_str(now_utc)
+        one_h, one_d, utc_start, kst_start = self._window_bounds(now_utc)
+        seven_d = (now_utc - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            tok_rows = await (
+                await db.execute(
+                    "SELECT id, email, user_paygate_tier, credits, is_active FROM tokens ORDER BY id"
+                )
+            ).fetchall()
+            tokens_by_id = {int(r["id"]): dict(r) for r in tok_rows}
+
+            usage_rows = await (
+                await db.execute(
+                    """
+                    SELECT
+                        token_id,
+                        scope,
+                        model_family,
+                        COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS last_1h_ok,
+                        COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS last_24h_ok,
+                        COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS today_utc_ok,
+                        COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS today_kst_ok,
+                        COUNT(*) AS total_7d_ok
+                    FROM quota_usage_events
+                    WHERE created_at >= ?
+                    GROUP BY token_id, scope, model_family
+                    """,
+                    (one_h, one_d, utc_start, kst_start, seven_d),
+                )
+            ).fetchall()
+
+            ev_rows = await (
+                await db.execute(
+                    """
+                    SELECT token_id, scope, model_family, event_type, rolling_24h, kst_day, created_at
+                    FROM quota_events
+                    WHERE created_at >= ?
+                    ORDER BY id DESC
+                    """,
+                    (seven_d,),
+                )
+            ).fetchall()
+
+            recent_rows = await (
+                await db.execute(
+                    """
+                    SELECT id, created_at, token_id, scope, model, model_family, event_type,
+                           rolling_1h, rolling_24h, utc_day, kst_day, credits, detail
+                    FROM quota_events
+                    ORDER BY id DESC
+                    LIMIT 30
+                    """
+                )
+            ).fetchall()
+
+        cooldown_by_key: Dict[tuple[int, str], Dict[str, Any]] = {}
+        for cd in active_cooldowns or ():
+            tid = int(cd["token_id"])
+            skey = str(cd["scope_key"])
+            cooldown_by_key[(tid, skey)] = cd
+
+        buckets: Dict[tuple[int, str, str], Dict[str, Any]] = {}
+        for r in usage_rows:
+            tid = int(r["token_id"])
+            scope = str(r["scope"])
+            fam = str(r["model_family"])
+            tok = tokens_by_id.get(tid, {})
+            buckets[(tid, scope, fam)] = {
+                "token_id": tid,
+                "email": tok.get("email") or f"#{tid}",
+                "tier": tok.get("user_paygate_tier") or "PAYGATE_TIER_NOT_PAID",
+                "credits": int(tok.get("credits") or 0),
+                "is_active": bool(tok.get("is_active", True)),
+                "scope": scope,
+                "model_family": fam,
+                "last_1h_ok": int(r["last_1h_ok"] or 0),
+                "last_24h_ok": int(r["last_24h_ok"] or 0),
+                "today_utc_ok": int(r["today_utc_ok"] or 0),
+                "today_kst_ok": int(r["today_kst_ok"] or 0),
+                "total_7d_ok": int(r["total_7d_ok"] or 0),
+                "quota_hits_7d": 0,
+                "risk_hits_7d": 0,
+                "recoveries_7d": 0,
+                "ceiling_samples_24h": [],
+                "last_quota_hit_at": None,
+            }
+
+        for r in ev_rows:
+            tid = int(r["token_id"])
+            scope = str(r["scope"])
+            fam = str(r["model_family"])
+            ev_type = str(r["event_type"])
+            key = (tid, scope, fam)
+            if key not in buckets:
+                tok = tokens_by_id.get(tid, {})
+                buckets[key] = {
+                    "token_id": tid,
+                    "email": tok.get("email") or f"#{tid}",
+                    "tier": tok.get("user_paygate_tier") or "PAYGATE_TIER_NOT_PAID",
+                    "credits": int(tok.get("credits") or 0),
+                    "is_active": bool(tok.get("is_active", True)),
+                    "scope": scope,
+                    "model_family": fam,
+                    "last_1h_ok": 0,
+                    "last_24h_ok": 0,
+                    "today_utc_ok": 0,
+                    "today_kst_ok": 0,
+                    "total_7d_ok": 0,
+                    "quota_hits_7d": 0,
+                    "risk_hits_7d": 0,
+                    "recoveries_7d": 0,
+                    "ceiling_samples_24h": [],
+                    "last_quota_hit_at": None,
+                }
+            b = buckets[key]
+            if ev_type in ("per_model_daily_quota", "daily_quota", "user_quota"):
+                b["quota_hits_7d"] += 1
+                if b["last_quota_hit_at"] is None:
+                    b["last_quota_hit_at"] = r["created_at"]
+                if int(r["rolling_24h"] or 0) > 0:
+                    b["ceiling_samples_24h"].append(int(r["rolling_24h"]))
+            elif ev_type == "risk_cooldown":
+                b["risk_hits_7d"] += 1
+            elif ev_type == "recovered":
+                b["recoveries_7d"] += 1
+
+        for (tid, skey), cd in cooldown_by_key.items():
+            if ":" in skey:
+                scope, fam = skey.split(":", 1)
+                key = (tid, scope, fam)
+                if key not in buckets:
+                    tok = tokens_by_id.get(tid, {})
+                    buckets[key] = {
+                        "token_id": tid,
+                        "email": tok.get("email") or f"#{tid}",
+                        "tier": tok.get("user_paygate_tier") or "PAYGATE_TIER_NOT_PAID",
+                        "credits": int(tok.get("credits") or 0),
+                        "is_active": bool(tok.get("is_active", True)),
+                        "scope": scope,
+                        "model_family": fam,
+                        "last_1h_ok": 0,
+                        "last_24h_ok": 0,
+                        "today_utc_ok": 0,
+                        "today_kst_ok": 0,
+                        "total_7d_ok": 0,
+                        "quota_hits_7d": 0,
+                        "risk_hits_7d": 0,
+                        "recoveries_7d": 0,
+                        "ceiling_samples_24h": [],
+                        "last_quota_hit_at": None,
+                    }
+
+        per_account_models = []
+        for (tid, scope, fam), b in sorted(
+            buckets.items(),
+            key=lambda item: (-item[1]["last_24h_ok"], item[0][2], item[0][0]),
+        ):
+            samples = sorted(b.pop("ceiling_samples_24h"))
+            observed_ceiling = None
+            if samples:
+                mid = len(samples) // 2
+                median = (
+                    samples[mid]
+                    if len(samples) % 2 == 1
+                    else int(round((samples[mid - 1] + samples[mid]) / 2))
+                )
+                observed_ceiling = {
+                    "min": samples[0],
+                    "median": median,
+                    "max": samples[-1],
+                    "samples": len(samples),
+                }
+            cd = cooldown_by_key.get((tid, f"{scope}:{fam}")) or cooldown_by_key.get(
+                (tid, scope)
+            )
+            b["observed_24h_ceiling"] = observed_ceiling
+            b["cooldown"] = (
+                {
+                    "active": True,
+                    "scope_key": cd["scope_key"],
+                    "type": "quota" if cd.get("is_quota") else "risk",
+                    "remaining_seconds": int(cd.get("remaining_seconds") or 0),
+                    "next_probe_seconds": int(cd.get("next_probe_seconds") or 0),
+                    "risk_streak": int(cd.get("risk_streak") or 0),
+                }
+                if cd
+                else {"active": False}
+            )
+            per_account_models.append(b)
+
+        recent_events = []
+        for r in recent_rows:
+            item = dict(r)
+            tok = tokens_by_id.get(int(item["token_id"]), {})
+            item["email"] = tok.get("email") or f"#{item['token_id']}"
+            recent_events.append(item)
+
+        return {
+            "generated_at": now_str,
+            "per_account_models": per_account_models,
+            "active_cooldowns": list(active_cooldowns or ()),
+            "recent_events": recent_events,
+        }
 
     # Token stats operations (kept for compatibility, now delegates to specific methods)
     async def increment_token_stats(self, token_id: int, stat_type: str):

@@ -12,14 +12,16 @@ from ..core.account_tiers import (
     normalize_user_paygate_tier,
     supports_model_for_tier,
 )
+from ..core.quota_models import normalize_quota_model_family
 from .concurrency_manager import ConcurrencyManager
 from ..core.logger import debug_logger
 
-# 配额耗尽 (PUBLIC_ERROR_USER_QUOTA_REACHED) 后降低该 token 优先级的最长时长；
+# 配额耗尽 (PUBLIC_ERROR_USER_QUOTA_REACHED / PER_MODEL_DAILY_QUOTA_REACHED) 后冷却时长；
 # 期间余额回升（充值/额度刷新）会提前解除
 QUOTA_COOLDOWN_SECONDS = 6 * 3600
-# 全员配额耗尽后，单个账号允许再次做一次恢复探测的最小间隔（秒），避免每次请求都浪费打码/上传
-QUOTA_PROBE_INTERVAL_SECONDS = 900
+# 全员配额耗尽后，单个账号允许再次做一次恢复探测的最小间隔（秒），
+# 调高至 60 分钟，避免反复撞每日模型限额导致额外风控/封号风险
+QUOTA_PROBE_INTERVAL_SECONDS = 3600
 # 全员配额冷却时返回给上游的建议 Retry-After（秒）
 QUOTA_EXHAUSTED_RETRY_AFTER_SECONDS = 60
 # 风控拒绝 (PUBLIC_ERROR_UNUSUAL_ACTIVITY) 后降低该 token 优先级的时长：
@@ -67,8 +69,103 @@ class LoadBalancer:
 
     @staticmethod
     def _normalize_model(model: Optional[str]) -> Optional[str]:
-        cleaned = str(model or "").strip().lower()
-        return cleaned or None
+        return normalize_quota_model_family(model)
+
+    def _get_db(self):
+        return getattr(self.token_manager, "db", None)
+
+    @staticmethod
+    def _schedule_db_task(coro) -> None:
+        if not asyncio.iscoroutine(coro):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(coro)
+
+            def _swallow_exc(done_task: asyncio.Task) -> None:
+                try:
+                    exc = done_task.exception()
+                    if exc is not None:
+                        debug_logger.log_warning(
+                            f"[LOAD_BALANCER] quota cooldown DB sync failed: {exc}"
+                        )
+                except Exception:
+                    pass
+
+            task.add_done_callback(_swallow_exc)
+        except RuntimeError:
+            coro.close()
+
+    async def load_persisted_cooldowns(self) -> int:
+        """Restore active quota cooldowns from SQLite after service restart/deploy."""
+        db = self._get_db()
+        if db is None or not hasattr(db, "get_active_token_quota_cooldowns"):
+            return 0
+        try:
+            rows = await db.get_active_token_quota_cooldowns()
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[LOAD_BALANCER] failed to load persisted quota cooldowns: {exc}"
+            )
+            return 0
+        wall_now = time.time()
+        mono_now = time.monotonic()
+        loaded = 0
+        for row in rows:
+            remaining = float(row.get("expires_at") or 0) - wall_now
+            if remaining <= 0:
+                continue
+            key = (int(row["token_id"]), str(row["scope_key"]))
+            self._quota_cooldown[key] = mono_now + remaining
+            self._quota_exhausted.add(key)
+            # Treat restored cooldown as freshly probed so restarts never trigger an immediate probe burst
+            self._quota_last_probe[key] = mono_now
+            credits = row.get("credits")
+            if credits is not None:
+                self._quota_credits[key] = int(credits)
+            loaded += 1
+        if loaded:
+            debug_logger.log_info(
+                f"[LOAD_BALANCER] Restored {loaded} persisted quota cooldown(s) from SQLite"
+            )
+        return loaded
+
+    def get_active_cooldowns_snapshot(self) -> list[dict]:
+        """Return active quota & risk cooldowns for monitoring API and Prometheus."""
+        mono_now = time.monotonic()
+        snapshot = []
+        for key, expires_at in list(self._quota_cooldown.items()):
+            remaining = expires_at - mono_now
+            if remaining <= 0:
+                self._quota_cooldown.pop(key, None)
+                self._quota_credits.pop(key, None)
+                self._quota_last_probe.pop(key, None)
+                self._quota_exhausted.discard(key)
+                continue
+            token_id, scope_key = key
+            is_quota = (
+                key in self._quota_exhausted
+                or key in self._quota_credits
+                or ":" in scope_key
+            )
+            last_probe = self._quota_last_probe.get(key)
+            next_probe = (
+                max(0.0, QUOTA_PROBE_INTERVAL_SECONDS - (mono_now - last_probe))
+                if (is_quota and last_probe is not None)
+                else 0.0
+            )
+            snapshot.append(
+                {
+                    "token_id": token_id,
+                    "scope_key": scope_key,
+                    "remaining_seconds": int(remaining),
+                    "next_probe_seconds": int(next_probe),
+                    "is_quota": is_quota,
+                    "risk_streak": int(self._risk_streak.get(key, 0)),
+                }
+            )
+        snapshot.sort(key=lambda item: (item["token_id"], item["scope_key"]))
+        return snapshot
 
     @classmethod
     def _quota_scope_key(
@@ -142,6 +239,13 @@ class LoadBalancer:
             self._quota_credits.pop(key, None)
         else:
             self._quota_credits[key] = credits
+        db = self._get_db()
+        if db is not None and hasattr(db, "upsert_token_quota_cooldown"):
+            self._schedule_db_task(
+                db.upsert_token_quota_cooldown(
+                    token_id, key[1], time.time() + seconds, credits=credits
+                )
+            )
         target_label = f"{scope}:{self._normalize_model(model)}" if self._normalize_model(model) else scope
         debug_logger.log_warning(
             f"[LOAD_BALANCER] Token {token_id} {target_label} 配额耗尽 (余额: {credits})，"
@@ -174,7 +278,7 @@ class LoadBalancer:
         token_id: int,
         scope: Optional[str] = None,
         model: Optional[str] = None,
-    ):
+    ) -> bool:
         norm_model = self._normalize_model(model)
 
         def _matches(key: tuple[int, str]) -> bool:
@@ -186,6 +290,12 @@ class LoadBalancer:
                 return key[1] == scope or key[1] == f"{scope}:{norm_model}"
             return key[1] == scope or key[1].startswith(f"{scope}:")
 
+        cleared_quota = False
+        for key in list(self._quota_exhausted):
+            if _matches(key):
+                cleared_quota = True
+                self._quota_exhausted.discard(key)
+
         for state in (
             self._quota_cooldown,
             self._quota_credits,
@@ -195,9 +305,25 @@ class LoadBalancer:
             for key in list(state):
                 if _matches(key):
                     state.pop(key, None)
-        for key in list(self._quota_exhausted):
-            if _matches(key):
-                self._quota_exhausted.discard(key)
+
+        db = self._get_db()
+        if db is not None and hasattr(db, "delete_token_quota_cooldown"):
+            if scope is None:
+                self._schedule_db_task(db.delete_token_quota_cooldown(token_id))
+            elif norm_model:
+                self._schedule_db_task(
+                    db.delete_token_quota_cooldown(token_id, scope_key=scope)
+                )
+                self._schedule_db_task(
+                    db.delete_token_quota_cooldown(
+                        token_id, scope_key=f"{scope}:{norm_model}"
+                    )
+                )
+            else:
+                self._schedule_db_task(
+                    db.delete_token_quota_cooldown(token_id, scope_prefix=scope)
+                )
+        return cleared_quota
 
     def _in_quota_cooldown(
         self,

@@ -58,6 +58,7 @@ token_manager: TokenManager = None
 proxy_manager: ProxyManager = None
 db: Database = None
 concurrency_manager: Optional[ConcurrencyManager] = None
+load_balancer: Optional[Any] = None
 captcha_runtime_prepare_tasks: Dict[str, asyncio.Task] = {}
 
 # Store active admin session tokens (in production, use Redis or database)
@@ -708,6 +709,12 @@ def set_generation_queue_manager(mgr):
 def set_alert_notifier(notifier):
     global alert_notifier
     alert_notifier = notifier or default_alert_notifier
+
+
+def set_load_balancer(lb: Any):
+    """Set load balancer instance for quota telemetry & cooldown management."""
+    global load_balancer
+    load_balancer = lb
 
 
 def set_dependencies(
@@ -1788,6 +1795,32 @@ async def health_check():
 async def get_stats(token: str = Depends(verify_admin_token)):
     """Get statistics for dashboard"""
     return await db.get_dashboard_stats()
+
+
+@router.get("/api/stats/quota")
+async def get_quota_stats(token: str = Depends(verify_admin_token)):
+    """Get per-account, per-model-family rolling usage, observed 24h ceilings, and active cooldowns."""
+    active_cooldowns = (
+        load_balancer.get_active_cooldowns_snapshot()
+        if load_balancer is not None and hasattr(load_balancer, "get_active_cooldowns_snapshot")
+        else []
+    )
+    return await db.get_quota_telemetry_summary(active_cooldowns=active_cooldowns)
+
+
+@router.post("/api/tokens/{token_id}/clear-cooldown")
+async def clear_token_cooldown(
+    token_id: int,
+    scope: Optional[str] = None,
+    model: Optional[str] = None,
+    token: str = Depends(verify_admin_token),
+):
+    """Manually clear active quota/risk cooldown for a token (optionally scoped to a model family)."""
+    if load_balancer is not None and hasattr(load_balancer, "clear_quota_cooldown"):
+        load_balancer.clear_quota_cooldown(token_id, scope=scope, model=model)
+    elif db is not None and hasattr(db, "delete_token_quota_cooldown"):
+        await db.delete_token_quota_cooldown(token_id)
+    return {"success": True, "message": "已清除账号冷却状态"}
 
 
 @router.get("/api/logs")

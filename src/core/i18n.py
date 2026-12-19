@@ -66,6 +66,20 @@ def _translate_message_cached(message: str, language: str) -> str:
     return _translate_message_impl(message, language, _depth=0)
 
 
+def _translate_failover_summary(summary: str, language: str) -> str:
+    catalog = _catalog()[language]
+    parts = []
+    for item in summary.split(","):
+        stripped = item.strip()
+        match = re.match(r"^(#\d+\s+)(.+)$", stripped)
+        if match:
+            prefix, reason = match.group(1), match.group(2).strip()
+            parts.append(prefix + catalog.get(reason, reason))
+        else:
+            parts.append(catalog.get(stripped, stripped))
+    return ", ".join(parts)
+
+
 def _translate_message_impl(
     message: str, language: str = "zh-CN", *, _depth: int = 0
 ) -> str:
@@ -81,6 +95,10 @@ def _translate_message_impl(
             if "error" in params and _depth < 4:
                 params["error"] = _translate_message_impl(
                     params["error"], language, _depth=_depth + 1
+                )
+            if "summary" in params:
+                params["summary"] = _translate_failover_summary(
+                    params["summary"], language
                 )
             return re.sub(
                 r"\{(\w+)\}",

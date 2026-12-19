@@ -155,6 +155,46 @@ def test_translation_preserves_interpolated_values_and_unknown_diagnostics():
     )
 
 
+def test_failover_summary_error_translates_cleanly_in_ko_and_en():
+    raw_no_more = (
+        "生成失败: Flow frontend RPC rejected: rpc=ogiZ0b, "
+        "error=PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED"
+        "（已尝试 3 个账号均失败: #1 每日模型限额, #2 触发风控, #3 配额耗尽；没有其他可切换的账号）"
+    )
+    ko = translate_message(raw_no_more, "ko")
+    en = translate_message(raw_no_more, "en")
+
+    assert not re.search(r"[\u4e00-\u9fff]", ko), ko
+    assert not re.search(r"[\u4e00-\u9fff]", en), en
+    assert "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED" in ko
+    assert "#1 일일 모델 한도" in ko
+    assert "#2 리스크 제한" in ko
+    assert "#3 할당량 소진" in ko
+    assert "전환 가능한 다른 계정 없음" in ko
+
+    assert "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED" in en
+    assert "#1 daily model quota" in en
+    assert "#2 risk limited" in en
+    assert "#3 quota exhausted" in en
+    assert "no other accounts available" in en
+
+    raw_max_limit = (
+        "生成失败: Flow frontend RPC rejected: rpc=ogiZ0b, error=PUBLIC_ERROR_UNUSUAL_ACTIVITY"
+        "（已尝试 2 个账号均失败: #1 代理连接异常, #2 打码队列等待超时）"
+    )
+    ko_max = translate_message(raw_max_limit, "ko")
+    en_max = translate_message(raw_max_limit, "en")
+    assert not re.search(r"[\u4e00-\u9fff]", ko_max), ko_max
+    assert not re.search(r"[\u4e00-\u9fff]", en_max), en_max
+    assert "#1 프록시 연결 오류" in ko_max
+    assert "#2 캡차 대기 시간 초과" in ko_max
+    assert "#1 proxy error" in en_max
+    assert "#2 captcha queue timeout" in en_max
+
+    assert translate_message("已清除账号冷却状态", "ko") == "계정 쿨다운이 초기화되었습니다"
+    assert translate_message("已清除账号冷却状态", "en") == "Account cooldown cleared"
+
+
 def test_nested_errors_translate_without_changing_other_parameters():
     diagnostic = "Flow frontend RPC rejected: rpc=as29s, code=[5]"
     source = "生成失败: 视频生成成功但获取媒体地址失败: " + diagnostic
