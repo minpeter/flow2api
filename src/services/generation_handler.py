@@ -1489,6 +1489,27 @@ def _apply_current_flow_model_catalog():
             "allow_tier_upgrade": False,
         }
 
+    def edit(
+        model_key: str,
+        aspect_ratio: str,
+        *,
+        resolution: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        entry: Dict[str, Any] = {
+            "type": "video",
+            "video_type": "edit",
+            "model_key": model_key,
+            "aspect_ratio": aspect_ratio,
+            "supports_images": True,
+            "min_images": 0,
+            "max_images": 3,
+            "use_v2_model_config": True,
+            "allow_tier_upgrade": False,
+        }
+        if resolution:
+            entry["resolution"] = resolution
+        return entry
+
     # Veo 3.1 Lite. 实测 2026-09：Pro 账号对 lite 全系（含 *_low_priority 变体）
     # 均返回 MODEL_ACCESS_DENIED，veo 系需更高级别订阅；key 保持上游默认值。
     for seconds, key in (
@@ -1672,6 +1693,22 @@ def _apply_current_flow_model_catalog():
                     f"Omni 1.2 Flash Extend · {seconds}s · {orientation}{label}",
                 )
 
+        # Omni 1.2 Flash V2V / Video Edit (jIps6, macaron_cookie_edit[_360p])
+        register(
+            f"omni-1.2-flash-edit-{orientation}",
+            edit("macaron_cookie_edit", ratio),
+            f"Omni 1.2 Flash Edit · {orientation}",
+        )
+        register(
+            f"omni-1.2-flash-edit-{orientation}-360p",
+            edit(
+                "macaron_cookie_edit_360p",
+                ratio,
+                resolution="VIDEO_RESOLUTION_360P",
+            ),
+            f"Omni 1.2 Flash Edit · {orientation} · 360p",
+        )
+
     register(
         "omni-1.2-flash",
         {
@@ -1694,6 +1731,22 @@ def _apply_current_flow_model_catalog():
         "omni-1.2-flash-extend",
         extend("macaron_cookie_extend_8s", landscape),
         "Omni 1.2 Flash Extend",
+        listed=True,
+    )
+    register(
+        "omni-1.2-flash-edit",
+        edit("macaron_cookie_edit", landscape),
+        "Omni 1.2 Flash Edit",
+        listed=True,
+    )
+    register(
+        "gemini-tts",
+        {
+            "type": "audio",
+            "model_key": "gemini_v4s_tts_flow",
+            "supports_images": False,
+        },
+        "Gemini TTS (Flow Speech Synthesis · /v1/audio/speech)",
         listed=True,
     )
     register(
@@ -2061,6 +2114,117 @@ class GenerationHandler:
             "video_info": video_info,
         }
 
+    async def poll_video_operation_result(
+        self,
+        token,
+        project_id: str,
+        submission: Dict[str, Any],
+        *,
+        upsample: bool = False,
+    ) -> Dict[str, Any]:
+        """Poll a submitted Flow video RPC (upsample/edit/etc.) to completion and record origin."""
+        direct_video_url = str((submission or {}).get("video_url") or "").strip()
+        if (submission or {}).get("direct_media") and direct_video_url:
+            direct_media_id = (
+                str(submission.get("media_id") or "").strip()
+                or str(submission.get("mediaGenerationId") or "").strip()
+                or self._extract_video_media_id_from_url(direct_video_url)
+            )
+            if direct_media_id:
+                await self._record_video_media_origin(
+                    direct_media_id,
+                    getattr(token, "id", None),
+                    project_id,
+                )
+            return {
+                "media_id": direct_media_id,
+                "video_url": direct_video_url,
+                "aspect_ratio": submission.get("aspectRatio"),
+            }
+
+        operations = (submission or {}).get("operations") or []
+        if not operations:
+            raise RuntimeError("Flow video RPC returned no generation operations")
+
+        poll_interval = max(0.1, float(config.poll_interval))
+        max_attempts = _video_poll_attempt_budget(
+            config.video_timeout,
+            poll_interval,
+            upsample=upsample,
+        )
+        poll_deadline = time.monotonic() + (max_attempts * poll_interval)
+        consecutive_poll_errors = 0
+        last_poll_error: Optional[Exception] = None
+        max_consecutive_poll_errors = 3
+
+        for _ in range(max_attempts):
+            remaining = poll_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(poll_interval, remaining))
+            remaining = poll_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+
+            try:
+                status_payload = await asyncio.wait_for(
+                    self.flow_client.check_video_status(
+                        token.at,
+                        operations,
+                        token_id=getattr(token, "id", None),
+                        google_cookies=getattr(token, "google_cookies", None),
+                    ),
+                    timeout=remaining,
+                )
+                consecutive_poll_errors = 0
+                last_poll_error = None
+            except asyncio.TimeoutError:
+                break
+            except Exception as poll_err:
+                consecutive_poll_errors += 1
+                last_poll_error = poll_err
+                if consecutive_poll_errors >= max_consecutive_poll_errors:
+                    raise poll_err
+                continue
+
+            checked_operations = (status_payload or {}).get("operations") or []
+            if not checked_operations:
+                continue
+
+            operation = checked_operations[0]
+            status = str(operation.get("status") or "")
+            if status == "MEDIA_GENERATION_STATUS_SUCCESSFUL":
+                resolved_video = await self._resolve_video_asset(token, operation)
+                video_url = str(resolved_video.get("video_url") or "").strip()
+                video_media_id = str(resolved_video.get("video_media_id") or "").strip()
+                if not video_url:
+                    raise RuntimeError("Flow video operation completed without video URL")
+                if video_media_id:
+                    await self._record_video_media_origin(
+                        video_media_id,
+                        getattr(token, "id", None),
+                        project_id,
+                    )
+                return {
+                    "media_id": video_media_id,
+                    "video_url": video_url,
+                    "aspect_ratio": resolved_video.get("aspect_ratio"),
+                    "media_name": resolved_video.get("media_name"),
+                }
+
+            if status == "MEDIA_GENERATION_STATUS_FAILED":
+                op_error = (operation.get("operation") or {}).get("error") or {}
+                error_code = str(op_error.get("code") or "").strip()
+                error_message = str(op_error.get("message") or "").strip()
+                detail = error_message or error_code or "Flow video generation failed"
+                if error_code and error_code not in detail:
+                    detail = f"{detail} ({error_code})"
+                raise RuntimeError(detail)
+
+        if last_poll_error is not None:
+            raise last_poll_error
+        raise TimeoutError(f"Flow video operation timed out after {int(config.video_timeout)}s")
+
     def _normalize_error_message(self, error_message: Any, max_length: int = 1000) -> str:
         """归一化错误文本，避免写入超长内容。"""
         text = str(error_message or "").strip() or "未知错误"
@@ -2190,11 +2354,23 @@ class GenerationHandler:
             return
 
         generation_type = model_config["type"]
+        if generation_type == "audio":
+            error_msg = (
+                f"Model '{model}' is an audio TTS model. "
+                "Use POST /v1/audio/speech instead."
+            )
+            record_generation_result("audio", "invalid", time.time() - start_time)
+            yield self._create_error_response(error_msg, status_code=400)
+            return
         video_type_for_op = model_config.get("video_type", "")
         request_operation = (
-            "extend_video"
-            if video_type_for_op == "extend"
-            else f"generate_{generation_type}"
+            "edit_video"
+            if video_type_for_op == "edit"
+            else (
+                "extend_video"
+                if video_type_for_op == "extend"
+                else f"generate_{generation_type}"
+            )
         )
         prompt_for_log = (
             prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
@@ -2396,7 +2572,7 @@ class GenerationHandler:
         if (
             generation_type == "video"
             and video_media_id
-            and model_config.get("video_type") == "extend"
+            and model_config.get("video_type") in {"extend", "edit"}
         ):
             extend_origin = await self._get_video_media_origin(video_media_id)
         image_sha256s: Optional[set[str]] = None
@@ -4227,6 +4403,30 @@ class GenerationHandler:
                     yield self._create_error_response(error_msg, status_code=400)
                     return
 
+            # Edit (V2V): 需要源视频 mediaId，支持 0-3 张可选参考图
+            elif video_type == "edit":
+                if not video_media_id:
+                    error_msg = (
+                        "视频编辑需要提供源视频的 mediaGenerationId，"
+                        "请在 image_url 中传入 extend://VIDEO_MEDIA_ID 或调用 POST /v1/flow/videos/edit"
+                    )
+                    if stream:
+                        yield self._create_stream_chunk(f"{error_msg}\n")
+                    self._mark_generation_failed(
+                        generation_result, error_msg, count_token_error=False
+                    )
+                    yield self._create_error_response(error_msg, status_code=400)
+                    return
+                if max_images is not None and image_count > max_images:
+                    error_msg = f"视频编辑模型最多支持 {max_images} 张参考图，当前提供了 {image_count} 张"
+                    if stream:
+                        yield self._create_stream_chunk(f"{error_msg}\n")
+                    self._mark_generation_failed(
+                        generation_result, error_msg, count_token_error=False
+                    )
+                    yield self._create_error_response(error_msg, status_code=400)
+                    return
+
             # ========== 上传图片 ==========
             start_media_id = None
             end_media_id = None
@@ -4290,8 +4490,8 @@ class GenerationHandler:
                         f"[R2V] 上传了 {len(reference_images)} 张参考图片"
                     )
 
-                # Omni R2V: 参考图上传到 project，随后走当前参考图视频 RPC
-                elif video_type == "omni" and images:
+                # Omni R2V / Edit: 参考图上传到 project，随后走当前参考图/编辑视频 RPC
+                elif video_type in {"omni", "edit"} and images:
                     uploaded_video_images = list(images)
                     media_ids, hits, _ = await self._upload_images_parallel(
                         token=token,
@@ -4308,7 +4508,7 @@ class GenerationHandler:
                         for media_id in media_ids
                     ]
                     debug_logger.log_info(
-                        f"[VIDEO OMNI-R2V] 上传了 {len(reference_images)} 张参考图片"
+                        f"[VIDEO {video_type.upper()}] 上传了 {len(reference_images)} 张参考图片"
                     )
                 return hits
 
@@ -4324,6 +4524,10 @@ class GenerationHandler:
             elif video_type == "omni" and images and stream:
                 yield self._create_stream_chunk(
                     f"上传 {image_count} 张 Omni 参考图片...\n"
+                )
+            elif video_type == "edit" and images and stream:
+                yield self._create_stream_chunk(
+                    f"上传 {image_count} 张视频编辑参考图片...\n"
                 )
 
             video_upload_cache_hits = await _prepare_video_uploads(bypass_cache=False)
@@ -4398,16 +4602,39 @@ class GenerationHandler:
                         token_video_concurrency=token.video_concurrency,
                         google_cookies=getattr(token, "google_cookies", None),
                     )
+                if video_type == "edit":
+                    return await self.flow_client.generate_video_edit(
+                        at=token.at,
+                        project_id=project_id,
+                        prompt=prompt,
+                        model_key=model_config["model_key"],
+                        aspect_ratio=model_config["aspect_ratio"],
+                        video_media_id=video_media_id,
+                        reference_media_ids=(
+                            [item["mediaId"] for item in reference_images]
+                            if reference_images
+                            else None
+                        ),
+                        resolution=model_config.get("resolution"),
+                        token_id=token.id,
+                        token_video_concurrency=token.video_concurrency,
+                        google_cookies=getattr(token, "google_cookies", None),
+                    )
                 return None
 
-            # I2V / R2V / Omni (with images)
+            # I2V / R2V / Omni (with images) / Edit (V2V)
             if (
                 (video_type == "i2v" and start_media_id)
                 or (video_type == "r2v" and reference_images)
                 or (video_type == "omni" and reference_images)
+                or video_type == "edit"
             ):
                 if video_type == "omni" and reference_images and stream:
                     yield self._create_stream_chunk("提交 Omni 参考图视频任务...\n")
+                elif video_type == "edit" and stream:
+                    yield self._create_stream_chunk(
+                        f"视频编辑任务提交中，源视频: {video_media_id[:8]}...\n"
+                    )
                 try:
                     result = await _submit_video_with_images()
                 except Exception as video_err:

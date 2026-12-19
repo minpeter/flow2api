@@ -5,15 +5,24 @@ batchexecute.  This mixin overrides every runtime path that previously called
 the retired Labs tRPC and AI Sandbox REST endpoints.
 """
 
+import asyncio
 import base64
 import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional
+from urllib.parse import quote
+
+from curl_cffi import CurlInfo, CurlOpt
+from curl_cffi.requests import AsyncSession
 
 from ..core.logger import debug_logger
-from .browser_cookie_utils import validate_flow_cookie_storage
+from .browser_cookie_utils import (
+    serialize_cookie_header_for_url,
+    validate_flow_cookie_storage,
+)
+from .flow_cookies import FlowCookieJar
 
 # 视频提交被 PUBLIC_ERROR_UNUSUAL_ACTIVITY 拒绝时，同账号最多再重试的次数；
 # 之后交给上层切换账号（同账号同 IP 立刻重试大概率仍被风控）。
@@ -260,6 +269,7 @@ class CurrentFlowClientMixin:
             ),
         )
         media_url = self._find_media_url(payload)
+        audio_url = self._extract_frontend_audio_url(payload)
         project_id = (
             str(payload[1] or "")
             if isinstance(payload, list) and len(payload) > 1
@@ -273,6 +283,11 @@ class CurrentFlowClientMixin:
                 "generatedVideo": {"fifeUrl": media_url},
             },
             "image": {"generatedImage": {"fifeUrl": media_url}},
+            "audio": {
+                "fifeUrl": audio_url,
+                "generatedAudio": {"fifeUrl": audio_url},
+            },
+            "raw": payload,
             "frontendRpc": "as29s",
         }
 
@@ -976,6 +991,416 @@ class CurrentFlowClientMixin:
             google_cookies=google_cookies,
         )
 
+    async def _resolve_current_proxy_url(self) -> Optional[str]:
+        proxy_url = None
+        if getattr(self, "proxy_manager", None):
+            if hasattr(self.proxy_manager, "get_request_proxy_url"):
+                proxy_url = await self.proxy_manager.get_request_proxy_url()
+            else:
+                proxy_url = await self.proxy_manager.get_proxy_url()
+        fingerprint = (
+            self.get_request_fingerprint()
+            if hasattr(self, "get_request_fingerprint")
+            else None
+        ) or {}
+        if isinstance(fingerprint, dict) and "proxy_url" in fingerprint:
+            proxy_url = str(fingerprint.get("proxy_url") or "").strip() or None
+        return proxy_url
+
+    @staticmethod
+    def _detect_audio_format(
+        audio_bytes: bytes,
+        header_content_type: str = "",
+    ) -> tuple[str, str]:
+        if (
+            len(audio_bytes) >= 12
+            and audio_bytes[:4] == b"RIFF"
+            and audio_bytes[8:12] == b"WAVE"
+        ):
+            return "wav", "audio/wav"
+        if audio_bytes.startswith(b"ID3") or (
+            len(audio_bytes) >= 2
+            and audio_bytes[0] == 0xFF
+            and (audio_bytes[1] & 0xE0) == 0xE0
+        ):
+            return "mp3", "audio/mpeg"
+        if audio_bytes.startswith(b"OggS"):
+            return "ogg", "audio/ogg"
+        if audio_bytes.startswith(b"fLaC"):
+            return "flac", "audio/flac"
+
+        content_type = str(header_content_type or "").split(";")[0].strip().lower()
+        if content_type.startswith("audio/"):
+            fmt_map = {
+                "audio/wav": "wav",
+                "audio/x-wav": "wav",
+                "audio/wave": "wav",
+                "audio/mpeg": "mp3",
+                "audio/mp3": "mp3",
+                "audio/ogg": "ogg",
+                "audio/opus": "opus",
+                "audio/flac": "flac",
+                "audio/aac": "aac",
+                "audio/mp4": "m4a",
+            }
+            return fmt_map.get(content_type, "wav"), content_type
+        return "wav", "audio/wav"
+
+    async def _download_flow_media_bytes(
+        self,
+        url: str,
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+        project_id: Optional[str] = None,
+        timeout: int = 90,
+    ) -> tuple[bytes, str]:
+        proxy_url = await self._resolve_current_proxy_url()
+        cookie_storage = await self._resolve_flow_frontend_cookie_storage(
+            google_cookies=google_cookies,
+            token_id=token_id,
+        )
+        effective_storage = _safe_updated_flow_cookies(self, cookie_storage)
+        cookie_header = (
+            serialize_cookie_header_for_url(effective_storage, url)
+            if effective_storage
+            else ""
+        )
+        headers: Dict[str, str] = {
+            "Accept": "audio/*,*/*;q=0.8",
+            "Referer": (
+                self._build_flow_frontend_project_page_url(project_id)
+                if project_id
+                else "https://flow.google.com/"
+            ),
+            "User-Agent": self._get_effective_request_user_agent(),
+        }
+        if cookie_header:
+            headers["Cookie"] = cookie_header
+
+        impersonate = (
+            self._resolve_runtime_impersonate()
+            if hasattr(self, "_resolve_runtime_impersonate")
+            else "chrome"
+        )
+        async with AsyncSession(trust_env=False) as session:
+            response = await session.get(
+                url,
+                headers=headers,
+                proxy=proxy_url,
+                timeout=max(10, int(timeout or 90)),
+                impersonate=impersonate,
+            )
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"Flow media download failed: HTTP {response.status_code}"
+            )
+        content_type = str(response.headers.get("content-type") or "").strip()
+        return bytes(response.content or b""), content_type
+
+    async def generate_audio(
+        self,
+        at: str,
+        project_id: str,
+        text: str,
+        *,
+        voice: str = "Kore",
+        style_prompt: str = "",
+        model_key: str = "gemini_v4s_tts_flow",
+        speaker_name: Optional[str] = None,
+        token_id: Optional[int] = None,
+        google_cookies: Optional[str] = None,
+        timeout: int = 90,
+    ) -> Dict[str, Any]:
+        """Generate speech audio via Flow no0P6 (gemini_v4s_tts_flow) + as29s."""
+        normalized_text = str(text or "").strip()
+        if not normalized_text:
+            raise ValueError("Audio generation text cannot be empty")
+        await self._frontend_cookie(google_cookies, token_id)
+        max_retries = max(1, int(self._get_runtime_config().flow_max_retries or 1))
+        resolved_voice = self._normalize_frontend_tts_voice(voice)
+        resolved_model_key = str(model_key or "gemini_v4s_tts_flow").strip() or "gemini_v4s_tts_flow"
+        last_error: Optional[Exception] = None
+
+        for retry_attempt in range(max_retries):
+            browser_id = None
+            submission_accepted = False
+            try:
+                token, browser_id = await self._get_recaptcha_token(
+                    project_id,
+                    action="AUDIO_GENERATION",
+                    token_id=token_id,
+                    website_url=self._build_flow_frontend_project_page_url(project_id),
+                )
+                if not token:
+                    raise RuntimeError(
+                        "Failed to obtain reCAPTCHA token for audio generation"
+                    )
+                argument = self._build_frontend_audio_generation_argument(
+                    project_id=project_id,
+                    text=normalized_text,
+                    recaptcha_token=token,
+                    voice=resolved_voice,
+                    model_key=resolved_model_key,
+                    style_prompt=style_prompt,
+                    speaker_name=speaker_name,
+                )
+                payload = await self._current_rpc(
+                    rpc_id="no0P6",
+                    argument=argument,
+                    google_cookies=google_cookies,
+                    token_id=token_id,
+                    project_id=project_id,
+                    timeout=max(int(timeout or 90), 30),
+                )
+                submission_accepted = True
+                media_id = self._extract_frontend_audio_media_id(
+                    payload, excluded={project_id}
+                )
+                audio_url = self._extract_frontend_audio_url(payload)
+                used_as29s = False
+                if not audio_url:
+                    if not media_id:
+                        raise RuntimeError(
+                            "Flow frontend audio RPC returned no mediaId or audio URL"
+                        )
+                    media_payload = await self.get_media(
+                        at or self.FRONTEND_ACCESS_TOKEN,
+                        media_id,
+                        google_cookies=google_cookies,
+                        token_id=token_id,
+                        project_id=project_id,
+                    )
+                    audio_url = self._extract_frontend_audio_url(media_payload)
+                    used_as29s = True
+                if not audio_url:
+                    raise RuntimeError(
+                        "Flow frontend audio RPC returned no downloadable audio URL"
+                    )
+                audio_bytes, header_ct = await self._download_flow_media_bytes(
+                    audio_url,
+                    google_cookies=google_cookies,
+                    token_id=token_id,
+                    project_id=project_id,
+                    timeout=timeout,
+                )
+                if not audio_bytes:
+                    raise RuntimeError("Flow audio download returned empty body")
+                detected_fmt, content_type = self._detect_audio_format(
+                    audio_bytes, header_ct
+                )
+                return {
+                    "audio_bytes": audio_bytes,
+                    "content_type": content_type,
+                    "format": detected_fmt,
+                    "media_id": media_id or "",
+                    "audio_url": audio_url,
+                    "voice": resolved_voice,
+                    "model_key": resolved_model_key,
+                    "frontendRpc": "no0P6+as29s" if used_as29s else "no0P6",
+                }
+            except Exception as error:
+                last_error = error
+                if (
+                    submission_accepted
+                    or bool(getattr(error, "outcome_unknown", False))
+                    or bool(getattr(error, "submission_uncertain", False))
+                ):
+                    raise
+                retry_handler = getattr(
+                    self, "_handle_retryable_generation_error", None
+                )
+                if retry_handler is not None:
+                    should_retry = await retry_handler(
+                        error,
+                        retry_attempt,
+                        max_retries,
+                        browser_id,
+                        project_id,
+                        "Flow audio generation",
+                    )
+                    if not should_retry:
+                        raise
+                if retry_attempt >= max_retries - 1:
+                    raise
+            finally:
+                if isinstance(browser_id, str) and ":lease-" in browser_id:
+                    await self._notify_browser_captcha_request_finished(
+                        browser_id,
+                        success=submission_accepted,
+                    )
+                else:
+                    await self._notify_browser_captcha_request_finished(browser_id)
+        raise last_error or RuntimeError("Flow frontend audio generation failed")
+
+    async def upload_video(
+        self,
+        at: str,
+        video_bytes: bytes,
+        *,
+        project_id: str,
+        filename: str = "input.mp4",
+        mime_type: str = "video/mp4",
+        trim_start_ms: Optional[int] = None,
+        trim_end_ms: Optional[int] = None,
+        token_id: Optional[int] = None,
+        google_cookies: Optional[str] = None,
+        timeout: int = 180,
+    ) -> str:
+        """Upload a source video clip via Flow's 2-step Scotty resumable upload protocol."""
+        normalized_project_id = str(project_id or "").strip()
+        if not normalized_project_id:
+            raise ValueError("Flow frontend video upload requires project_id")
+        if not video_bytes:
+            raise ValueError("Flow frontend video upload requires non-empty video_bytes")
+
+        cookie_storage = await self._resolve_flow_frontend_cookie_storage(
+            google_cookies=google_cookies,
+            token_id=token_id,
+        )
+        page_url = self._build_flow_frontend_project_page_url(normalized_project_id)
+        bootstrap_cookie_header = serialize_cookie_header_for_url(
+            cookie_storage, page_url
+        )
+        if not bootstrap_cookie_header:
+            raise RuntimeError(
+                "Flow frontend video upload requires Google session cookies"
+            )
+
+        cookie_jar = FlowCookieJar(_safe_updated_flow_cookies(self, cookie_storage))
+        bootstrap_text = await self._load_flow_frontend_bootstrap(
+            page_url,
+            bootstrap_cookie_header,
+            timeout=max(30, min(int(timeout or 180), 60)),
+            cookie_jar=cookie_jar,
+        )
+        self._remember_flow_cookies(cookie_storage, cookie_jar)
+        at_token = self._extract_stream_chat_at_token(bootstrap_text) or ""
+        if not at_token:
+            raise RuntimeError(
+                "Flow frontend bootstrap XSRF token is unavailable for video upload"
+            )
+
+        proxy_url = await self._resolve_current_proxy_url()
+        fingerprint = (
+            self.get_request_fingerprint()
+            if hasattr(self, "get_request_fingerprint")
+            else None
+        ) or {}
+        if isinstance(cookie_jar, FlowCookieJar):
+            cookie_jar.add_runtime_cookies(fingerprint.get("session_cookies"), page_url)
+
+        resolved_mime = str(mime_type or "video/mp4").strip() or "video/mp4"
+        resolved_filename = str(filename or "input.mp4").strip() or "input.mp4"
+        start_url = (
+            "https://flow.google.com/upload/v1/flow/upload/video/"
+            f"{quote(normalized_project_id, safe='')}"
+        )
+        start_headers: Dict[str, str] = {
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": str(len(video_bytes)),
+            "X-Goog-Upload-Header-Content-Type": resolved_mime,
+            "X-Framework-Xsrf-Token": at_token,
+            "Slug": quote(resolved_filename),
+            "Origin": "https://flow.google.com",
+            "Referer": page_url,
+            "User-Agent": self._get_effective_request_user_agent(),
+        }
+        if trim_start_ms is not None:
+            start_headers["x-trim-start"] = str(int(trim_start_ms))
+        if trim_end_ms is not None:
+            start_headers["x-trim-end"] = str(int(trim_end_ms))
+
+        impersonate = (
+            self._resolve_runtime_impersonate()
+            if hasattr(self, "_resolve_runtime_impersonate")
+            else "chrome"
+        )
+        session_kwargs: Dict[str, Any] = {
+            "trust_env": False,
+            "cookies": cookie_jar,
+            "curl_infos": [CurlInfo.COOKIELIST],
+        }
+        async with AsyncSession(**session_kwargs) as session:
+            extra_start = (
+                cookie_jar.extra_cookie_header(start_url)
+                if isinstance(cookie_jar, FlowCookieJar)
+                else ""
+            )
+            if extra_start:
+                session.curl_options[CurlOpt.COOKIE] = extra_start
+            start_response = await session.post(
+                start_url,
+                headers=start_headers,
+                proxy=proxy_url,
+                timeout=max(30, int(timeout or 180)),
+                impersonate=impersonate,
+                allow_redirects=not bool(extra_start),
+            )
+            if hasattr(start_response, "infos") and CurlInfo.COOKIELIST in (
+                start_response.infos or {}
+            ):
+                self._update_flow_cookie_jar(cookie_jar, start_response)
+            if start_response.status_code >= 400:
+                raise RuntimeError(
+                    f"Flow Scotty video upload start failed: HTTP {start_response.status_code}"
+                )
+
+            upload_url = ""
+            for header_key, header_val in (start_response.headers or {}).items():
+                if str(header_key).lower() == "x-goog-upload-url":
+                    upload_url = str(header_val or "").strip()
+                    break
+            if not upload_url:
+                raise RuntimeError(
+                    "Flow Scotty video upload start response missing X-Goog-Upload-URL"
+                )
+
+            upload_headers: Dict[str, str] = {
+                "X-Goog-Upload-Command": "upload, finalize",
+                "X-Goog-Upload-Offset": "0",
+                "Content-Type": resolved_mime,
+                "X-Framework-Xsrf-Token": at_token,
+                "Origin": "https://flow.google.com",
+                "Referer": page_url,
+                "User-Agent": self._get_effective_request_user_agent(),
+            }
+            extra_upload = (
+                cookie_jar.extra_cookie_header(upload_url)
+                if isinstance(cookie_jar, FlowCookieJar)
+                else ""
+            )
+            session.curl_options[CurlOpt.COOKIE] = extra_upload
+            upload_response = await session.post(
+                upload_url,
+                headers=upload_headers,
+                data=video_bytes,
+                proxy=proxy_url,
+                timeout=max(60, int(timeout or 180)),
+                impersonate=impersonate,
+                allow_redirects=not bool(extra_upload),
+            )
+            if hasattr(upload_response, "infos") and CurlInfo.COOKIELIST in (
+                upload_response.infos or {}
+            ):
+                self._update_flow_cookie_jar(cookie_jar, upload_response)
+            if upload_response.status_code >= 400:
+                raise RuntimeError(
+                    f"Flow Scotty video upload finalize failed: HTTP {upload_response.status_code}"
+                )
+
+            self._remember_flow_cookies(cookie_storage, cookie_jar)
+            try:
+                response_payload: Any = upload_response.json()
+            except Exception:
+                response_payload = getattr(upload_response, "text", "")
+
+        media_id = self._parse_scotty_video_upload_response(response_payload)
+        if not media_id:
+            raise RuntimeError("Flow Scotty video upload response missing mediaId")
+        return media_id
+
     async def generate_video_extend(
         self,
         at: str,
@@ -996,6 +1421,35 @@ class CurrentFlowClientMixin:
             aspect_ratio=aspect_ratio,
             mode="extend",
             video_media_id=video_media_id,
+            token_id=token_id,
+            token_video_concurrency=token_video_concurrency,
+            google_cookies=google_cookies,
+        )
+
+    async def generate_video_edit(
+        self,
+        at: str,
+        project_id: str,
+        prompt: str,
+        model_key: str,
+        aspect_ratio: str,
+        video_media_id: str,
+        *,
+        reference_media_ids: Optional[List[str]] = None,
+        resolution: Optional[str] = None,
+        token_id: Optional[int] = None,
+        token_video_concurrency: Optional[int] = None,
+        google_cookies: Optional[str] = None,
+    ) -> dict:
+        return await self._current_generate_video(
+            project_id=project_id,
+            prompt=prompt,
+            model_key=model_key,
+            aspect_ratio=aspect_ratio,
+            mode="edit",
+            video_media_id=video_media_id,
+            reference_media_ids=reference_media_ids,
+            resolution=resolution,
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,

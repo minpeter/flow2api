@@ -7,6 +7,7 @@ import base64
 import json
 import mimetypes
 import re
+import shutil
 from urllib.parse import urlparse
 
 from curl_cffi.requests import AsyncSession
@@ -36,7 +37,13 @@ from ..core.models import (
     GeminiContent,
     GeminiGenerateContentRequest,
 )
-from ..services.generation_handler import MODEL_CONFIG, GenerationHandler
+from ..services.egress_failover import is_proxy_transport_error
+from ..services.generation_handler import (
+    MAX_TOKEN_FAILOVER_ATTEMPTS,
+    MODEL_CONFIG,
+    GenerationHandler,
+)
+from ..services.token_manager import is_fatal_session_auth_error
 from ..services.browser_captcha_extension import ExtensionCaptchaService
 
 router = APIRouter()
@@ -430,9 +437,11 @@ async def _extract_prompt_and_images_from_openai_messages(
                     prompt_parts.append(text)
             elif item_type == "image_url":
                 image_url = item.get("image_url", {}).get("url", "")
-                # extend://MEDIA_ID 用于视频续写
+                # extend:// or edit:// MEDIA_ID 用于视频续写/编辑
                 if image_url.startswith("extend://"):
                     video_media_id = image_url[len("extend://"):]
+                elif image_url.startswith("edit://"):
+                    video_media_id = image_url[len("edit://"):]
                 else:
                     images.append(await _load_image_bytes_from_uri(image_url))
 
@@ -509,7 +518,7 @@ async def _extract_prompt_and_images_from_gemini_contents(
             images.append(base64.b64decode(part.inlineData.data))
         elif part.fileData is not None:
             file_uri = (part.fileData.fileUri or "").strip()
-            if file_uri.startswith("extend://"):
+            if file_uri.startswith("extend://") or file_uri.startswith("edit://"):
                 continue
             mime_type = (part.fileData.mimeType or "").lower()
             if mime_type and not mime_type.startswith("image/"):
@@ -534,6 +543,8 @@ def _extract_gemini_video_media_id(
             file_uri = str(getattr(file_data, "fileUri", "") or "").strip()
             if file_uri.startswith("extend://"):
                 return file_uri[len("extend://"):].strip() or None
+            if file_uri.startswith("edit://"):
+                return file_uri[len("edit://"):].strip() or None
 
     def _read_media_id(container: Any) -> Optional[str]:
         if container is None:
@@ -1304,6 +1315,198 @@ class FlowUpsampleRequest(BaseModel):
     aspectRatio: Optional[str] = None
 
 
+class FlowVideoUpsampleRequest(BaseModel):
+    mediaId: str
+    resolution: str = "720p"
+    aspectRatio: Optional[str] = "16:9"
+    modelKey: Optional[str] = None
+
+
+class AudioSpeechRequest(BaseModel):
+    model: str = "gemini-tts"
+    input: str
+    voice: str = "Kore"
+    response_format: str = "wav"
+    instructions: Optional[str] = None
+    speed: Optional[float] = None
+
+
+class FlowVideoEditRequest(BaseModel):
+    prompt: str
+    mediaId: Optional[str] = None
+    video: Optional[str] = None
+    images: Optional[List[str]] = None
+    referenceMediaIds: Optional[List[str]] = None
+    aspectRatio: str = "16:9"
+    resolution: str = "720p"
+    trimStartSeconds: Optional[float] = None
+    trimEndSeconds: Optional[float] = None
+
+
+TTS_MODEL_KEY_MAP = {
+    "gemini-tts": "gemini_v4s_tts_flow",
+    "gemini_v4s_tts_flow": "gemini_v4s_tts_flow",
+    "tts-1": "gemini_v4s_tts_flow",
+    "tts-1-hd": "gemini_v4s_tts_flow",
+    "gpt-4o-mini-tts": "gemini_v4s_tts_flow",
+}
+
+AUDIO_TRANSCODE_FORMATS = {
+    "wav": (["-f", "wav"], "audio/wav"),
+    "mp3": (["-f", "mp3"], "audio/mpeg"),
+    "opus": (["-c:a", "libopus", "-f", "ogg"], "audio/ogg"),
+    "ogg": (["-f", "ogg"], "audio/ogg"),
+    "aac": (["-c:a", "aac", "-f", "adts"], "audio/aac"),
+    "flac": (["-f", "flac"], "audio/flac"),
+    "pcm": (["-f", "s16le", "-acodec", "pcm_s16le"], "audio/pcm"),
+}
+
+
+def _normalize_flow_video_media_id(raw_media_id: Optional[str]) -> str:
+    cleaned = str(raw_media_id or "").strip()
+    if not cleaned:
+        return ""
+    for prefix in ("extend://", "edit://"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :].strip()
+    extracted = GenerationHandler._extract_video_media_id_from_url(cleaned)
+    if extracted:
+        return extracted
+    if "/" in cleaned:
+        cleaned = cleaned.rstrip("/").rsplit("/", 1)[-1]
+    return cleaned
+
+
+def _normalize_flow_video_aspect_ratio(aspect_ratio: Optional[str]) -> str:
+    raw = str(aspect_ratio or "16:9").strip().upper()
+    if raw in {"9:16", "PORTRAIT", "VIDEO_ASPECT_RATIO_PORTRAIT"} or "PORTRAIT" in raw:
+        return "VIDEO_ASPECT_RATIO_PORTRAIT"
+    if raw in {"1:1", "SQUARE", "VIDEO_ASPECT_RATIO_SQUARE"} or "SQUARE" in raw:
+        return "VIDEO_ASPECT_RATIO_SQUARE"
+    return "VIDEO_ASPECT_RATIO_LANDSCAPE"
+
+
+async def _load_flow_tool_video_bytes(video_str: str) -> tuple[bytes, str, str]:
+    cleaned = str(video_str or "").strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="video cannot be empty")
+    if cleaned.startswith("data:"):
+        mime_type, video_bytes = _decode_data_url(cleaned)
+        ext = mimetypes.guess_extension(mime_type or "video/mp4") or ".mp4"
+        return video_bytes, mime_type or "video/mp4", f"input{ext}"
+    if (
+        cleaned.startswith("http://")
+        or cleaned.startswith("https://")
+        or "/tmp/" in cleaned
+    ):
+        video_bytes = await retrieve_image_data(cleaned)
+        if not video_bytes:
+            raise HTTPException(
+                status_code=400, detail=f"Failed to load video from {cleaned}"
+            )
+        mime_type = _guess_mime_type(cleaned, "video/mp4")
+        path_name = urlparse(cleaned).path.rstrip("/").rsplit("/", 1)[-1] or "input.mp4"
+        if "." not in path_name:
+            ext = mimetypes.guess_extension(mime_type) or ".mp4"
+            path_name = f"{path_name}{ext}"
+        return video_bytes, mime_type, path_name
+    try:
+        video_bytes = base64.b64decode(cleaned)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid video payload: {exc}"
+        ) from exc
+    if not video_bytes:
+        raise HTTPException(status_code=400, detail="Decoded video payload is empty")
+    return video_bytes, "video/mp4", "input.mp4"
+
+
+async def _maybe_transcode_audio_bytes(
+    audio_bytes: bytes,
+    native_format: str,
+    native_content_type: str,
+    requested_format: str,
+) -> tuple[bytes, str]:
+    target = str(requested_format or native_format or "wav").strip().lower()
+    if not target or target == native_format or target not in AUDIO_TRANSCODE_FORMATS:
+        return audio_bytes, native_content_type
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return audio_bytes, native_content_type
+    ffmpeg_args, target_mime = AUDIO_TRANSCODE_FORMATS[target]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            *ffmpeg_args,
+            "pipe:1",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(audio_bytes), timeout=30)
+        if proc.returncode == 0 and out:
+            return out, target_mime
+        debug_logger.log_warning(
+            f"[TTS] ffmpeg transcode {native_format}->{target} failed "
+            f"(rc={proc.returncode}): {(err or b'').decode('utf-8', 'ignore')[:200]}"
+        )
+    except Exception as exc:
+        debug_logger.log_warning(
+            f"[TTS] ffmpeg transcode {native_format}->{target} error: {exc}"
+        )
+    return audio_bytes, native_content_type
+
+
+async def _select_flow_video_tool_context(
+    *,
+    source_media_id: Optional[str] = None,
+):
+    handler = _ensure_generation_handler()
+    origin = (
+        await handler._get_video_media_origin(source_media_id)
+        if source_media_id and hasattr(handler, "_get_video_media_origin")
+        else None
+    )
+    preferred_token_id = origin[0] if origin else None
+    token = await handler.load_balancer.select_token(
+        for_video_generation=True,
+        preferred_token_id=preferred_token_id,
+        reserve=False,
+        enforce_concurrency_filter=False,
+        track_pending=False,
+    )
+    if not token:
+        reason = None
+        if hasattr(handler.load_balancer, "get_unavailable_reason"):
+            reason = await handler.load_balancer.get_unavailable_reason(
+                for_video_generation=True,
+            )
+        raise HTTPException(
+            status_code=503,
+            detail=reason or "No available video-enabled Flow token",
+        )
+
+    token = await handler.token_manager.ensure_valid_token(token)
+    if not token:
+        raise HTTPException(status_code=503, detail="Failed to validate Flow token")
+
+    if (
+        origin
+        and origin[1]
+        and (origin[0] is None or origin[0] == token.id)
+    ):
+        project_id = origin[1]
+    else:
+        project_id = await handler.token_manager.ensure_project_exists(token.id)
+
+    return handler, token, project_id
+
+
 async def _load_flow_tool_image_bytes(image_str: str) -> bytes:
     cleaned = str(image_str or "").strip()
     if not cleaned:
@@ -1412,10 +1615,34 @@ def _raise_flow_image_tool_error(exc: Exception) -> None:
                 "(SPrCad upsampling requires a Flow-generated mediaId compatible with the requested resolution)."
             ),
         ) from exc
+    if any(
+        marker in upper
+        for marker in (
+            "PUBLIC_ERROR_UNSAFE_GENERATION",
+            "PUBLIC_ERROR_PROMINENT_PEOPLE_FILTER_FAILED",
+        )
+    ):
+        raise HTTPException(status_code=422, detail=msg) from exc
     if "INVALID_ARGUMENT" in upper or FLOW_RPC_INVALID_ARGUMENT_CODE_RE.search(msg):
         raise HTTPException(status_code=400, detail=msg) from exc
-    if "PERMISSION_DENIED" in upper or FLOW_RPC_PERMISSION_DENIED_CODE_RE.search(msg):
+    if (
+        "PERMISSION_DENIED" in upper
+        or "MODEL_ACCESS_DENIED" in upper
+        or FLOW_RPC_PERMISSION_DENIED_CODE_RE.search(msg)
+    ):
         raise HTTPException(status_code=403, detail=msg) from exc
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or any(
+        marker in upper
+        for marker in (
+            "PUBLIC_ERROR_USER_QUOTA_REACHED",
+            "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED",
+            "PUBLIC_ERROR_DAILY_QUOTA_REACHED",
+            "RESOURCE_EXHAUSTED",
+            "ERROR_NO_SLOT_AVAILABLE",
+            "TOO MUCH TRAFFIC",
+        )
+    ):
+        raise HTTPException(status_code=503, detail=msg) from exc
     raise HTTPException(status_code=502, detail=msg) from exc
 
 
@@ -1576,6 +1803,368 @@ async def flow_upsample_image(
         "resolution": target_res,
         "result": upscaled,
     }
+
+
+@router.post("/v1/flow/videos/upsample")
+async def flow_upsample_video(
+    request: FlowVideoUpsampleRequest,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Upsample a Flow video via p0UkFb (omni_upsampler_360p / 1080p / 4k)."""
+    source_media_id = _normalize_flow_video_media_id(request.mediaId)
+    if not source_media_id:
+        raise HTTPException(status_code=400, detail="mediaId cannot be empty")
+
+    res_key = str(request.resolution or "720p").strip().lower()
+    if res_key in {
+        "720p",
+        "720",
+        "hd",
+        "omni",
+        "omni_upsampler_360p",
+        "video_resolution_720p",
+    }:
+        target_resolution = "VIDEO_RESOLUTION_720P"
+        default_model_key = "omni_upsampler_360p"
+    elif res_key in {
+        "1080p",
+        "1080",
+        "fhd",
+        "veo_3_1_upsampler_1080p",
+        "video_resolution_1080p",
+    }:
+        target_resolution = "VIDEO_RESOLUTION_1080P"
+        default_model_key = "veo_3_1_upsampler_1080p"
+    elif res_key in {
+        "4k",
+        "2160p",
+        "2160",
+        "uhd",
+        "veo_3_1_upsampler_4k",
+        "video_resolution_4k",
+    }:
+        target_resolution = "VIDEO_RESOLUTION_4K"
+        default_model_key = "veo_3_1_upsampler_4k"
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported video upsample resolution: {request.resolution}",
+        )
+
+    model_key = str(request.modelKey or "").strip() or default_model_key
+    aspect_ratio = _normalize_flow_video_aspect_ratio(request.aspectRatio)
+
+    handler, token, project_id = await _select_flow_video_tool_context(
+        source_media_id=source_media_id,
+    )
+    try:
+        if hasattr(handler, "_refresh_token_credentials_snapshot"):
+            await handler._refresh_token_credentials_snapshot(token)
+        submission = await handler.flow_client.upsample_video(
+            token.at,
+            project_id,
+            source_media_id,
+            aspect_ratio,
+            target_resolution,
+            model_key,
+            user_paygate_tier=getattr(token, "user_paygate_tier", None)
+            or "PAYGATE_TIER_ONE",
+            token_id=token.id,
+            token_video_concurrency=getattr(token, "video_concurrency", None),
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        completed = await handler.poll_video_operation_result(
+            token,
+            project_id,
+            submission,
+            upsample=True,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
+
+    return {
+        "mediaId": completed["media_id"],
+        "sourceMediaId": source_media_id,
+        "resolution": target_resolution,
+        "modelKey": model_key,
+        "aspectRatio": aspect_ratio,
+        "url": completed["video_url"],
+        "frontendRpc": "p0UkFb",
+    }
+
+
+@router.post("/v1/flow/videos/edit")
+async def flow_edit_video(
+    request: FlowVideoEditRequest,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Edit an existing or uploaded video via Flow jIps6 (Omni 1.2 Flash V2V)."""
+    prompt = str(request.prompt or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="Prompt cannot be empty")
+    if not str(request.mediaId or "").strip() and not str(request.video or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Either mediaId or video must be provided",
+        )
+
+    res_key = str(request.resolution or "720p").strip().lower()
+    if res_key in {"360p", "360", "video_resolution_360p"}:
+        target_resolution = "VIDEO_RESOLUTION_360P"
+        model_key = "macaron_cookie_edit_360p"
+    elif res_key in {"720p", "720", "hd", "video_resolution_720p"}:
+        target_resolution = "VIDEO_RESOLUTION_720P"
+        model_key = "macaron_cookie_edit"
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported video edit resolution: {request.resolution}",
+        )
+
+    trim_start_ms: Optional[int] = None
+    trim_end_ms: Optional[int] = None
+    if request.trimStartSeconds is not None:
+        if request.trimStartSeconds < 0:
+            raise HTTPException(
+                status_code=400, detail="trimStartSeconds must be non-negative"
+            )
+        trim_start_ms = int(round(request.trimStartSeconds * 1000))
+    if request.trimEndSeconds is not None:
+        if request.trimEndSeconds < 0:
+            raise HTTPException(
+                status_code=400, detail="trimEndSeconds must be non-negative"
+            )
+        trim_end_ms = int(round(request.trimEndSeconds * 1000))
+    if (
+        trim_start_ms is not None
+        and trim_end_ms is not None
+        and trim_end_ms <= trim_start_ms
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="trimEndSeconds must be greater than trimStartSeconds",
+        )
+
+    raw_ref_ids = [
+        str(ref_id or "").strip()
+        for ref_id in (request.referenceMediaIds or [])
+        if str(ref_id or "").strip()
+    ]
+    raw_images = [
+        img for img in (request.images or []) if str(img or "").strip()
+    ]
+    if len(raw_ref_ids) + len(raw_images) > 3:
+        raise HTTPException(
+            status_code=400,
+            detail="Video edit supports at most 3 reference images",
+        )
+
+    aspect_ratio = _normalize_flow_video_aspect_ratio(request.aspectRatio)
+    source_media_id = _normalize_flow_video_media_id(request.mediaId)
+
+    handler, token, project_id = await _select_flow_video_tool_context(
+        source_media_id=source_media_id or None,
+    )
+    try:
+        if not source_media_id and request.video:
+            video_bytes, mime_type, filename = await _load_flow_tool_video_bytes(
+                request.video
+            )
+            if hasattr(handler, "_refresh_token_credentials_snapshot"):
+                await handler._refresh_token_credentials_snapshot(token)
+            source_media_id = await handler.flow_client.upload_video(
+                token.at,
+                video_bytes,
+                project_id=project_id,
+                filename=filename,
+                mime_type=mime_type,
+                trim_start_ms=trim_start_ms,
+                trim_end_ms=trim_end_ms,
+                token_id=token.id,
+                google_cookies=getattr(token, "google_cookies", None),
+            )
+            if hasattr(handler, "_record_video_media_origin"):
+                await handler._record_video_media_origin(
+                    source_media_id,
+                    getattr(token, "id", None),
+                    project_id,
+                )
+
+        reference_media_ids = list(raw_ref_ids)
+        if raw_images:
+            upload_aspect = (
+                "IMAGE_ASPECT_RATIO_PORTRAIT"
+                if aspect_ratio == "VIDEO_ASPECT_RATIO_PORTRAIT"
+                else "IMAGE_ASPECT_RATIO_LANDSCAPE"
+            )
+            for image_item in raw_images:
+                image_bytes = await _load_flow_tool_image_bytes(image_item)
+                uploaded_ref_id = await handler.flow_client.upload_image(
+                    token.at,
+                    image_bytes,
+                    upload_aspect,
+                    project_id=project_id,
+                    token_id=token.id,
+                    google_cookies=getattr(token, "google_cookies", None),
+                )
+                reference_media_ids.append(uploaded_ref_id)
+
+        if hasattr(handler, "_refresh_token_credentials_snapshot"):
+            await handler._refresh_token_credentials_snapshot(token)
+
+        submission = await handler.flow_client.generate_video_edit(
+            token.at,
+            project_id,
+            prompt,
+            model_key,
+            aspect_ratio,
+            source_media_id,
+            reference_media_ids=reference_media_ids or None,
+            resolution=(
+                target_resolution
+                if target_resolution == "VIDEO_RESOLUTION_360P"
+                else None
+            ),
+            token_id=token.id,
+            token_video_concurrency=getattr(token, "video_concurrency", None),
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        completed = await handler.poll_video_operation_result(
+            token,
+            project_id,
+            submission,
+            upsample=False,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
+
+    return {
+        "mediaId": completed["media_id"],
+        "sourceMediaId": source_media_id,
+        "modelKey": model_key,
+        "aspectRatio": aspect_ratio,
+        "resolution": target_resolution,
+        "url": completed["video_url"],
+        "frontendRpc": "jIps6",
+    }
+
+
+@router.post("/v1/audio/speech")
+async def create_audio_speech(
+    request: AudioSpeechRequest,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """OpenAI-compatible TTS endpoint backed by Google Flow Gemini TTS (no0P6)."""
+    text = str(request.input or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Input text cannot be empty")
+
+    requested_model = str(request.model or "gemini-tts").strip().lower()
+    model_key = TTS_MODEL_KEY_MAP.get(requested_model)
+    if not model_key:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported TTS model: {request.model}",
+        )
+
+    handler = _ensure_generation_handler()
+    failed_token_ids: set[int] = set()
+    last_error: Optional[Exception] = None
+    result: Optional[Dict[str, Any]] = None
+
+    for _ in range(MAX_TOKEN_FAILOVER_ATTEMPTS):
+        select_kwargs: Dict[str, Any] = {
+            "for_image_generation": True,
+            "reserve": False,
+            "enforce_concurrency_filter": False,
+            "track_pending": False,
+        }
+        if failed_token_ids:
+            select_kwargs["exclude_token_ids"] = failed_token_ids
+        token = await handler.load_balancer.select_token(**select_kwargs)
+        if not token:
+            if last_error is not None:
+                _raise_flow_image_tool_error(last_error)
+            reason = None
+            if hasattr(handler.load_balancer, "get_unavailable_reason"):
+                reason = await handler.load_balancer.get_unavailable_reason(
+                    for_image_generation=True,
+                )
+            raise HTTPException(
+                status_code=503,
+                detail=reason or "No available Flow token for TTS",
+            )
+
+        token_id = getattr(token, "id", None)
+        token = await handler.token_manager.ensure_valid_token(token)
+        if not token:
+            if token_id is not None:
+                failed_token_ids.add(token_id)
+            last_error = RuntimeError("Failed to validate Flow token")
+            continue
+
+        try:
+            project_id = await handler.token_manager.ensure_project_exists(token.id)
+            if hasattr(handler, "_refresh_token_credentials_snapshot"):
+                await handler._refresh_token_credentials_snapshot(token)
+            result = await handler.flow_client.generate_audio(
+                token.at,
+                project_id,
+                text,
+                voice=request.voice,
+                style_prompt=str(request.instructions or ""),
+                model_key=model_key,
+                token_id=token.id,
+                google_cookies=getattr(token, "google_cookies", None),
+            )
+            break
+        except HTTPException:
+            raise
+        except Exception as exc:
+            last_error = exc
+            if is_fatal_session_auth_error(exc):
+                if hasattr(handler, "_maybe_quarantine_expired_token"):
+                    await handler._maybe_quarantine_expired_token(token, exc)
+                if token.id is not None:
+                    failed_token_ids.add(token.id)
+                continue
+            is_failover = (
+                GenerationHandler._is_quota_exhausted_error(exc)
+                or GenerationHandler._is_unusual_activity_error(exc)
+                or GenerationHandler._is_captcha_queue_timeout_error(exc)
+                or is_proxy_transport_error(exc)
+            )
+            if is_failover and token.id is not None:
+                failed_token_ids.add(token.id)
+                continue
+            _raise_flow_image_tool_error(exc)
+
+    if result is None:
+        if last_error is not None:
+            _raise_flow_image_tool_error(last_error)
+        raise HTTPException(status_code=503, detail="Failed to synthesize speech")
+
+    native_format = str(result.get("format") or "wav").strip().lower()
+    native_ct = str(result.get("content_type") or "audio/wav").strip()
+    audio_bytes, media_type = await _maybe_transcode_audio_bytes(
+        result["audio_bytes"],
+        native_format,
+        native_ct,
+        request.response_format,
+    )
+    return Response(
+        content=audio_bytes,
+        media_type=media_type,
+        headers={
+            "X-Flow-Media-Id": str(result.get("media_id") or ""),
+            "X-Flow-Voice": str(result.get("voice") or ""),
+            "X-Flow-Native-Format": native_format,
+        },
+    )
 
 
 @router.websocket("/captcha_ws")

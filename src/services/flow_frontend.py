@@ -189,6 +189,254 @@ class FlowFrontendMixin:
         "2k": 2,
     }
 
+    GEMINI_TTS_VOICE_ALIASES = {
+        "alloy": "Kore",
+        "echo": "Charon",
+        "fable": "Puck",
+        "onyx": "Fenrir",
+        "nova": "Aoede",
+        "shimmer": "Zephyr",
+        "ash": "Orus",
+        "sage": "Leda",
+        "coral": "Callirrhoe",
+    }
+
+    @classmethod
+    def _normalize_frontend_tts_voice(cls, voice: Optional[str]) -> str:
+        cleaned = str(voice or "").strip()
+        if cleaned.lower().startswith("voices/"):
+            cleaned = cleaned[len("voices/") :].strip()
+        if not cleaned:
+            return "Kore"
+        mapped = cls.GEMINI_TTS_VOICE_ALIASES.get(cleaned.lower())
+        return mapped or cleaned
+
+    def _build_frontend_audio_generation_argument(
+        self,
+        *,
+        project_id: str,
+        text: str,
+        recaptcha_token: str,
+        voice: str = "Kore",
+        model_key: str = "gemini_v4s_tts_flow",
+        style_prompt: str = "",
+        speaker_name: Optional[str] = None,
+        audio_format: int = 2,
+    ) -> List[Any]:
+        resolved_voice = self._normalize_frontend_tts_voice(voice)
+        resolved_speaker = str(speaker_name or resolved_voice).strip() or resolved_voice
+        item = [
+            str(text),
+            [[resolved_voice, resolved_speaker]],
+            str(model_key or "gemini_v4s_tts_flow"),
+            str(style_prompt or ""),
+            int(audio_format),
+        ]
+        return [[item], self._frontend_project_context(project_id, recaptcha_token)]
+
+    @classmethod
+    def _extract_frontend_audio_media_id(
+        cls,
+        payload: Any,
+        *,
+        excluded: Optional[set[str]] = None,
+    ) -> str:
+        audio_url = cls._find_flow_content_url(payload, "audio")
+        if audio_url:
+            match = re.search(
+                r"/audio/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+                audio_url,
+                re.IGNORECASE,
+            )
+            if match:
+                return match.group(1)
+        return cls._find_uuid_value(payload, excluded=excluded)
+
+    @classmethod
+    def _is_candidate_audio_url(cls, value: Any) -> bool:
+        if not isinstance(value, str):
+            return False
+        url = value.strip()
+        if not url.startswith("https://"):
+            return False
+        lowered = url.lower()
+        if lowered.startswith("https://flow.google.com/") and "/audio/" not in lowered:
+            return False
+        if "/audio/" in lowered:
+            return True
+        if any(
+            ext in lowered
+            for ext in (".wav", ".mp3", ".ogg", ".opus", ".flac", ".aac", ".m4a")
+        ):
+            return True
+        if any(
+            host in lowered
+            for host in (
+                "flow-content.google",
+                "storage.googleapis.com",
+                "storage.cloud.google.com",
+                "googleusercontent.com",
+            )
+        ):
+            return True
+        if any(
+            marker in lowered
+            for marker in ("signature=", "expires=", "googleaccessid=", "sig=")
+        ):
+            return True
+        return False
+
+    @classmethod
+    def _extract_frontend_audio_url(cls, payload: Any) -> str:
+        """Extract an audio download URL from no0P6 or as29s (_.Ur case 11) payloads."""
+        if isinstance(payload, dict):
+            audio = payload.get("audio")
+            if isinstance(audio, dict):
+                generated_audio = audio.get("generatedAudio")
+                if isinstance(generated_audio, dict):
+                    url = str(generated_audio.get("fifeUrl") or "").strip()
+                    if url:
+                        return url
+                url = str(audio.get("fifeUrl") or audio.get("url") or "").strip()
+                if url:
+                    return url
+            for key in ("audio_url", "audioUrl", "fifeUrl"):
+                direct = str(payload.get(key) or "").strip()
+                if direct.startswith("https://"):
+                    return direct
+            if "raw" in payload:
+                nested = cls._extract_frontend_audio_url(payload["raw"])
+                if nested:
+                    return nested
+
+        explicit_audio = cls._find_flow_content_url(payload, "audio")
+        if explicit_audio:
+            return explicit_audio
+
+        # Flow as29s _.Ur case 11 audio URL slots: field 11 (idx 10) -> [url_or_none, ...]
+        def _scan_ur_audio_slots(node: Any) -> str:
+            if isinstance(node, list):
+                if len(node) > 10 and isinstance(node[10], list):
+                    for slot in node[10]:
+                        if isinstance(slot, str):
+                            candidate = slot.strip()
+                            if candidate.startswith("https://") and not candidate.lower().startswith(
+                                "https://flow.google.com/project"
+                            ):
+                                return candidate
+                        elif isinstance(slot, list):
+                            for inner in slot:
+                                if isinstance(inner, str):
+                                    candidate = inner.strip()
+                                    if candidate.startswith("https://") and not candidate.lower().startswith(
+                                        "https://flow.google.com/project"
+                                    ):
+                                        return candidate
+                for item in node:
+                    found = _scan_ur_audio_slots(item)
+                    if found:
+                        return found
+            elif isinstance(node, dict):
+                for item in node.values():
+                    found = _scan_ur_audio_slots(item)
+                    if found:
+                        return found
+            return ""
+
+        ur_slot_url = _scan_ur_audio_slots(payload)
+        if ur_slot_url:
+            return ur_slot_url
+
+        def _scan_any_audio_url(node: Any) -> str:
+            if isinstance(node, str):
+                return node.strip() if cls._is_candidate_audio_url(node) else ""
+            if isinstance(node, list):
+                for item in node:
+                    found = _scan_any_audio_url(item)
+                    if found:
+                        return found
+            elif isinstance(node, dict):
+                for item in node.values():
+                    found = _scan_any_audio_url(item)
+                    if found:
+                        return found
+            return ""
+
+        return _scan_any_audio_url(payload)
+
+    @classmethod
+    def _normalize_scotty_media_id(cls, raw_value: Any) -> str:
+        cleaned = str(raw_value or "").strip()
+        if not cleaned:
+            return ""
+        if "/" in cleaned:
+            tail = cleaned.rstrip("/").rsplit("/", 1)[-1]
+            tail_uuids = re.findall(
+                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                tail,
+                re.IGNORECASE,
+            )
+            if tail_uuids:
+                return tail_uuids[-1]
+            if tail and not tail.startswith("?"):
+                return tail.split("?", 1)[0]
+        uuids = re.findall(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if uuids:
+            return uuids[-1]
+        return cleaned
+
+    @classmethod
+    def _parse_scotty_video_upload_response(cls, payload: Any) -> str:
+        """Parse Flow Scotty resumable video upload response (matching Flow's F7b parser)."""
+        data = payload
+        if isinstance(data, str):
+            stripped = data.strip()
+            if not stripped:
+                return ""
+            try:
+                data = json.loads(stripped)
+            except (TypeError, ValueError):
+                return cls._normalize_scotty_media_id(stripped)
+        if isinstance(data, dict):
+            candidates: List[Any] = [
+                data.get("mediaId"),
+                data.get("media_id"),
+            ]
+            media_obj = data.get("media")
+            if isinstance(media_obj, dict):
+                candidates.extend(
+                    [
+                        media_obj.get("name"),
+                        media_obj.get("mediaId"),
+                        media_obj.get("media_id"),
+                    ]
+                )
+            elif isinstance(media_obj, str):
+                candidates.append(media_obj)
+            candidates.extend(
+                [
+                    data.get("mediaGenerationId"),
+                    data.get("name"),
+                    data.get("workflowId"),
+                    data.get("workflow_id"),
+                ]
+            )
+            for candidate in candidates:
+                resolved = cls._normalize_scotty_media_id(candidate)
+                if resolved:
+                    return resolved
+            for nested_key in ("result", "data", "response"):
+                nested = data.get(nested_key)
+                if isinstance(nested, (dict, list)):
+                    resolved = cls._parse_scotty_video_upload_response(nested)
+                    if resolved:
+                        return resolved
+        return cls._find_uuid_value(data)
+
     @staticmethod
     def _map_frontend_image_aspect_ratio(aspect_ratio: str) -> int:
         mapping = {
@@ -474,17 +722,18 @@ class FlowFrontendMixin:
 
     @staticmethod
     def _frontend_video_resolution(resolution: Optional[str]) -> Optional[int]:
+        """Map resolution labels to Google Flow's verified _.IH protobuf enum."""
         normalized = str(resolution or "").strip().upper()
         if not normalized:
             return None
-        if "4K" in normalized:
-            return 4
-        if "1080" in normalized:
+        if "4K" in normalized or "2160" in normalized:
             return 3
-        if "720" in normalized:
+        if "1080" in normalized:
             return 2
-        if "360" in normalized:
+        if "720" in normalized:
             return 1
+        if "360" in normalized:
+            return 4
         return None
 
     @classmethod
@@ -961,7 +1210,12 @@ class FlowFrontendMixin:
         prompt_message = [None, None, prompt_value]
         aspect_value = self._map_frontend_video_aspect_ratio(aspect_ratio)
         metadata = self._frontend_generation_metadata(session_id)
-        resolution_value = self._frontend_video_resolution(resolution)
+        resolution_enum = self._frontend_video_resolution(resolution)
+        resolution_spec = (
+            [resolution_enum]
+            if (resolution_enum is not None and resolution_enum != 1)
+            else None
+        )
         normalized_mode = str(mode or "text").strip().lower()
 
         if normalized_mode == "references":
@@ -983,7 +1237,7 @@ class FlowFrontendMixin:
                 output_spec,
                 None,
                 None,
-                resolution_value,
+                resolution_spec,
             ]
         elif normalized_mode == "start_end":
             rpc_id = "nprQif"
@@ -998,6 +1252,8 @@ class FlowFrontendMixin:
                 None,
                 output_spec,
             ]
+            if resolution_spec is not None:
+                request.append(resolution_spec)
         elif normalized_mode == "start":
             rpc_id = "eb1hJf"
             request = [
@@ -1010,7 +1266,7 @@ class FlowFrontendMixin:
                 None,
                 None,
                 output_spec,
-                resolution_value,
+                resolution_spec,
             ]
         elif normalized_mode == "extend":
             rpc_id = "fZytfe"
@@ -1024,6 +1280,27 @@ class FlowFrontendMixin:
                 None,
                 output_spec,
             ]
+            if resolution_spec is not None:
+                request.extend([None, None, None, None, resolution_spec])
+        elif normalized_mode == "edit":
+            rpc_id = "jIps6"
+            references = [
+                self._frontend_media_reference(media_id)
+                for media_id in (reference_media_ids or [])
+                if str(media_id or "").strip()
+            ]
+            request = [
+                [None, str(video_media_id or "").strip()],
+                prompt_message,
+                model_key,
+                aspect_value,
+                metadata,
+                output_spec,
+            ]
+            if references or resolution_spec is not None:
+                request.extend([None, None, references or None])
+            if resolution_spec is not None:
+                request.extend([None, None, None, resolution_spec])
         elif normalized_mode == "upsample":
             rpc_id = "p0UkFb"
             request = [
@@ -1033,7 +1310,7 @@ class FlowFrontendMixin:
                 random.randint(1, 2147483647),
                 metadata,
                 None,
-                resolution_value,
+                resolution_enum,
                 output_spec,
             ]
             if model_key:
@@ -1049,7 +1326,7 @@ class FlowFrontendMixin:
                 metadata,
                 None,
                 output_spec,
-                resolution_value,
+                resolution_spec,
             ]
         return rpc_id, [
             [request],

@@ -153,6 +153,8 @@ IMAGE_SIZE_MAP = {
     "8K": "8k",
     "1080p": "1080p",
     "1080P": "1080p",
+    "720p": "720p",
+    "720P": "720p",
     "360p": "360p",
     "360P": "360p",
     "": "",
@@ -883,6 +885,8 @@ def _resolve_canonical_video_model(
     elif model == "omni-1.2-flash-extend":
         dur = seconds if (seconds is not None and 3 <= seconds <= 10) else 8
         candidate = f"omni-1.2-flash-extend-{dur}s-{aspect_ratio}{omni_suffix}"
+    elif model == "omni-1.2-flash-edit":
+        candidate = f"omni-1.2-flash-edit-{aspect_ratio}{omni_suffix}"
     elif model == "omni-1.1-flash":
         dur = seconds if seconds in (4, 6, 8, 10) else 8
         candidate = f"omni-1.1-flash-{dur}s-{aspect_ratio}"
@@ -1017,7 +1021,7 @@ def resolve_model_name(
     if (
         model in _CANONICAL_VEO_MODELS
         or model in _CANONICAL_VEO_EXTEND_MODELS
-        or model in {"omni-1.2-flash", "omni-1.2-flash-extend", "omni-1.1-flash"}
+        or model in {"omni-1.2-flash", "omni-1.2-flash-extend", "omni-1.2-flash-edit", "omni-1.1-flash"}
     ):
         resolved_canonical = _resolve_canonical_video_model(
             model, request, model_config, images
@@ -1083,6 +1087,7 @@ def get_base_model_aliases() -> Dict[str, str]:
     canonical_videos = {
         "omni-1.2-flash": "Omni 1.2 Flash - supports aspectRatio (16:9/9:16), durationSeconds (3-15), imageSize (720p/360p), and up to 3 images",
         "omni-1.2-flash-extend": "Omni 1.2 Flash Extend - supports aspectRatio (16:9/9:16), durationSeconds (3-10), and imageSize (720p/360p)",
+        "omni-1.2-flash-edit": "Omni 1.2 Flash Edit (V2V) - supports aspectRatio (16:9/9:16), imageSize (720p/360p), source video mediaId, and up to 3 reference images",
         "veo-3.1-lite": "Veo 3.1 Lite - supports aspectRatio (16:9/9:16), durationSeconds (4/6/8), I2V and R2V",
     }
     aliases.update(canonical_videos)
