@@ -887,6 +887,8 @@ def _resolve_canonical_video_model(
         candidate = f"omni-1.2-flash-extend-{dur}s-{aspect_ratio}{omni_suffix}"
     elif model == "omni-1.2-flash-edit":
         candidate = f"omni-1.2-flash-edit-{aspect_ratio}{omni_suffix}"
+    elif model == "omni-1.2-flash-edit-360p":
+        candidate = f"omni-1.2-flash-edit-{aspect_ratio}-360p"
     elif model == "omni-1.1-flash":
         dur = seconds if seconds in (4, 6, 8, 10) else 8
         candidate = f"omni-1.1-flash-{dur}s-{aspect_ratio}"
@@ -1021,7 +1023,13 @@ def resolve_model_name(
     if (
         model in _CANONICAL_VEO_MODELS
         or model in _CANONICAL_VEO_EXTEND_MODELS
-        or model in {"omni-1.2-flash", "omni-1.2-flash-extend", "omni-1.2-flash-edit", "omni-1.1-flash"}
+        or model in {
+            "omni-1.2-flash",
+            "omni-1.2-flash-extend",
+            "omni-1.2-flash-edit",
+            "omni-1.2-flash-edit-360p",
+            "omni-1.1-flash",
+        }
     ):
         resolved_canonical = _resolve_canonical_video_model(
             model, request, model_config, images

@@ -1410,6 +1410,19 @@ class ScottyUploadAndV2VEditTests(unittest.IsolatedAsyncioTestCase):
         risk_mock.assert_awaited_once()
         success_mock.assert_called_once_with(3)
 
+    def test_omni_edit_360p_shorthand_resolves_with_aspect_ratio(self):
+        self.assertEqual(
+            resolve_model_name("omni-1.2-flash-edit-360p", None, MODEL_CONFIG),
+            "omni-1.2-flash-edit-landscape-360p",
+        )
+        req_portrait = types.SimpleNamespace(
+            generationConfig={"aspectRatio": "9:16"}
+        )
+        self.assertEqual(
+            resolve_model_name("omni-1.2-flash-edit-360p", req_portrait, MODEL_CONFIG),
+            "omni-1.2-flash-edit-portrait-360p",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

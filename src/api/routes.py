@@ -2203,9 +2203,21 @@ async def flow_upsample_video(
                 submission,
                 upsample=True,
             )
+            egress_mgr = getattr(handler, "egress_failover_manager", None)
+            if egress_mgr is not None and hasattr(egress_mgr, "record_generation_success"):
+                egress_mgr.record_generation_success(token.id)
         except HTTPException:
             raise
         except Exception as exc:
+            if GenerationHandler._is_unusual_activity_error(exc):
+                if hasattr(handler.load_balancer, "mark_risk_cooldown"):
+                    handler.load_balancer.mark_risk_cooldown(token.id, "video")
+                egress_mgr = getattr(handler, "egress_failover_manager", None)
+                if egress_mgr is not None and hasattr(egress_mgr, "record_risk_rejection"):
+                    try:
+                        await egress_mgr.record_risk_rejection(token.id, str(exc))
+                    except Exception:
+                        pass
             _raise_flow_image_tool_error(exc)
         finally:
             if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
