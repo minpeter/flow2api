@@ -566,6 +566,7 @@ class CurrentFlowClientMixin:
         mime_type = self._detect_image_mime_type(image_bytes)
         extension = "png" if "png" in mime_type else "jpg"
         filename = f"flow2api_{uuid.uuid4().hex[:12]}.{extension}"
+        upload_captcha_started_at = time.time()
         recaptcha_token, browser_id = await self._get_recaptcha_token(
             normalized_project_id,
             action="UPLOAD_IMAGE",
@@ -574,6 +575,12 @@ class CurrentFlowClientMixin:
                 normalized_project_id
             ),
         )
+        try:
+            from ..core.monitoring import record_recaptcha_duration
+
+            record_recaptcha_duration("UPLOAD_IMAGE", time.time() - upload_captcha_started_at)
+        except Exception:
+            pass
         if not recaptcha_token:
             raise RuntimeError("Failed to obtain reCAPTCHA token for image upload")
         try:
@@ -672,7 +679,14 @@ class CurrentFlowClientMixin:
                     token_id=token_id,
                     website_url=self._build_flow_frontend_project_page_url(project_id),
                 )
-                attempt["recaptcha_ms"] = int((time.time() - captcha_started_at) * 1000)
+                captcha_elapsed = time.time() - captcha_started_at
+                attempt["recaptcha_ms"] = int(captcha_elapsed * 1000)
+                try:
+                    from ..core.monitoring import record_recaptcha_duration
+
+                    record_recaptcha_duration("IMAGE_GENERATION", captcha_elapsed)
+                except Exception:
+                    pass
                 attempt["recaptcha_ok"] = bool(token)
                 if not token:
                     raise RuntimeError("Failed to obtain reCAPTCHA token")
@@ -769,6 +783,16 @@ class CurrentFlowClientMixin:
                 attempt["duration_ms"] = int((time.time() - started_at) * 1000)
                 trace["generation_attempts"].append(attempt)
                 trace["final_success_attempt"] = retry_attempt + 1
+                if retry_attempt > 0 and any(
+                    "unusual_activity" in str(prev.get("error") or "").lower()
+                    for prev in trace["generation_attempts"][:-1]
+                ):
+                    try:
+                        from ..core.monitoring import record_waf_retry
+
+                        record_waf_retry("image", recovered=True)
+                    except Exception:
+                        pass
                 return result, session_id, trace
             except Exception as error:
                 last_error = error
@@ -801,6 +825,16 @@ class CurrentFlowClientMixin:
                     if not should_retry:
                         raise
                 if retry_attempt >= max_retries - 1:
+                    if any(
+                        "unusual_activity" in str(prev.get("error") or "").lower()
+                        for prev in trace["generation_attempts"]
+                    ):
+                        try:
+                            from ..core.monitoring import record_waf_retry
+
+                            record_waf_retry("image", recovered=False)
+                        except Exception:
+                            pass
                     raise
             finally:
                 if isinstance(browser_id, str) and ":lease-" in browser_id:
@@ -1704,6 +1738,16 @@ class CurrentFlowClientMixin:
                     if not should_retry:
                         raise
                 if retry_attempt >= max_retries - 1:
+                    if any(
+                        "unusual_activity" in str(prev.get("error") or "").lower()
+                        for prev in trace["generation_attempts"]
+                    ):
+                        try:
+                            from ..core.monitoring import record_waf_retry
+
+                            record_waf_retry("image", recovered=False)
+                        except Exception:
+                            pass
                     raise
             finally:
                 if isinstance(browser_id, str) and ":lease-" in browser_id:

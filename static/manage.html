@@ -114,6 +114,12 @@
                     <h3 class="text-xl font-bold text-destructive" id="statErrors">-</h3>
                 </div>
             </div>
+            <div class="mb-6 rounded-lg border border-border bg-background px-4 py-2.5 flex flex-wrap items-center gap-x-6 gap-y-1 text-xs text-muted-foreground font-mono" id="statRuntimePerfBar">
+                <span>Warm Tab: <strong class="text-foreground" id="statWarmTab">-</strong></span>
+                <span>Upload Cache: <strong class="text-foreground" id="statUploadCache">-</strong></span>
+                <span>WAF Retry: <strong class="text-foreground" id="statWafRetry">-</strong></span>
+                <span>Pool Exhausted: <strong class="text-foreground" id="statPoolExhausted">0</strong></span>
+            </div>
 
             <!-- Token 列表 -->
             <div class="rounded-lg border border-border bg-background">
@@ -1181,7 +1187,7 @@
         let proxyTestResultState=null;
         const $=(id)=>document.getElementById(id),
         apiRequest=async(url,opts={})=>{const headers={...I18n.headers(),...opts.headers};if(!headers['Content-Type'])headers['Content-Type']='application/json';const r=await fetch(url,{credentials:'include',...opts,headers});return r.status===401?(location.href='/login',null):r},
-        loadStats=async()=>{try{const r=await apiRequest('/api/stats');if(!r)return;const d=await r.json();I18n.setRawText($('statTotal'), d.total_tokens||0);I18n.setRawText($('statActive'), d.active_tokens||0);I18n.setRawText($('statImages'), (d.today_images||0)+'/'+(d.total_images||0));I18n.setRawText($('statVideos'), (d.today_videos||0)+'/'+(d.total_videos||0));I18n.setRawText($('statErrors'), (d.today_errors||0)+'/'+(d.total_errors||0))}catch(e){console.error(I18n.t("加载统计失败:"),e)}},
+        loadStats=async()=>{try{const r=await apiRequest('/api/stats');if(!r)return;const d=await r.json();I18n.setRawText($('statTotal'), d.total_tokens||0);I18n.setRawText($('statActive'), d.active_tokens||0);I18n.setRawText($('statImages'), (d.today_images||0)+'/'+(d.total_images||0));I18n.setRawText($('statVideos'), (d.today_videos||0)+'/'+(d.total_videos||0));I18n.setRawText($('statErrors'), (d.today_errors||0)+'/'+(d.total_errors||0));const rp=d.runtime_perf||{};const wtH=rp.warm_tab_hits||0,wtM=rp.warm_tab_misses||0,upH=rp.upload_cache_hits||0,upM=rp.upload_cache_misses||0;const fmtPct=(v)=>v===null||v===undefined?'-':`${Math.round(v*100)}%`;if($('statWarmTab'))$('statWarmTab').textContent=`${fmtPct(rp.warm_tab_hit_rate)} (${wtH}/${wtH+wtM})`;if($('statUploadCache'))$('statUploadCache').textContent=`${fmtPct(rp.upload_cache_hit_rate)} (${upH}/${upH+upM})`;if($('statWafRetry'))$('statWafRetry').textContent=`${rp.waf_retries_recovered||0} ok / ${rp.waf_retries_failed||0} fail`;if($('statPoolExhausted'))$('statPoolExhausted').textContent=String(rp.pool_exhausted||0)}catch(e){console.error(I18n.t("加载统计失败:"),e)}},
         loadTokens=async()=>{try{const r=await apiRequest('/api/tokens');if(!r)return;allTokens=await r.json();renderTokens()}catch(e){console.error(I18n.t("加载Token失败:"),e)}},
         formatExpiry=exp=>{if(!exp)return'<span class="text-muted-foreground">-</span>';const d=new Date(exp),now=new Date(),diff=d-now;const dateStr=d.toLocaleDateString(I18n.locale, {year:'numeric',month:'2-digit',day:'2-digit'}).replace(/\//g,'-');const timeStr=d.toLocaleTimeString(I18n.locale, {hour:'2-digit',minute:'2-digit',hour12:false});const hours=Math.floor(diff/36e5);if(diff<0)return`<span class="text-red-600 font-medium" title="已过期" data-i18n-title="已过期"><span data-i18n="已过期">已过期</span></span>`;if(hours<1)return`<span class="text-red-600 font-medium" title="${dateStr} ${timeStr}">${Math.floor(diff/6e4)}<span data-i18n="分钟">分钟</span></span>`;if(hours<24)return`<span class="text-orange-600 font-medium" title="${dateStr} ${timeStr}">${hours}<span data-i18n="小时">小时</span></span>`;const days=Math.floor(diff/864e5);if(days<7)return`<span class="text-orange-600" title="${dateStr} ${timeStr}">${days}<span data-i18n="天">天</span></span>`;return`<span class="text-muted-foreground" title="${dateStr} ${timeStr}">${days}<span data-i18n="天">天</span></span>`},
         formatPlanType=type=>{if(!type)return'-';const typeMap={'chatgpt_team':'Team','chatgpt_plus':'Plus','chatgpt_pro':'Pro','chatgpt_free':'Free'};return typeMap[type]||type},

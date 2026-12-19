@@ -525,10 +525,99 @@ class TokenBrowser:
         self._consecutive_browser_failures = 0
         self._solve_inflight = 0
         self._last_idle_since = time.monotonic()
+        # Resident warm Flow tab for reusing grecaptcha.enterprise.execute() without
+        # cold-loading the Flow SPA on every UPLOAD_IMAGE / IMAGE_GENERATION solve.
+        self._warm_tab_ready: bool = True
+        self._warm_page = None
+        self._warm_page_project_id: Optional[str] = None
+        self._warm_page_token_id: Optional[int] = None
+        self._warm_page_created_at: float = 0.0
+        self._warm_page_last_used_at: float = 0.0
+        self._warm_page_solve_count: int = 0
+        self._warm_tab_hits: int = 0
+        self._warm_tab_misses: int = 0
+        self._last_solve_action: Optional[str] = None
+        self._last_solve_completed_at: float = 0.0
         # harvest 模式状态：页面原生 StreamChat 请求体与会话 id
         self._harvest_streamchat_post: Optional[str] = None
         self._last_harvest_session_id: Optional[str] = None
         self._refresh_browser_profile()
+
+    @staticmethod
+    def _is_warm_tab_enabled() -> bool:
+        raw = os.environ.get("FLOW2API_BROWSER_WARM_TAB_ENABLED", "true")
+        return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+    @staticmethod
+    def _get_warm_tab_ttl_seconds() -> float:
+        try:
+            return max(30.0, float(os.environ.get("FLOW2API_BROWSER_WARM_TAB_TTL_SECONDS", "600")))
+        except Exception:
+            return 600.0
+
+    @staticmethod
+    def _get_warm_tab_max_solves() -> int:
+        try:
+            return max(1, int(os.environ.get("FLOW2API_BROWSER_WARM_TAB_MAX_SOLVES", "12")))
+        except Exception:
+            return 12
+
+    @staticmethod
+    def _get_burst_jitter_ms() -> int:
+        try:
+            return max(0, min(3000, int(os.environ.get("FLOW2API_BROWSER_BURST_JITTER_MS", "350"))))
+        except Exception:
+            return 350
+
+    async def _close_warm_page(self, reason: str = "") -> None:
+        page = getattr(self, "_warm_page", None)
+        self._warm_page = None
+        self._warm_page_project_id = None
+        self._warm_page_token_id = None
+        self._warm_page_created_at = 0.0
+        self._warm_page_last_used_at = 0.0
+        self._warm_page_solve_count = 0
+        if page is not None:
+            try:
+                is_closed_fn = getattr(page, "is_closed", None)
+                if not (callable(is_closed_fn) and is_closed_fn()):
+                    await asyncio.wait_for(page.close(), timeout=5.0)
+            except Exception:
+                pass
+            if reason:
+                debug_logger.log_info(
+                    f"[BrowserCaptcha] Token-{self.token_id} closed warm tab (reason={reason})"
+                )
+
+    def _is_warm_page_reusable(
+        self,
+        project_id: str,
+        token_id: Optional[int],
+        action: str,
+    ) -> bool:
+        if not getattr(self, "_warm_tab_ready", False) or not self._is_warm_tab_enabled():
+            return False
+        if str(action or "").strip().upper() == "CHAT_GENERATION":
+            return False
+        page = getattr(self, "_warm_page", None)
+        if page is None:
+            return False
+        try:
+            is_closed_fn = getattr(page, "is_closed", None)
+            if callable(is_closed_fn) and is_closed_fn():
+                return False
+        except Exception:
+            return False
+        if str(self._warm_page_project_id or "") != str(project_id or ""):
+            return False
+        if self._normalize_token_key(self._warm_page_token_id) != self._normalize_token_key(token_id):
+            return False
+        now = time.monotonic()
+        if (now - self._warm_page_created_at) >= self._get_warm_tab_ttl_seconds():
+            return False
+        if self._warm_page_solve_count >= self._get_warm_tab_max_solves():
+            return False
+        return True
 
     def _refresh_browser_profile(self):
         """Refresh the in-memory browser fingerprint profile."""
@@ -1286,6 +1375,8 @@ class TokenBrowser:
         ) = await self._load_token_session_binding(token_id)
 
         if token_key is None:
+            if self._shared_bound_token_id is not None:
+                await self._close_warm_page("token_unbound")
             self._shared_bound_token_id = None
             self._shared_bound_cookie_signature = None
             return True
@@ -1313,6 +1404,7 @@ class TokenBrowser:
             return False
 
         try:
+            await self._close_warm_page("token_binding_changed")
             await context.clear_cookies()
             scoped_cookies = []
             regular_cookies = []
@@ -1675,6 +1767,12 @@ class TokenBrowser:
         self._shared_browser = None
         self._shared_context = None
         self._shared_keepalive_page = None
+        self._warm_page = None
+        self._warm_page_project_id = None
+        self._warm_page_token_id = None
+        self._warm_page_created_at = 0.0
+        self._warm_page_last_used_at = 0.0
+        self._warm_page_solve_count = 0
         self._shared_browser_pid = None
         self._shared_proxy_url = None
         self._shared_bound_token_id = None
@@ -2179,13 +2277,102 @@ class TokenBrowser:
             await self.recycle_browser(reason="force_close_all", rotate_profile=False)
 
     async def _execute_captcha(
-        self, context, project_id: str, website_key: str, action: str
+        self,
+        context,
+        project_id: str,
+        website_key: str,
+        action: str,
+        token_id: Optional[int] = None,
     ) -> Optional[str]:
-        """Solve the requested action; native harvest is reserved for StreamChat."""
+        """Solve the requested action; reuse a resident warm Flow tab when eligible."""
         normalized_action = str(action or "IMAGE_GENERATION").strip().upper()
+        effective_token_id = (
+            self._normalize_token_key(token_id)
+            if token_id is not None
+            else getattr(self, "_shared_bound_token_id", None)
+        )
+        warm_tab_active = bool(
+            getattr(self, "_warm_tab_ready", False) and self._is_warm_tab_enabled()
+        )
         page = None
+        keep_page_warm = False
         self._harvest_streamchat_post = None
         self._last_harvest_session_id = None
+
+        try:
+            from ..core.monitoring import record_browser_warm_tab
+        except Exception:
+            record_browser_warm_tab = None
+
+        # Fast path: reuse an already-warmed Flow project tab for execute()-based actions
+        # (UPLOAD_IMAGE, IMAGE_GENERATION, VIDEO_GENERATION, etc.) to avoid 30s cold page loads.
+        if self._is_warm_page_reusable(project_id, effective_token_id, normalized_action):
+            warm_page = self._warm_page
+            try:
+                now_mono = time.monotonic()
+                since_last = now_mono - self._last_solve_completed_at
+                jitter_base_ms = self._get_burst_jitter_ms()
+                if jitter_base_ms > 0 and (
+                    since_last < 1.5 or self._last_solve_action == "UPLOAD_IMAGE"
+                ):
+                    jitter_sec = random.uniform(
+                        jitter_base_ms * 0.7, jitter_base_ms * 1.6
+                    ) / 1000.0
+                    await asyncio.sleep(jitter_sec)
+                    try:
+                        await warm_page.mouse.move(
+                            random.randint(240, 760),
+                            random.randint(180, 520),
+                            steps=random.randint(4, 10),
+                        )
+                    except Exception:
+                        pass
+                result = await asyncio.wait_for(
+                    warm_page.evaluate(
+                        build_recaptcha_execute_script(
+                            website_key, normalized_action, 25000
+                        )
+                    ),
+                    timeout=40,
+                )
+                if isinstance(result, dict) and result.get("ok"):
+                    token_str = str(result.get("token") or "").strip() or None
+                    if token_str:
+                        self._warm_page_solve_count += 1
+                        self._warm_page_last_used_at = time.monotonic()
+                        self._warm_tab_hits += 1
+                        self._last_solve_action = normalized_action
+                        self._last_solve_completed_at = self._warm_page_last_used_at
+                        if record_browser_warm_tab is not None:
+                            record_browser_warm_tab(True)
+                        debug_logger.log_info(
+                            f"[BrowserCaptcha] Token-{self.token_id} warm tab hit "
+                            f"(action={normalized_action}, solves={self._warm_page_solve_count}/{self._get_warm_tab_max_solves()})"
+                        )
+                        if self._warm_page_solve_count >= self._get_warm_tab_max_solves():
+                            await self._close_warm_page("max_solves_reached")
+                        return token_str
+                reason = (
+                    str(result.get("error") or "empty token")[:240]
+                    if isinstance(result, dict)
+                    else "invalid result"
+                )
+                debug_logger.log_warning(
+                    f"[BrowserCaptcha] Token-{self.token_id} warm tab execute failed ({reason}); falling back to fresh tab"
+                )
+            except Exception as warm_exc:
+                debug_logger.log_warning(
+                    f"[BrowserCaptcha] Token-{self.token_id} warm tab error ({type(warm_exc).__name__}: {str(warm_exc)[:160]}); falling back to fresh tab"
+                )
+            await self._close_warm_page("warm_execute_failed")
+
+        if normalized_action != "CHAT_GENERATION" and warm_tab_active:
+            self._warm_tab_misses = getattr(self, "_warm_tab_misses", 0) + 1
+            if record_browser_warm_tab is not None:
+                record_browser_warm_tab(False)
+            if getattr(self, "_warm_page", None) is not None:
+                await self._close_warm_page("project_or_ttl_refresh")
+
         debug_logger.log_info(
             f"[BrowserCaptcha] Token-{self.token_id} harvest 开始: "
             f"project={project_id} action={action}"
@@ -2218,7 +2405,20 @@ class TokenBrowser:
                     timeout=40,
                 )
                 if isinstance(result, dict) and result.get("ok"):
-                    return str(result.get("token") or "").strip() or None
+                    token_str = str(result.get("token") or "").strip() or None
+                    if token_str:
+                        now_mono = time.monotonic()
+                        self._last_solve_action = normalized_action
+                        self._last_solve_completed_at = now_mono
+                        if warm_tab_active and self._get_warm_tab_max_solves() > 1:
+                            self._warm_page = page
+                            self._warm_page_project_id = str(project_id or "")
+                            self._warm_page_token_id = effective_token_id
+                            self._warm_page_created_at = now_mono
+                            self._warm_page_last_used_at = now_mono
+                            self._warm_page_solve_count = 1
+                            keep_page_warm = True
+                        return token_str
                 reason = str(result.get("error") or "empty token")[:240] if isinstance(result, dict) else "invalid result"
                 debug_logger.log_warning(f"[BrowserCaptcha] reCAPTCHA execute 未返回有效 token: {reason}")
                 return None
@@ -2238,7 +2438,7 @@ class TokenBrowser:
             )
             return None
         finally:
-            if page:
+            if page and not keep_page_warm:
                 try:
                     await page.close()
                 except:
@@ -3094,7 +3294,11 @@ class TokenBrowser:
                         )
 
                         token = await self._execute_captcha(
-                            context, project_id, website_key, action
+                            context,
+                            project_id,
+                            website_key,
+                            action,
+                            token_id=token_id,
                         )
                         if token:
                             self._solve_count += 1
@@ -4160,6 +4364,15 @@ class BrowserCaptchaService:
     @staticmethod
     def _is_recaptcha_rejection(error_text: str) -> bool:
         normalized = str(error_text or "").lower()
+        if any(
+            marker in normalized
+            for marker in (
+                "public_error_unusual_activity",
+                "unusual_activity",
+                "too_much_traffic",
+            )
+        ):
+            return True
         return "recaptcha" in normalized and any(
             marker in normalized
             for marker in (
@@ -4261,13 +4474,23 @@ class BrowserCaptchaService:
                 state.failure_streak += 1
                 self._stats["api_403"] += 1
             state.needs_recycle = True
-            state.reason = "recaptcha_rejected"
+            err_low = str(error_reason or "").lower()
+            state.reason = (
+                "waf_unusual_activity"
+                if ("unusual_activity" in err_low or "too_much_traffic" in err_low)
+                else "recaptcha_rejected"
+            )
             state.phase = "draining"
             state.cooldown_until = 0.0
+            if hasattr(browser, "_close_warm_page"):
+                try:
+                    asyncio.create_task(browser._close_warm_page(state.reason))
+                except Exception:
+                    pass
             self._resume_recovery_locked(slot_id)
             self._slot_condition.notify_all()
             debug_logger.log_warning(
-                f"[BrowserCaptcha] slot={slot_id} 已隔离，等待请求释放后恢复"
+                f"[BrowserCaptcha] slot={slot_id} 已隔离 (reason={state.reason})，等待请求释放后恢复"
             )
 
     async def report_request_finished(
@@ -4392,6 +4615,19 @@ class BrowserCaptchaService:
                 self._queue_wait_total_seconds * 1000 / max(1, self._admitted_requests), 2,
             ),
             "project_affinity_count": 0,
+            "warm_tab_hits": sum(
+                int(getattr(b, "_warm_tab_hits", 0) or 0)
+                for b in self._browsers.values()
+            ),
+            "warm_tab_misses": sum(
+                int(getattr(b, "_warm_tab_misses", 0) or 0)
+                for b in self._browsers.values()
+            ),
+            "warm_tab_active_count": sum(
+                1
+                for b in self._browsers.values()
+                if getattr(b, "_warm_page", None) is not None
+            ),
             "browsers": states,
         }
 
@@ -4411,6 +4647,11 @@ class BrowserCaptchaService:
             bound_id = str(getattr(browser, "_shared_bound_token_id", "") or "").strip()
             if bound_id != token_key:
                 continue
+            if hasattr(browser, "_close_warm_page"):
+                try:
+                    await browser._close_warm_page(f"waf_token_{token_key}")
+                except Exception:
+                    pass
             context = getattr(browser, "_shared_context", None)
             if context is not None:
                 try:

@@ -1871,7 +1871,15 @@ async def health_check():
 @router.get("/api/stats")
 async def get_stats(token: str = Depends(verify_admin_token)):
     """Get statistics for dashboard"""
-    return await db.get_dashboard_stats()
+    stats = await db.get_dashboard_stats()
+    try:
+        from ..core.monitoring import get_runtime_perf_summary
+
+        if isinstance(stats, dict):
+            stats["runtime_perf"] = get_runtime_perf_summary()
+    except Exception:
+        pass
+    return stats
 
 
 @router.get("/api/stats/quota")

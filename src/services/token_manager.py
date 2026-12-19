@@ -80,6 +80,7 @@ class TokenManager:
         self._refresh_failure_backoff_until: dict[int, float] = {}
         self._dbsc_warned_digests: Dict[int, str] = {}
         self._protocol_refresher_task: Optional[asyncio.Task] = None
+        self._active_tokens_cache: Optional[Tuple[int, float, List[Token]]] = None
 
     async def _get_token_lock(
         self,
@@ -477,8 +478,37 @@ class TokenManager:
         """Get all tokens"""
         return await self.db.get_all_tokens()
 
+    @staticmethod
+    def _get_active_tokens_cache_ttl() -> float:
+        try:
+            return max(
+                0.0,
+                float(os.environ.get("FLOW2API_ACTIVE_TOKENS_CACHE_TTL_SECONDS", "2.0")),
+            )
+        except Exception:
+            return 2.0
+
+    def invalidate_active_tokens_cache(self) -> None:
+        self._active_tokens_cache = None
+
     async def get_active_tokens(self) -> List[Token]:
-        """Get all active tokens"""
+        """Get all active tokens (with strongly-consistent revision-checked micro-cache)."""
+        ttl = self._get_active_tokens_cache_ttl()
+        db_rev = getattr(self.db, "_tokens_revision", None)
+        if ttl > 0 and isinstance(db_rev, int):
+            now = time.monotonic()
+            cached = self._active_tokens_cache
+            if (
+                cached is not None
+                and cached[0] == db_rev
+                and (now - cached[1]) < ttl
+            ):
+                return list(cached[2])
+            tokens = await self.db.get_active_tokens()
+            post_rev = getattr(self.db, "_tokens_revision", None)
+            if post_rev == db_rev:
+                self._active_tokens_cache = (db_rev, time.monotonic(), list(tokens))
+            return tokens
         return await self.db.get_active_tokens()
 
     async def get_token(self, token_id: int) -> Optional[Token]:

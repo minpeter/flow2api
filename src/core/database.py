@@ -70,6 +70,7 @@ class Database:
         self._read_pool_size = 4
         self._pool_init_lock: Optional[asyncio.Lock] = None
         self._pool_init_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._tokens_revision: int = 0
 
     def db_exists(self) -> bool:
         """Check if database file exists"""
@@ -178,26 +179,44 @@ class Database:
             elif self._pool_db_stat is None and current_stat is not None:
                 self._pool_db_stat = current_stat
 
+    async def checkpoint_wal(self, mode: str = "TRUNCATE") -> bool:
+        """Run a SQLite WAL checkpoint (TRUNCATE/PASSIVE/RESTART) to bound WAL growth."""
+        if self._is_memory_db():
+            return False
+        normalized_mode = str(mode or "TRUNCATE").strip().upper()
+        if normalized_mode not in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}:
+            normalized_mode = "TRUNCATE"
+        try:
+            async with self._connect(write=True) as db:
+                await db.execute(f"PRAGMA wal_checkpoint({normalized_mode})")
+            return True
+        except Exception:
+            return False
+
     async def close(self) -> None:
-        """Checkpoint WAL (best-effort) and close all pooled SQLite connections."""
+        """Close pooled readers first, then TRUNCATE-checkpoint WAL and close write conn."""
         loop = None
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
         if loop is not None and self._pool_loop is loop:
-            if self._write_conn is not None and not self._is_memory_db():
-                try:
-                    await self._write_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                except Exception:
-                    pass
-            await self._close_conn_quietly(self._write_conn)
+            # Close read connections BEFORE checkpointing so SQLite can TRUNCATE the WAL file.
             if self._read_pool is not None:
                 while not self._read_pool.empty():
                     try:
                         await self._close_conn_quietly(self._read_pool.get_nowait())
                     except asyncio.QueueEmpty:
                         break
+            if self._write_conn is not None and not self._is_memory_db():
+                try:
+                    await self._write_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except Exception:
+                    try:
+                        await self._write_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    except Exception:
+                        pass
+            await self._close_conn_quietly(self._write_conn)
         self._write_conn = None
         self._read_pool = None
         self._pool_loop = None
@@ -1557,6 +1576,7 @@ class Database:
                 ),
             )
             await db.commit()
+            self._tokens_revision += 1
             token_id = cursor.lastrowid
 
             # Create stats entry
@@ -1738,6 +1758,7 @@ class Database:
                 query = f"UPDATE tokens SET {', '.join(updates)} WHERE id = ?"
                 await db.execute(query, params)
                 await db.commit()
+                self._tokens_revision += 1
 
     async def increment_token_use_count(
         self, token_id: int, last_used_at: Optional[datetime] = None
@@ -1750,6 +1771,7 @@ class Database:
                 (ts, token_id),
             )
             await db.commit()
+            self._tokens_revision += 1
 
     @staticmethod
     def _build_preserve_paygate_tier_assignment(
@@ -1846,6 +1868,8 @@ class Database:
                 [*params, *where_params],
             )
             await db.commit()
+            if cursor.rowcount > 0:
+                self._tokens_revision += 1
             return cursor.rowcount > 0
 
     async def delete_token(self, token_id: int):
@@ -1872,6 +1896,7 @@ class Database:
                     pass
             await db.execute("DELETE FROM tokens WHERE id = ?", (token_id,))
             await db.commit()
+            self._tokens_revision += 1
 
     # Project operations
     async def add_project(self, project: Project) -> int:
@@ -2075,10 +2100,17 @@ class Database:
             row = await cursor.fetchone()
             return dict(row) if row else None
 
-    async def prune_old_records(self, retention_days: int = 30) -> Dict[str, int]:
-        """Prune old request_logs, tasks, and quota_events and run WAL checkpoint."""
+    async def prune_old_records(
+        self, retention_days: int = 30, max_request_logs: Optional[int] = None
+    ) -> Dict[str, int]:
+        """Prune old request_logs, tasks, and quota_events, cap request_logs rows, and TRUNCATE WAL."""
         days = max(1, int(retention_days or 30))
         modifier = f"-{days} days"
+        if max_request_logs is None:
+            try:
+                max_request_logs = int(os.environ.get("FLOW2API_MAX_REQUEST_LOGS", "50000"))
+            except Exception:
+                max_request_logs = 50000
         deleted = {"request_logs": 0, "tasks": 0, "quota_events": 0}
         async with self._connect(write=True) as db:
             for table in ("request_logs", "tasks", "quota_events"):
@@ -2088,6 +2120,20 @@ class Database:
                         (modifier,),
                     )
                     deleted[table] = int(cur.rowcount or 0)
+                except Exception:
+                    pass
+            if max_request_logs and max_request_logs > 0:
+                try:
+                    cur = await db.execute(
+                        """
+                        DELETE FROM request_logs
+                        WHERE id NOT IN (
+                            SELECT id FROM request_logs ORDER BY id DESC LIMIT ?
+                        )
+                        """,
+                        (int(max_request_logs),),
+                    )
+                    deleted["request_logs"] += int(cur.rowcount or 0)
                 except Exception:
                     pass
             await db.commit()
@@ -4442,6 +4488,8 @@ class Database:
                 "UPDATE tokens SET refresh_interval_minutes = ?", (normalized,)
             )
             await db.commit()
+            if cursor.rowcount > 0:
+                self._tokens_revision += 1
             return cursor.rowcount
 
     async def update_token_refresh_config(

@@ -409,9 +409,114 @@ TOKEN_PACING_GEAR = Gauge(
     ["token_id"],
     registry=MAIN_REGISTRY,
 )
+UPLOAD_DURATION_SECONDS = Histogram(
+    "flow2api_upload_duration_seconds",
+    "Image upload duration in seconds (cache-miss uploads).",
+    buckets=(0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 40.0, 60.0, 120.0),
+    registry=MAIN_REGISTRY,
+)
+RECAPTCHA_DURATION_SECONDS = Histogram(
+    "flow2api_recaptcha_duration_seconds",
+    "reCAPTCHA solve duration in seconds by action.",
+    ["action"],
+    buckets=(0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 35.0, 60.0),
+    registry=MAIN_REGISTRY,
+)
+UPLOAD_CACHE_TOTAL = Counter(
+    "flow2api_upload_cache_total",
+    "Total image upload cache hits and misses.",
+    ["result"],
+    registry=MAIN_REGISTRY,
+)
+BROWSER_WARM_TAB_TOTAL = Counter(
+    "flow2api_browser_warm_tab_total",
+    "Total browser captcha resident warm-tab hits and misses.",
+    ["result"],
+    registry=MAIN_REGISTRY,
+)
+WAF_RETRY_TOTAL = Counter(
+    "flow2api_waf_retry_total",
+    "Total first-attempt WAF/UNUSUAL_ACTIVITY hits and whether retry recovered.",
+    ["operation", "recovered"],
+    registry=MAIN_REGISTRY,
+)
+POOL_EXHAUSTED_TOTAL = Counter(
+    "flow2api_pool_exhausted_total",
+    "Total requests rejected due to pool exhaustion / all tokens in cooldown.",
+    ["generation_type"],
+    registry=MAIN_REGISTRY,
+)
+
+_RUNTIME_PERF_COUNTERS: dict[str, int] = {
+    "upload_cache_hits": 0,
+    "upload_cache_misses": 0,
+    "warm_tab_hits": 0,
+    "warm_tab_misses": 0,
+    "waf_retries_recovered": 0,
+    "waf_retries_failed": 0,
+    "pool_exhausted": 0,
+}
 
 MAIN_UP.set(1.0)
 MAIN_PROCESS_START_TIME.set(_PROCESS_START_TIME)
+
+
+def record_upload_cache(hits: int = 0, misses: int = 0, duration_seconds: Optional[float] = None) -> None:
+    if hits and hits > 0:
+        UPLOAD_CACHE_TOTAL.labels(result="hit").inc(int(hits))
+        _RUNTIME_PERF_COUNTERS["upload_cache_hits"] += int(hits)
+    if misses and misses > 0:
+        UPLOAD_CACHE_TOTAL.labels(result="miss").inc(int(misses))
+        _RUNTIME_PERF_COUNTERS["upload_cache_misses"] += int(misses)
+        if duration_seconds is not None and duration_seconds >= 0:
+            UPLOAD_DURATION_SECONDS.observe(float(duration_seconds))
+
+
+def record_recaptcha_duration(action: str, duration_seconds: Optional[float]) -> None:
+    if duration_seconds is None or duration_seconds < 0:
+        return
+    normalized_action = str(action or "UNKNOWN").strip().upper()[:40] or "UNKNOWN"
+    RECAPTCHA_DURATION_SECONDS.labels(action=normalized_action).observe(
+        float(duration_seconds)
+    )
+
+
+def record_browser_warm_tab(hit: bool) -> None:
+    label = "hit" if hit else "miss"
+    BROWSER_WARM_TAB_TOTAL.labels(result=label).inc()
+    key = "warm_tab_hits" if hit else "warm_tab_misses"
+    _RUNTIME_PERF_COUNTERS[key] += 1
+
+
+def record_waf_retry(operation: str, recovered: bool) -> None:
+    norm_op = str(operation or "unknown").strip()[:32] or "unknown"
+    WAF_RETRY_TOTAL.labels(
+        operation=norm_op, recovered="true" if recovered else "false"
+    ).inc()
+    key = "waf_retries_recovered" if recovered else "waf_retries_failed"
+    _RUNTIME_PERF_COUNTERS[key] += 1
+
+
+def record_pool_exhausted(generation_type: str) -> None:
+    norm_type = generation_type if generation_type in {"image", "video"} else "unknown"
+    POOL_EXHAUSTED_TOTAL.labels(generation_type=norm_type).inc()
+    _RUNTIME_PERF_COUNTERS["pool_exhausted"] += 1
+
+
+def get_runtime_perf_summary() -> dict[str, Any]:
+    up_hits = _RUNTIME_PERF_COUNTERS["upload_cache_hits"]
+    up_misses = _RUNTIME_PERF_COUNTERS["upload_cache_misses"]
+    wt_hits = _RUNTIME_PERF_COUNTERS["warm_tab_hits"]
+    wt_misses = _RUNTIME_PERF_COUNTERS["warm_tab_misses"]
+    return {
+        **dict(_RUNTIME_PERF_COUNTERS),
+        "upload_cache_hit_rate": round(up_hits / (up_hits + up_misses), 4)
+        if (up_hits + up_misses) > 0
+        else None,
+        "warm_tab_hit_rate": round(wt_hits / (wt_hits + wt_misses), 4)
+        if (wt_hits + wt_misses) > 0
+        else None,
+    }
 
 
 def record_generation_result(

@@ -1577,3 +1577,74 @@ class LoadBalancer:
                 continue
             eligible += 1
         return eligible
+
+    def is_token_quota_exhausted(
+        self,
+        token_id: int,
+        scope: str,
+        *,
+        model: Optional[str] = None,
+        credits: Optional[int] = None,
+    ) -> bool:
+        """Fast O(1) check whether token_id is currently in quota cooldown for (scope, model)."""
+        try:
+            return bool(
+                self._get_active_quota_exhausted_keys(
+                    int(token_id), scope, credits, model=model
+                )
+            )
+        except Exception:
+            return False
+
+    async def get_next_recovery_info(
+        self,
+        *,
+        for_image_generation: bool = False,
+        for_video_generation: bool = False,
+        model: Optional[str] = None,
+    ) -> tuple[Optional[int], Optional[str]]:
+        """Return (earliest_remaining_seconds, earliest_recovery_iso_utc) across
+        capability-matched active tokens currently in cooldown."""
+        scope = self._scope(for_image_generation, for_video_generation)
+        if scope is None:
+            return None, None
+        try:
+            active_tokens = await self.token_manager.get_active_tokens()
+        except Exception:
+            return None, None
+        now = time.monotonic()
+        min_remaining: Optional[float] = None
+        for token in active_tokens or []:
+            normalized_tier = normalize_user_paygate_tier(
+                getattr(token, "user_paygate_tier", None)
+            )
+            if model and not supports_model_for_tier(model, normalized_tier):
+                continue
+            if for_image_generation and not getattr(token, "image_enabled", True):
+                continue
+            if for_video_generation and not getattr(token, "video_enabled", False):
+                continue
+            credits = getattr(token, "credits", None)
+            active_keys = [
+                k
+                for k in self._matching_cooldown_keys(token.id, scope, model=model)
+                if self._is_key_in_cooldown(k, credits)
+            ]
+            if not active_keys:
+                return None, None
+            tok_rem = max(
+                1.0,
+                max(self._quota_cooldown.get(k, now) - now for k in active_keys),
+            )
+            min_remaining = (
+                tok_rem if min_remaining is None else min(min_remaining, tok_rem)
+            )
+        if min_remaining is None:
+            return None, None
+        rem_sec = max(1, int(round(min_remaining)))
+        from datetime import datetime, timezone
+
+        eta_iso = datetime.fromtimestamp(
+            time.time() + rem_sec, tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return rem_sec, eta_iso

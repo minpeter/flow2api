@@ -36,6 +36,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from ..core.auth import AuthManager, verify_api_key_flexible
 from ..core.logger import debug_logger
+from ..core.monitoring import get_runtime_perf_summary
 from ..core.model_resolver import (
     ASPECT_RATIO_MAP,
     extract_generation_extras,
@@ -1215,13 +1216,27 @@ def _get_error_retry_after(payload: Dict[str, Any]) -> Optional[int]:
     return None
 
 
-def _build_openai_json_response(payload: Dict[str, Any]) -> JSONResponse:
+def _get_error_headers(payload: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    headers: Dict[str, str] = {}
     retry_after = _get_error_retry_after(payload)
-    headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
+    if retry_after is not None:
+        headers["Retry-After"] = str(retry_after)
+    error = payload.get("error")
+    if isinstance(error, dict):
+        next_rec_at = error.get("next_recovery_at")
+        if isinstance(next_rec_at, str) and next_rec_at.strip():
+            headers["X-Flow-Next-Recovery-At"] = next_rec_at.strip()
+        next_rec_sec = error.get("next_recovery_seconds")
+        if isinstance(next_rec_sec, int) and next_rec_sec > 0:
+            headers["X-Flow-Next-Recovery-Seconds"] = str(next_rec_sec)
+    return headers or None
+
+
+def _build_openai_json_response(payload: Dict[str, Any]) -> JSONResponse:
     return JSONResponse(
         content=payload,
         status_code=_get_error_status_code(payload),
-        headers=headers,
+        headers=_get_error_headers(payload),
     )
 
 
@@ -1250,12 +1265,10 @@ def _build_gemini_error_response_from_handler(payload: Dict[str, Any]) -> JSONRe
     error = payload.get("error", {})
     status_code = _get_error_status_code(payload)
     message = error.get("message", "Generation failed")
-    retry_after = _get_error_retry_after(payload)
-    headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
     return JSONResponse(
         status_code=status_code,
         content=_build_gemini_error_payload(status_code, message),
-        headers=headers,
+        headers=_get_error_headers(payload),
     )
 
 
@@ -5263,6 +5276,7 @@ async def _build_flow_capabilities_snapshot() -> Dict[str, Any]:
         "tokens": tokens_summary,
         "queue": queue_summary,
         "catalogSync": catalog_sync_summary,
+        "runtimePerf": get_runtime_perf_summary(),
     }
 
 

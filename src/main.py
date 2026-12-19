@@ -230,17 +230,42 @@ async def lifespan(app: FastAPI):
 
     async def db_retention_prune_task():
         """Daily maintenance task: prune old request logs, quota events, and stale tasks."""
+        try:
+            retention_days = max(
+                1, int(os.environ.get("FLOW2API_DB_RETENTION_DAYS", "30"))
+            )
+        except Exception:
+            retention_days = 30
         while True:
             try:
                 await asyncio.sleep(86400)
-                await db.prune_old_records(retention_days=30)
+                await db.prune_old_records(retention_days=retention_days)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 print(f"DB retention prune task error: {e}")
 
+    async def db_wal_checkpoint_task():
+        """Hourly WAL TRUNCATE checkpoint so flow.db-wal does not grow unbounded."""
+        try:
+            interval = max(
+                300,
+                int(os.environ.get("FLOW2API_WAL_CHECKPOINT_INTERVAL_SECONDS", "3600")),
+            )
+        except Exception:
+            interval = 3600
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                await db.checkpoint_wal("TRUNCATE")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"DB WAL checkpoint task error: {e}")
+
     auto_unban_task_handle = asyncio.create_task(auto_unban_task())
     db_prune_task_handle = asyncio.create_task(db_retention_prune_task())
+    db_wal_task_handle = asyncio.create_task(db_wal_checkpoint_task())
     token_manager.start_protocol_refresher()
     egress_failover_manager.start()
     model_catalog_sync_manager.start()
@@ -284,10 +309,11 @@ async def lifespan(app: FastAPI):
     await generation_handler.file_cache.stop_cleanup_task()
     await generation_handler.file_cache.close()
     await routes.close_http_sessions()
-    # Stop auto-unban & DB prune tasks
+    # Stop auto-unban, DB prune & WAL checkpoint tasks
     auto_unban_task_handle.cancel()
     db_prune_task_handle.cancel()
-    for handle in (auto_unban_task_handle, db_prune_task_handle):
+    db_wal_task_handle.cancel()
+    for handle in (auto_unban_task_handle, db_prune_task_handle, db_wal_task_handle):
         try:
             await handle
         except asyncio.CancelledError:

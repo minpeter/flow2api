@@ -18,7 +18,11 @@ from pathlib import Path
 from typing import Optional, AsyncGenerator, List, Dict, Any, Tuple, Union, Iterable
 from ..core.logger import debug_logger
 from ..core.config import config
-from ..core.monitoring import record_generation_result
+from ..core.monitoring import (
+    record_generation_result,
+    record_pool_exhausted,
+    record_upload_cache,
+)
 from ..core.models import Task, RequestLog
 from ..core.account_tiers import (
     PAYGATE_TIER_NOT_PAID,
@@ -2456,6 +2460,7 @@ class GenerationHandler:
             error_message=None,
             error_emitted=False,
             count_token_error=True,
+            status_code=500,
         )
 
     def _create_response_state(self) -> Dict[str, Any]:
@@ -2471,6 +2476,7 @@ class GenerationHandler:
         generation_result: Optional[Dict[str, Any]],
         error_message: str,
         count_token_error: bool = True,
+        status_code: int = 500,
     ):
         """????????????????????"""
         if isinstance(generation_result, dict):
@@ -2478,6 +2484,67 @@ class GenerationHandler:
             generation_result["error_message"] = error_message
             generation_result["error_emitted"] = True
             generation_result["count_token_error"] = bool(count_token_error)
+            generation_result["status_code"] = int(status_code or 500)
+
+    @staticmethod
+    def _resolve_quota_fallback_model(model: str) -> Optional[str]:
+        """Optional opt-in quota fallback mapping via FLOW2API_QUOTA_MODEL_FALLBACK_MAP JSON."""
+        raw = str(os.environ.get("FLOW2API_QUOTA_MODEL_FALLBACK_MAP") or "").strip()
+        if not raw:
+            return None
+        try:
+            mapping = json.loads(raw)
+        except Exception:
+            return None
+        if not isinstance(mapping, dict):
+            return None
+        target = str(mapping.get(model) or "").strip()
+        if target and target != model and target in MODEL_CONFIG:
+            return target
+        return None
+
+    def _notify_pool_alert(
+        self,
+        *,
+        event: str,
+        severity: str,
+        message: str,
+        dedupe_key: str,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        notifier = getattr(self, "alert_notifier", None)
+        if notifier is None or not hasattr(notifier, "notify"):
+            return
+        try:
+            notifier.notify(
+                event=event,
+                severity=severity,
+                message=message,
+                details=details or {},
+                dedupe_key=dedupe_key,
+                cooldown_seconds=1800,
+            )
+        except Exception:
+            pass
+
+    async def _get_next_recovery_headers(
+        self,
+        *,
+        for_image_generation: bool,
+        for_video_generation: bool,
+        model: Optional[str],
+    ) -> Tuple[Optional[int], Optional[str]]:
+        lb = getattr(self, "load_balancer", None)
+        if lb is None or not hasattr(lb, "get_next_recovery_info"):
+            return None, None
+        try:
+            return await lb.get_next_recovery_info(
+                for_image_generation=for_image_generation,
+                for_video_generation=for_video_generation,
+                model=model,
+            )
+        except Exception:
+            return None, None
 
     def _mark_generation_succeeded(self, generation_result: Optional[Dict[str, Any]]):
         """???????"""
@@ -3017,15 +3084,56 @@ class GenerationHandler:
             except Exception:
                 fast_fail_msg, fast_fail_retry = None, 0
             if fast_fail_msg:
+                fallback_model = self._resolve_quota_fallback_model(model)
+                if fallback_model and hasattr(self.load_balancer, "count_eligible_tokens"):
+                    try:
+                        fb_eligible = await self.load_balancer.count_eligible_tokens(
+                            for_image_generation=(generation_type != "video"),
+                            for_video_generation=(generation_type == "video"),
+                            model=fallback_model,
+                        )
+                    except Exception:
+                        fb_eligible = 0
+                    if fb_eligible > 0:
+                        perf_trace["quota_fallback_from"] = model
+                        perf_trace["quota_fallback_to"] = fallback_model
+                        debug_logger.log_warning(
+                            f"[GENERATION] 模型 {model} 池耗尽，按配置自动降级至 {fallback_model} (eligible={fb_eligible})"
+                        )
+                        model = fallback_model
+                        model_config = MODEL_CONFIG[model]
+                        perf_trace["model"] = model
+                        fast_fail_msg = None
+            if fast_fail_msg:
                 duration = time.time() - start_time
+                next_rec_sec, next_rec_at = await self._get_next_recovery_headers(
+                    for_image_generation=(generation_type != "video"),
+                    for_video_generation=(generation_type == "video"),
+                    model=model,
+                )
                 perf_trace["status"] = "failed"
                 perf_trace["total_ms"] = int(duration * 1000)
                 perf_trace["error"] = fast_fail_msg
                 perf_trace["fast_failed_pre_queue"] = True
+                if next_rec_at:
+                    perf_trace["next_recovery_at"] = next_rec_at
                 debug_logger.log_warning(
                     f"[GENERATION] 队列前快速失败 (all tokens in cooldown): {fast_fail_msg}"
                 )
                 record_generation_result(generation_type, "failed", duration)
+                record_pool_exhausted(generation_type)
+                self._notify_pool_alert(
+                    event="pool_exhausted",
+                    severity="critical",
+                    message=f"All eligible tokens exhausted for {queue_lane} model {model}",
+                    dedupe_key=f"pool_exhausted:{queue_lane}:{model}",
+                    details={
+                        "model": model,
+                        "lane": queue_lane,
+                        "retry_after": fast_fail_retry,
+                        "next_recovery_at": next_rec_at,
+                    },
+                )
                 await self._log_request(
                     token_id=None,
                     operation=request_operation,
@@ -3040,7 +3148,11 @@ class GenerationHandler:
                 if stream:
                     yield self._create_stream_chunk(f"错误: {fast_fail_msg}\n")
                 yield self._create_error_response(
-                    fast_fail_msg, status_code=503, retry_after=fast_fail_retry
+                    fast_fail_msg,
+                    status_code=503,
+                    retry_after=fast_fail_retry,
+                    next_recovery_at=next_rec_at,
+                    next_recovery_seconds=next_rec_sec,
                 )
                 return
 
@@ -3061,6 +3173,14 @@ class GenerationHandler:
                     )
                     if eligible_token_count and eligible_token_count > 0:
                         perf_trace["eligible_tokens"] = eligible_token_count
+                        if eligible_token_count == 1:
+                            self._notify_pool_alert(
+                                event="pool_low_capacity",
+                                severity="warning",
+                                message=f"Only 1 eligible token remaining for {queue_lane} model {model}",
+                                dedupe_key=f"pool_low:{queue_lane}:{model}",
+                                details={"model": model, "lane": queue_lane, "eligible_tokens": 1},
+                            )
                         try:
                             per_tok_safe = max(
                                 1,
@@ -3378,9 +3498,28 @@ class GenerationHandler:
                         f"{last_failover_error}（已尝试 {len(failed_token_ids)} 个账号均失败: "
                         f"{', '.join(failover_summary)}；没有其他可切换的账号）"
                     )
+                next_rec_sec, next_rec_at = await self._get_next_recovery_headers(
+                    for_image_generation=(generation_type != "video"),
+                    for_video_generation=(generation_type == "video"),
+                    model=model,
+                )
+                if next_rec_at:
+                    perf_trace["next_recovery_at"] = next_rec_at
                 debug_logger.log_error(f"[GENERATION] {error_msg}")
                 record_generation_result(
                     generation_type, "no_token", time.time() - start_time
+                )
+                record_pool_exhausted(generation_type)
+                self._notify_pool_alert(
+                    event="pool_exhausted",
+                    severity="critical",
+                    message=f"No eligible token available for {generation_type} model {model}",
+                    dedupe_key=f"pool_exhausted:{generation_type}:{model}",
+                    details={
+                        "model": model,
+                        "retry_after": no_token_retry_after,
+                        "next_recovery_at": next_rec_at,
+                    },
                 )
                 await self._log_request(
                     token_id=None,
@@ -3396,7 +3535,11 @@ class GenerationHandler:
                 if stream:
                     yield self._create_stream_chunk(f"错误: {error_msg}\n")
                 yield self._create_error_response(
-                    error_msg, status_code=503, retry_after=no_token_retry_after
+                    error_msg,
+                    status_code=503,
+                    retry_after=no_token_retry_after,
+                    next_recovery_at=next_rec_at,
+                    next_recovery_seconds=next_rec_sec,
                 )
                 return
 
@@ -3665,7 +3808,12 @@ class GenerationHandler:
                                 f"[GENERATION] 跳过 token 错误计数: token_id={token.id}, reason={str(raw_error_msg)[:200]}"
                             )
                     duration = time.time() - start_time
-                    record_generation_result(generation_type, "failed", duration)
+                    logged_status_code = int(generation_result.get("status_code") or 500)
+                    record_generation_result(
+                        generation_type,
+                        "invalid" if 400 <= logged_status_code < 500 else "failed",
+                        duration,
+                    )
                     perf_trace["status"] = "failed"
                     perf_trace["total_ms"] = int(duration * 1000)
                     perf_trace["error"] = error_msg
@@ -3677,16 +3825,18 @@ class GenerationHandler:
                         request_operation,
                         request_payload,
                         {"error": error_msg, "performance": perf_trace},
-                        500,
+                        logged_status_code,
                         duration,
                         log_id=request_log_state.get("id"),
-                        status_text="failed",
+                        status_text="invalid_request" if 400 <= logged_status_code < 500 else "failed",
                         progress=request_log_state.get("progress", 0),
                     )
                     if not generation_result.get("error_emitted"):
                         if stream:
                             yield self._create_stream_chunk(f"错误: {error_msg}\n")
-                        yield self._create_error_response(error_msg, status_code=500)
+                        yield self._create_error_response(
+                            error_msg, status_code=logged_status_code
+                        )
                     return
 
                 is_video = generation_type == "video"
@@ -3932,17 +4082,26 @@ class GenerationHandler:
                             f"{', '.join(failover_summary)}）"
                         )
                 else:
+                    is_auth_error_raw = bool(
+                        is_fatal_session_auth_error(e)
+                        or ("rpc=as29s" in str(e or "").lower() and "401" in str(e or ""))
+                        or ("code=401" in str(e or "").lower() and "登录认证失败" in str(e or ""))
+                    )
                     is_auth_failover_err = bool(
                         token
-                        and (
-                            is_fatal_session_auth_error(e)
-                            or ("rpc=as29s" in str(e or "").lower() and "401" in str(e or ""))
-                        )
+                        and is_auth_error_raw
                         and not getattr(e, "submission_uncertain", False)
                         and not getattr(e, "outcome_unknown", False)
                         and token_attempt < MAX_TOKEN_FAILOVER_ATTEMPTS - 1
                     )
                     if is_auth_failover_err:
+                        self._notify_pool_alert(
+                            event="token_auth_expired",
+                            severity="warning",
+                            message=f"Token #{token.id} ({getattr(token, 'email', '')}) hit 401 auth failure",
+                            dedupe_key=f"auth_expired:{token.id}",
+                            details={"token_id": token.id, "error": str(e)[:200]},
+                        )
                         quarantined = await self._maybe_quarantine_expired_token(
                             token, e
                         )
@@ -4063,6 +4222,10 @@ class GenerationHandler:
                     getattr(e, "submission_uncertain", False)
                     or getattr(e, "outcome_unknown", False)
                 )
+                is_terminal_auth_error = bool(
+                    is_fatal_session_auth_error(e)
+                    or ("code=401" in str(e or "").lower() and "登录认证失败" in str(e or ""))
+                )
                 is_overload_or_transient = (
                     not is_submission_uncertain
                     and (
@@ -4072,12 +4235,13 @@ class GenerationHandler:
                         or is_proxy_err
                         or is_captcha_queue_err
                         or is_captcha_err
+                        or is_terminal_auth_error
                     )
                 )
                 final_status_code = 503 if is_overload_or_transient else 500
                 final_retry_after = (
                     30
-                    if is_quota_error
+                    if (is_quota_error or is_terminal_auth_error)
                     else (10 if is_overload_or_transient else None)
                 )
                 duration = time.time() - start_time
@@ -4502,6 +4666,8 @@ class GenerationHandler:
             return ""
         if status_code == 499:
             return "client_cancelled"
+        if 400 <= status_code < 500:
+            return "invalid_request"
         text = ""
         if isinstance(response_data, dict):
             text = str(response_data.get("error") or response_data)
@@ -5040,6 +5206,29 @@ class GenerationHandler:
             ):
                 upload_concurrency = 2
             if images and len(images) > 0:
+                # Pre-upload quota guard: if another concurrent request just marked this
+                # token quota-exhausted while we initialized, skip the expensive upload
+                # immediately so the outer failover loop switches to a healthy token.
+                lb_ref = getattr(self, "load_balancer", None)
+                pre_upload_model = (
+                    (perf_trace.get("model") if isinstance(perf_trace, dict) else None)
+                    or model_config.get("model_name")
+                )
+                if (
+                    lb_ref is not None
+                    and hasattr(lb_ref, "is_token_quota_exhausted")
+                    and lb_ref.is_token_quota_exhausted(
+                        token.id,
+                        "image",
+                        model=pre_upload_model,
+                        credits=getattr(token, "credits", None),
+                    )
+                ):
+                    skip_err = RuntimeError(
+                        "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED (pre-upload cooldown skip)"
+                    )
+                    skip_err.pre_upload_skip = True
+                    raise skip_err
                 if stream:
                     yield self._create_stream_chunk(
                         f"上传 {len(images)} 张参考图片...\n"
@@ -5053,6 +5242,13 @@ class GenerationHandler:
                         aspect_ratio=effective_aspect_ratio,
                         concurrency_override=upload_concurrency,
                     )
+                )
+                record_upload_cache(
+                    hits=upload_cache_hits,
+                    misses=upload_cache_misses,
+                    duration_seconds=(time.time() - upload_started_at)
+                    if upload_cache_misses > 0
+                    else None,
                 )
                 image_inputs = _build_image_inputs(media_ids)
                 if stream:
@@ -5785,7 +5981,7 @@ class GenerationHandler:
                     if stream:
                         yield self._create_stream_chunk(f"{error_msg}\n")
                     self._mark_generation_failed(
-                        generation_result, error_msg, count_token_error=False
+                        generation_result, error_msg, count_token_error=False, status_code=400
                     )
                     yield self._create_error_response(error_msg, status_code=400)
                     return
@@ -5797,7 +5993,7 @@ class GenerationHandler:
                     if stream:
                         yield self._create_stream_chunk(f"{error_msg}\n")
                     self._mark_generation_failed(
-                        generation_result, error_msg, count_token_error=False
+                        generation_result, error_msg, count_token_error=False, status_code=400
                     )
                     yield self._create_error_response(error_msg, status_code=400)
                     return
@@ -5809,7 +6005,7 @@ class GenerationHandler:
                     if stream:
                         yield self._create_stream_chunk(f"{error_msg}\n")
                     self._mark_generation_failed(
-                        generation_result, error_msg, count_token_error=False
+                        generation_result, error_msg, count_token_error=False, status_code=400
                     )
                     yield self._create_error_response(error_msg, status_code=400)
                     return
@@ -5837,7 +6033,7 @@ class GenerationHandler:
                     if stream:
                         yield self._create_stream_chunk(f"{error_msg}\n")
                     self._mark_generation_failed(
-                        generation_result, error_msg, count_token_error=False
+                        generation_result, error_msg, count_token_error=False, status_code=400
                     )
                     yield self._create_error_response(error_msg, status_code=400)
                     return
@@ -5846,7 +6042,7 @@ class GenerationHandler:
                     if stream:
                         yield self._create_stream_chunk(f"{error_msg}\n")
                     self._mark_generation_failed(
-                        generation_result, error_msg, count_token_error=False
+                        generation_result, error_msg, count_token_error=False, status_code=400
                     )
                     yield self._create_error_response(error_msg, status_code=400)
                     return
@@ -5865,12 +6061,35 @@ class GenerationHandler:
                 reference_images = []
                 uploaded_video_images = []
                 hits = 0
+                misses = 0
+                if images:
+                    lb_ref = getattr(self, "load_balancer", None)
+                    pre_upload_model = (
+                        (perf_trace.get("model") if isinstance(perf_trace, dict) else None)
+                        or model_config.get("model_key")
+                    )
+                    if (
+                        lb_ref is not None
+                        and hasattr(lb_ref, "is_token_quota_exhausted")
+                        and lb_ref.is_token_quota_exhausted(
+                            token.id,
+                            "video",
+                            model=pre_upload_model,
+                            credits=getattr(token, "credits", None),
+                        )
+                    ):
+                        skip_err = RuntimeError(
+                            "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED (pre-upload cooldown skip)"
+                        )
+                        skip_err.pre_upload_skip = True
+                        raise skip_err
+                vid_upload_started_at = time.time()
 
                 # I2V: 首尾帧处理
                 if video_type == "i2v" and images:
                     if image_count == 1:
                         uploaded_video_images = [images[0]]
-                        media_ids, hits, _ = await self._upload_images_parallel(
+                        media_ids, hits, misses = await self._upload_images_parallel(
                             token=token,
                             project_id=project_id,
                             images=uploaded_video_images,
@@ -5881,7 +6100,7 @@ class GenerationHandler:
                         debug_logger.log_info(f"[I2V] 仅上传首帧: {start_media_id}")
                     elif image_count == 2:
                         uploaded_video_images = list(images[:2])
-                        media_ids, hits, _ = await self._upload_images_parallel(
+                        media_ids, hits, misses = await self._upload_images_parallel(
                             token=token,
                             project_id=project_id,
                             images=uploaded_video_images,
@@ -5896,7 +6115,7 @@ class GenerationHandler:
                 # R2V: 多图处理
                 elif video_type == "r2v" and images:
                     uploaded_video_images = list(images)
-                    media_ids, hits, _ = await self._upload_images_parallel(
+                    media_ids, hits, misses = await self._upload_images_parallel(
                         token=token,
                         project_id=project_id,
                         images=uploaded_video_images,
@@ -5917,7 +6136,7 @@ class GenerationHandler:
                 # Omni R2V / Edit: 参考图上传到 project，随后走当前参考图/编辑视频 RPC
                 elif video_type in {"omni", "edit"} and images:
                     uploaded_video_images = list(images)
-                    media_ids, hits, _ = await self._upload_images_parallel(
+                    media_ids, hits, misses = await self._upload_images_parallel(
                         token=token,
                         project_id=project_id,
                         images=uploaded_video_images,
@@ -5933,6 +6152,14 @@ class GenerationHandler:
                     ]
                     debug_logger.log_info(
                         f"[VIDEO {video_type.upper()}] 上传了 {len(reference_images)} 张参考图片"
+                    )
+                if hits or misses:
+                    record_upload_cache(
+                        hits=hits,
+                        misses=misses,
+                        duration_seconds=(time.time() - vid_upload_started_at)
+                        if misses > 0
+                        else None,
                     )
                 return hits
 
@@ -6110,7 +6337,7 @@ class GenerationHandler:
                     if stream:
                         yield self._create_stream_chunk(f"{error_msg}\n")
                     self._mark_generation_failed(
-                        generation_result, error_msg, count_token_error=False
+                        generation_result, error_msg, count_token_error=False, status_code=400
                     )
                     yield self._create_error_response(error_msg, status_code=400)
                     return
@@ -6811,6 +7038,8 @@ class GenerationHandler:
         error_message: str,
         status_code: int = 500,
         retry_after: Optional[int] = None,
+        next_recovery_at: Optional[str] = None,
+        next_recovery_seconds: Optional[int] = None,
     ) -> str:
         """创建错误响应"""
         import json
@@ -6825,6 +7054,10 @@ class GenerationHandler:
         }
         if retry_after is not None and int(retry_after) > 0:
             error_payload["retry_after"] = int(retry_after)
+        if next_recovery_at:
+            error_payload["next_recovery_at"] = str(next_recovery_at)
+        if next_recovery_seconds is not None and int(next_recovery_seconds) > 0:
+            error_payload["next_recovery_seconds"] = int(next_recovery_seconds)
 
         error = {"error": error_payload}
 
