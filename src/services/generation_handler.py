@@ -2617,6 +2617,8 @@ class GenerationHandler:
                     "enforce_concurrency_filter": False,
                     "track_pending": True,
                     "exclude_token_ids": failed_token_ids,
+                    "skip_quota_exhausted": True,
+                    "allow_quota_probe": token_attempt == 0,
                 }
                 if preferred_tiebreak_token_id is not None:
                     select_kwargs["preferred_tiebreak_token_id"] = (
@@ -2632,6 +2634,8 @@ class GenerationHandler:
                     track_pending=True,
                     exclude_token_ids=failed_token_ids,
                     preferred_token_id=extend_origin[0] if extend_origin else None,
+                    skip_quota_exhausted=True,
+                    allow_quota_probe=(token_attempt == 0),
                 )
             perf_trace["token_select_ms"] = int(
                 (time.time() - token_select_started_at) * 1000
@@ -2639,6 +2643,7 @@ class GenerationHandler:
 
             if not token:
                 error_msg = None
+                no_token_retry_after = 10
                 if self.load_balancer and hasattr(
                     self.load_balancer, "get_unavailable_reason"
                 ):
@@ -2647,6 +2652,18 @@ class GenerationHandler:
                         for_video_generation=(generation_type == "video"),
                         model=model,
                     )
+                if self.load_balancer and hasattr(
+                    self.load_balancer, "get_quota_cooldown_retry_after"
+                ):
+                    cooldown_retry = (
+                        await self.load_balancer.get_quota_cooldown_retry_after(
+                            for_image_generation=(generation_type != "video"),
+                            for_video_generation=(generation_type == "video"),
+                            model=model,
+                        )
+                    )
+                    if cooldown_retry is not None:
+                        no_token_retry_after = cooldown_retry
                 if not error_msg:
                     error_msg = self._get_no_token_error_message(generation_type)
                 if last_failover_error:
@@ -2671,7 +2688,9 @@ class GenerationHandler:
                 )
                 if stream:
                     yield self._create_stream_chunk(f"错误: {error_msg}\n")
-                yield self._create_error_response(error_msg, status_code=503)
+                yield self._create_error_response(
+                    error_msg, status_code=503, retry_after=no_token_retry_after
+                )
                 return
 
             debug_logger.log_info(f"[GENERATION] 已选择Token: {token.id} ({token.email})")
@@ -2896,10 +2915,10 @@ class GenerationHandler:
                 is_video = generation_type == "video"
                 await self.token_manager.record_usage(token.id, is_video=is_video)
 
-                # 重置错误计数 (请求成功时清空连续错误计数)
+                # 重置错误计数 (请求成功时递增成功计数并清空连续错误计数)
                 await self.token_manager.record_success(token.id)
                 self.load_balancer.clear_quota_cooldown(
-                    token.id, "video" if is_video else "image"
+                    token.id, "video" if is_video else "image", model=model
                 )
                 egress_mgr = getattr(self, "egress_failover_manager", None)
                 if egress_mgr is not None and hasattr(egress_mgr, "record_generation_success"):
@@ -2993,9 +3012,12 @@ class GenerationHandler:
                 error_msg = f"生成失败: {str(e)}"
                 debug_logger.log_error(f"[GENERATION] 生成失败: {error_msg}")
                 is_quota_error = self._is_quota_exhausted_error(e)
+                is_risk_error = self._is_unusual_activity_error(e)
+                is_proxy_err = is_proxy_transport_error(e)
+                is_captcha_queue_err = self._is_captcha_queue_timeout_error(e)
                 if (
                     token
-                    and (is_quota_error or self._is_unusual_activity_error(e))
+                    and (is_quota_error or is_risk_error)
                     # 提交结果不确定时换号可能导致重复生成
                     and not getattr(e, "submission_uncertain", False)
                     and not getattr(e, "outcome_unknown", False)
@@ -3012,7 +3034,10 @@ class GenerationHandler:
                             else await self._refresh_token_credits(token)
                         )
                         self.load_balancer.mark_quota_cooldown(
-                            token.id, scope, credits=credits
+                            token.id,
+                            scope,
+                            credits=credits,
+                            model=model if is_daily_model_quota else None,
                         )
                         failover_reason = "每日模型限额" if is_daily_model_quota else "配额耗尽"
                         failover_notice = "当前账号配额已用尽，正在切换其他账号重试...\n"
@@ -3052,8 +3077,6 @@ class GenerationHandler:
                             f"{', '.join(failover_summary)}）"
                         )
                 else:
-                    is_proxy_err = is_proxy_transport_error(e)
-                    is_captcha_queue_err = self._is_captcha_queue_timeout_error(e)
                     if (
                         token
                         and (is_proxy_err or is_captcha_queue_err)
@@ -3105,7 +3128,7 @@ class GenerationHandler:
                     images,
                 )
                 if token:
-                    if is_proxy_transport_error(e):
+                    if is_proxy_err:
                         mgr = getattr(self, "egress_failover_manager", None)
                         if mgr is not None:
                             await mgr.record_proxy_failure(token.id, str(e))
@@ -3121,6 +3144,27 @@ class GenerationHandler:
                         )
 
                 # 先将最终失败状态落库，再返回错误响应，避免日志停在 102。
+                # 配额/风控/代理瞬断/打码队列超时耗尽后统一返回 503 + Retry-After，避免向上游误报 500；
+                # 但提交结果不确定时保留 500，避免上游盲目重试造成重复生成。
+                is_submission_uncertain = bool(
+                    getattr(e, "submission_uncertain", False)
+                    or getattr(e, "outcome_unknown", False)
+                )
+                is_overload_or_transient = (
+                    not is_submission_uncertain
+                    and (
+                        is_quota_error
+                        or is_risk_error
+                        or is_proxy_err
+                        or is_captcha_queue_err
+                    )
+                )
+                final_status_code = 503 if is_overload_or_transient else 500
+                final_retry_after = (
+                    30
+                    if is_quota_error
+                    else (10 if is_overload_or_transient else None)
+                )
                 duration = time.time() - start_time
                 record_generation_result(generation_type or "unknown", "failed", duration)
                 perf_trace["status"] = "failed"
@@ -3134,7 +3178,7 @@ class GenerationHandler:
                     request_operation if generation_type else "generate_unknown",
                     request_payload if "request_payload" in locals() else {"model": model},
                     {"error": error_msg, "performance": perf_trace},
-                    500,
+                    final_status_code,
                     duration,
                     log_id=request_log_state.get("id"),
                     status_text="failed",
@@ -3142,7 +3186,11 @@ class GenerationHandler:
                 )
                 if stream:
                     yield self._create_stream_chunk(f"错误: {error_msg}\n")
-                yield self._create_error_response(error_msg, status_code=500)
+                yield self._create_error_response(
+                    error_msg,
+                    status_code=final_status_code,
+                    retry_after=final_retry_after,
+                )
             finally:
                 if token is not None and hasattr(self.token_manager, "persist_rotated_cookies"):
                     try:

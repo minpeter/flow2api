@@ -1939,12 +1939,14 @@ class TokenManager:
             await self.disable_token(token_id)
 
     async def record_success(self, token_id: int):
-        """Record successful request (reset consecutive error count)
+        """Record successful request (increment success_count, stamp last_success_at, reset consecutive error count).
 
-        This method resets error_count to 0, which is used for auto-disable threshold checking.
-        Note: today_error_count and historical statistics are NOT reset.
+        Note: today_error_count and historical error_count are NOT reset.
         """
-        await self.db.reset_error_count(token_id)
+        if self._has_async_db_method("record_token_success"):
+            await self.db.record_token_success(token_id)
+        else:
+            await self.db.reset_error_count(token_id)
 
     async def ban_token_for_429(self, token_id: int):
         """因429错误立即禁用token

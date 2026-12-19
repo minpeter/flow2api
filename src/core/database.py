@@ -2163,7 +2163,7 @@ class Database:
 
         This is called when:
         - Token is manually enabled by admin
-        - Request succeeds (resets consecutive error counter)
+        - Token cookies are refreshed
 
         Note: error_count (total historical errors) is NEVER reset
         """
@@ -2174,6 +2174,34 @@ class Database:
             """,
                 (token_id,),
             )
+            await db.commit()
+
+    async def record_token_success(self, token_id: int):
+        """Record a successful request for a token.
+
+        Increments success_count, updates last_success_at, and resets
+        consecutive_error_count to 0 while preserving historical error counts.
+        """
+        async with self._connect(write=True) as db:
+            cursor = await db.execute(
+                """
+                UPDATE token_stats
+                SET success_count = COALESCE(success_count, 0) + 1,
+                    consecutive_error_count = 0,
+                    last_success_at = CURRENT_TIMESTAMP
+                WHERE token_id = ?
+            """,
+                (token_id,),
+            )
+            if cursor.rowcount == 0:
+                await db.execute(
+                    """
+                    INSERT INTO token_stats (
+                        token_id, success_count, consecutive_error_count, last_success_at
+                    ) VALUES (?, 1, 0, CURRENT_TIMESTAMP)
+                """,
+                    (token_id,),
+                )
             await db.commit()
 
     # Config operations

@@ -12,10 +12,14 @@ from src.services.generation_handler import (
     GenerationHandler,
 )
 from src.services.load_balancer import (
+    QUOTA_EXHAUSTED_RETRY_AFTER_SECONDS,
+    QUOTA_PROBE_INTERVAL_SECONDS,
     RISK_COOLDOWN_MAX_SECONDS,
     RISK_COOLDOWN_SECONDS,
     LoadBalancer,
 )
+from src.core.database import Database
+from src.core.models import Token
 from src.services.token_manager import TokenManager
 
 
@@ -106,7 +110,9 @@ class TokenQuotaFailoverTests(unittest.IsolatedAsyncioTestCase):
         error = json.loads(chunks[-1])["error"]
         self.assertIn("PUBLIC_ERROR_USER_QUOTA_REACHED", error["message"])
         self.assertIn(f"已尝试 {MAX_TOKEN_FAILOVER_ATTEMPTS} 个账号均失败", error["message"])
-        self.assertEqual(handler._log_request.await_args.args[4], 500)
+        self.assertEqual(error["status_code"], 503)
+        self.assertEqual(error["retry_after"], 30)
+        self.assertEqual(handler._log_request.await_args.args[4], 503)
         # 最后一个失败账号也要记录在性能追踪里
         perf = handler._log_request.await_args.args[3]["performance"]
         self.assertEqual(len(perf["token_failovers"]), MAX_TOKEN_FAILOVER_ATTEMPTS)
@@ -471,6 +477,177 @@ class TokenCooldownPollingTests(unittest.IsolatedAsyncioTestCase):
                             for_image_generation=True, exclude_token_ids={1, 2, 3}
                         )
                         self.assertIn(picked.id, (4, 5))
+
+
+class ModelScopedQuotaFailFastAndStatsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_per_model_daily_quota_only_cools_that_model_not_other_models(self):
+        handler, _ = _build_handler([_token(1), _token(2)], set())
+        lb = handler.load_balancer
+
+        lb.mark_quota_cooldown(1, "image", credits=None, model="nano-banana-3")
+
+        self.assertTrue(lb._in_quota_cooldown(1, "image", credits=16730, model="nano-banana-3"))
+        self.assertTrue(lb._in_quota_cooldown(1, "image", credits=16730))
+        self.assertFalse(
+            lb._in_quota_cooldown(
+                1, "image", credits=16730, model="gemini-3.0-pro-image-landscape"
+            )
+        )
+
+        # Other image models can still pick token 1 even with skip_quota_exhausted=True
+        picked_other = await lb.select_token(
+            for_image_generation=True,
+            model="gemini-3.0-pro-image-landscape",
+            exclude_token_ids={2},
+            skip_quota_exhausted=True,
+        )
+        self.assertIsNotNone(picked_other)
+        self.assertEqual(picked_other.id, 1)
+
+        # nano-banana-3 skips token 1 and returns None when token 2 is excluded
+        picked_same = await lb.select_token(
+            for_image_generation=True,
+            model="nano-banana-3",
+            exclude_token_ids={2},
+            skip_quota_exhausted=True,
+            allow_quota_probe=False,
+        )
+        self.assertIsNone(picked_same)
+
+    async def test_all_exhausted_fails_fast_with_503_retry_after_and_probes_after_interval(self):
+        handler, _ = _build_handler([_token(1), _token(2)], set())
+        seen_tokens = []
+        fail_all = True
+
+        async def fake_image(self_handler, token, *args, generation_result=None, **kwargs):
+            seen_tokens.append(token.id)
+            if fail_all:
+                raise RuntimeError(
+                    "Flow frontend RPC rejected: rpc=ogiZ0b, error=PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED"
+                )
+            self_handler._mark_generation_succeeded(generation_result)
+            yield f"ok-from-token-{token.id}"
+
+        handler._handle_image_generation = fake_image.__get__(handler, GenerationHandler)
+
+        with patch("src.services.generation_handler.record_generation_result"):
+            # Request 1 discovers both tokens are exhausted on nano-banana-3
+            chunks1 = [
+                c
+                async for c in handler.handle_generation(
+                    model="nano-banana-3", prompt="first", stream=False
+                )
+            ]
+        self.assertEqual(set(seen_tokens), {1, 2})
+        err1 = json.loads(chunks1[-1])["error"]
+        self.assertEqual(err1["status_code"], 503)
+        self.assertEqual(err1["retry_after"], QUOTA_EXHAUSTED_RETRY_AFTER_SECONDS)
+
+        # Request 2 immediately fails fast without touching either token
+        seen_tokens.clear()
+        with patch("src.services.generation_handler.record_generation_result"):
+            chunks2 = [
+                c
+                async for c in handler.handle_generation(
+                    model="nano-banana-3", prompt="second", stream=False
+                )
+            ]
+        self.assertEqual(seen_tokens, [])
+        err2 = json.loads(chunks2[-1])["error"]
+        self.assertEqual(err2["status_code"], 503)
+        self.assertEqual(err2["retry_after"], QUOTA_EXHAUSTED_RETRY_AFTER_SECONDS)
+        self.assertIn("nano-banana-3", err2["message"])
+
+        # Another model on the same tokens is NOT blocked by nano-banana-3 daily quota
+        fail_all = False
+        seen_tokens.clear()
+        with patch("src.services.generation_handler.record_generation_result"):
+            chunks_other = [
+                c
+                async for c in handler.handle_generation(
+                    model="gemini-3.0-pro-image-landscape", prompt="other", stream=False
+                )
+            ]
+        self.assertEqual(len(seen_tokens), 1)
+        self.assertTrue(chunks_other[-1].startswith("ok-from-token-"))
+
+        # After QUOTA_PROBE_INTERVAL_SECONDS elapses, nano-banana-3 allows a recovery probe
+        for key in list(handler.load_balancer._quota_last_probe):
+            handler.load_balancer._quota_last_probe[key] -= (
+                QUOTA_PROBE_INTERVAL_SECONDS + 5
+            )
+        seen_tokens.clear()
+        with patch("src.services.generation_handler.record_generation_result"):
+            chunks3 = [
+                c
+                async for c in handler.handle_generation(
+                    model="nano-banana-3", prompt="probe", stream=False
+                )
+            ]
+        self.assertEqual(len(seen_tokens), 1)
+        self.assertTrue(chunks3[-1].startswith("ok-from-token-"))
+        self.assertFalse(
+            handler.load_balancer._in_quota_cooldown(
+                seen_tokens[0], "image", credits=16730, model="nano-banana-3"
+            )
+        )
+
+    async def test_risk_failover_exhaustion_returns_503_with_retry_after_not_500(self):
+        tokens = [_token(i) for i in range(1, 7)]
+        handler, attempted = _build_handler(
+            tokens, set(), errors_by_token={t.id: UNUSUAL_ERROR for t in tokens}
+        )
+
+        chunks = await _collect(handler)
+
+        self.assertEqual(len(attempted), MAX_RISK_FAILOVER_ATTEMPTS)
+        err = json.loads(chunks[-1])["error"]
+        self.assertEqual(err["status_code"], 503)
+        self.assertEqual(err["retry_after"], 10)
+        self.assertEqual(handler._log_request.await_args.args[4], 503)
+
+    async def test_record_token_success_increments_success_count_and_timestamps(self):
+        db = Database(":memory:")
+        await db.init_db()
+        try:
+            token_id = await db.add_token(
+                Token(
+                    st="st-test",
+                    at="at-test",
+                    email="stats@example.com",
+                    name="stats",
+                )
+            )
+            tm = TokenManager.__new__(TokenManager)
+            tm.db = db
+
+            await db.increment_error_count(token_id)
+            stats_err = await db.get_token_stats(token_id)
+            self.assertEqual(stats_err.consecutive_error_count, 1)
+            self.assertEqual(stats_err.error_count, 1)
+            self.assertEqual(stats_err.success_count, 0)
+
+            await tm.record_success(token_id)
+            stats = await db.get_token_stats(token_id)
+            self.assertIsNotNone(stats)
+            self.assertEqual(stats.success_count, 1)
+            self.assertEqual(stats.consecutive_error_count, 0)
+            self.assertEqual(stats.error_count, 1)
+            self.assertIsNotNone(stats.last_success_at)
+
+            # Even if token_stats row were missing for an existing token, record_success recreates it
+            async with db._connect(write=True) as conn:
+                await conn.execute("DELETE FROM token_stats WHERE token_id = ?", (token_id,))
+                await conn.commit()
+
+            await tm.record_success(token_id)
+            stats2 = await db.get_token_stats(token_id)
+            self.assertIsNotNone(stats2)
+            self.assertEqual(stats2.success_count, 1)
+            self.assertEqual(stats2.consecutive_error_count, 0)
+            self.assertIsNotNone(stats2.last_success_at)
+        finally:
+            await db.close()
 
 
 if __name__ == "__main__":

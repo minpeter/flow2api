@@ -18,6 +18,10 @@ from ..core.logger import debug_logger
 # 配额耗尽 (PUBLIC_ERROR_USER_QUOTA_REACHED) 后降低该 token 优先级的最长时长；
 # 期间余额回升（充值/额度刷新）会提前解除
 QUOTA_COOLDOWN_SECONDS = 6 * 3600
+# 全员配额耗尽后，单个账号允许再次做一次恢复探测的最小间隔（秒），避免每次请求都浪费打码/上传
+QUOTA_PROBE_INTERVAL_SECONDS = 900
+# 全员配额冷却时返回给上游的建议 Retry-After（秒）
+QUOTA_EXHAUSTED_RETRY_AFTER_SECONDS = 60
 # 风控拒绝 (PUBLIC_ERROR_UNUSUAL_ACTIVITY) 后降低该 token 优先级的时长：
 # 连续被拒按倍数递增 (5m -> 15m -> 45m -> 60m)，成功一次即重置
 RISK_COOLDOWN_SECONDS = 300
@@ -42,12 +46,14 @@ class LoadBalancer:
             "default": None,
         }
         self._rr_lock = asyncio.Lock()
-        # (token_id, "image"/"video") -> monotonic expiry; quota-exhausted tokens sort last
+        # (token_id, "image"/"video" 或 "image:<model>"/"video:<model>") -> monotonic expiry
         self._quota_cooldown: Dict[tuple[int, str], float] = {}
         # 配额耗尽时记录的余额；余额高于该值说明已充值，解除冷却
         self._quota_credits: Dict[tuple[int, str], int] = {}
         # 显式标记配额/每日限额耗尽（包含 credits=None 的每日模型限额冷却）
         self._quota_exhausted: set[tuple[int, str]] = set()
+        # 配额耗尽 key 最近一次标记/探测的 monotonic 时间戳，用于限频恢复探测
+        self._quota_last_probe: Dict[tuple[int, str], float] = {}
         # 连续风控次数，用于递增风控冷却
         self._risk_streak: Dict[tuple[int, str], int] = {}
 
@@ -59,26 +65,86 @@ class LoadBalancer:
             return "video"
         return None
 
+    @staticmethod
+    def _normalize_model(model: Optional[str]) -> Optional[str]:
+        cleaned = str(model or "").strip().lower()
+        return cleaned or None
+
+    @classmethod
+    def _quota_scope_key(
+        cls, token_id: int, scope: str, model: Optional[str] = None
+    ) -> tuple[int, str]:
+        norm_model = cls._normalize_model(model)
+        if norm_model:
+            return (token_id, f"{scope}:{norm_model}")
+        return (token_id, scope)
+
+    def _matching_cooldown_keys(
+        self, token_id: int, scope: Optional[str], model: Optional[str] = None
+    ) -> list[tuple[int, str]]:
+        if scope is None:
+            return []
+        norm_model = self._normalize_model(model)
+        if norm_model:
+            return [(token_id, scope), (token_id, f"{scope}:{norm_model}")]
+        prefix = f"{scope}:"
+        keys = [(token_id, scope)]
+        for key in list(self._quota_cooldown):
+            if key[0] == token_id and key[1].startswith(prefix):
+                keys.append(key)
+        return keys
+
+    def _is_key_in_cooldown(
+        self, key: tuple[int, str], credits: Optional[int] = None
+    ) -> bool:
+        expires_at = self._quota_cooldown.get(key)
+        if expires_at is None:
+            return False
+        if time.monotonic() >= expires_at:
+            self._quota_cooldown.pop(key, None)
+            self._quota_credits.pop(key, None)
+            self._quota_last_probe.pop(key, None)
+            self._quota_exhausted.discard(key)
+            return False
+        exhausted_credits = self._quota_credits.get(key)
+        if (
+            exhausted_credits is not None
+            and credits is not None
+            and credits > exhausted_credits
+        ):
+            # 余额比耗尽时高，说明已充值或额度已刷新
+            self._quota_cooldown.pop(key, None)
+            self._quota_credits.pop(key, None)
+            self._quota_last_probe.pop(key, None)
+            self._quota_exhausted.discard(key)
+            return False
+        return True
+
     def mark_quota_cooldown(
         self,
         token_id: int,
         scope: str,
         seconds: float = QUOTA_COOLDOWN_SECONDS,
         credits: Optional[int] = None,
+        model: Optional[str] = None,
     ):
-        """配额耗尽后让该 token 排在候选末尾（不剔除，避免全部冷却时无号可用）。
+        """配额耗尽后标记该 token 冷却。
 
-        传入当时的余额后，余额回升即提前解除冷却。
+        - 普通积分配额耗尽（model=None）冷却整个 scope，余额回升即提前解除。
+        - 每日模型限额（传入 model）仅冷却 (token_id, scope:model)，不影响同账号其他模型。
         """
-        key = (token_id, scope)
-        self._quota_cooldown[key] = time.monotonic() + seconds
+        key = self._quota_scope_key(token_id, scope, model=model)
+        now = time.monotonic()
+        self._quota_cooldown[key] = now + seconds
         self._quota_exhausted.add(key)
+        self._quota_last_probe[key] = now
         if credits is None:
             self._quota_credits.pop(key, None)
         else:
             self._quota_credits[key] = credits
+        target_label = f"{scope}:{self._normalize_model(model)}" if self._normalize_model(model) else scope
         debug_logger.log_warning(
-            f"[LOAD_BALANCER] Token {token_id} {scope} 配额耗尽 (余额: {credits})，"
+            f"[LOAD_BALANCER] Token {token_id} {target_label} 配额耗尽 (余额: {credits})，"
             f"冷却 {int(seconds)}s 内优先使用其他账号"
         )
 
@@ -103,41 +169,77 @@ class LoadBalancer:
         )
         return seconds
 
-    def clear_quota_cooldown(self, token_id: int, scope: Optional[str] = None):
-        for state in (self._quota_cooldown, self._quota_credits, self._risk_streak):
+    def clear_quota_cooldown(
+        self,
+        token_id: int,
+        scope: Optional[str] = None,
+        model: Optional[str] = None,
+    ):
+        norm_model = self._normalize_model(model)
+
+        def _matches(key: tuple[int, str]) -> bool:
+            if key[0] != token_id:
+                return False
+            if scope is None:
+                return True
+            if norm_model:
+                return key[1] == scope or key[1] == f"{scope}:{norm_model}"
+            return key[1] == scope or key[1].startswith(f"{scope}:")
+
+        for state in (
+            self._quota_cooldown,
+            self._quota_credits,
+            self._risk_streak,
+            self._quota_last_probe,
+        ):
             for key in list(state):
-                if key[0] == token_id and (scope is None or key[1] == scope):
+                if _matches(key):
                     state.pop(key, None)
         for key in list(self._quota_exhausted):
-            if key[0] == token_id and (scope is None or key[1] == scope):
+            if _matches(key):
                 self._quota_exhausted.discard(key)
 
     def _in_quota_cooldown(
-        self, token_id: int, scope: Optional[str], credits: Optional[int] = None
+        self,
+        token_id: int,
+        scope: Optional[str],
+        credits: Optional[int] = None,
+        model: Optional[str] = None,
     ) -> bool:
         if scope is None:
             return False
-        key = (token_id, scope)
-        expires_at = self._quota_cooldown.get(key)
-        if expires_at is None:
-            return False
-        if time.monotonic() >= expires_at:
-            self._quota_cooldown.pop(key, None)
-            self._quota_credits.pop(key, None)
-            self._quota_exhausted.discard(key)
-            return False
-        exhausted_credits = self._quota_credits.get(key)
-        if (
-            exhausted_credits is not None
-            and credits is not None
-            and credits > exhausted_credits
-        ):
-            # 余额比耗尽时高，说明已充值或额度已刷新
-            self._quota_cooldown.pop(key, None)
-            self._quota_credits.pop(key, None)
-            self._quota_exhausted.discard(key)
-            return False
-        return True
+        for key in self._matching_cooldown_keys(token_id, scope, model=model):
+            if self._is_key_in_cooldown(key, credits=credits):
+                return True
+        return False
+
+    def _get_active_quota_exhausted_keys(
+        self,
+        token_id: int,
+        scope: Optional[str],
+        credits: Optional[int] = None,
+        model: Optional[str] = None,
+    ) -> list[tuple[int, str]]:
+        if scope is None:
+            return []
+        active_keys = [
+            key
+            for key in self._matching_cooldown_keys(token_id, scope, model=model)
+            if self._is_key_in_cooldown(key, credits=credits)
+        ]
+        scope_key = (token_id, scope)
+        risk_streak = (
+            self._risk_streak.get(scope_key, 0) if scope_key in active_keys else 0
+        )
+        return [
+            key
+            for key in active_keys
+            if (
+                key in self._quota_exhausted
+                or key in self._quota_credits
+                or (key == scope_key and risk_streak == 0)
+            )
+        ]
 
     async def _get_pending_count(
         self, token_id: int, for_image_generation: bool, for_video_generation: bool
@@ -282,6 +384,8 @@ class LoadBalancer:
         exclude_token_ids: Optional[Iterable[int]] = None,
         preferred_token_id: Optional[int] = None,
         preferred_tiebreak_token_id: Optional[int] = None,
+        skip_quota_exhausted: bool = False,
+        allow_quota_probe: bool = False,
     ) -> Optional[Token]:
         """
         Select a token using load-aware balancing
@@ -374,22 +478,28 @@ class LoadBalancer:
                 for_image_generation=for_image_generation,
                 for_video_generation=for_video_generation,
             )
-            in_cooldown = self._in_quota_cooldown(
-                token.id, scope, getattr(token, "credits", None)
-            )
-            key = (token.id, scope) if scope is not None else None
+            active_cooldown_keys = [
+                k
+                for k in self._matching_cooldown_keys(token.id, scope, model=model)
+                if self._is_key_in_cooldown(k, getattr(token, "credits", None))
+            ]
+            in_cooldown = bool(active_cooldown_keys)
+            scope_key = (token.id, scope) if scope is not None else None
             risk_streak = (
-                self._risk_streak.get(key, 0) if (in_cooldown and key is not None) else 0
+                self._risk_streak.get(scope_key, 0)
+                if (in_cooldown and scope_key is not None and scope_key in active_cooldown_keys)
+                else 0
             )
-            quota_exhausted = bool(
-                in_cooldown
-                and key is not None
-                and (
-                    key in self._quota_exhausted
-                    or key in self._quota_credits
-                    or risk_streak == 0
+            quota_exhausted_keys = [
+                k
+                for k in active_cooldown_keys
+                if (
+                    k in self._quota_exhausted
+                    or k in self._quota_credits
+                    or (k == scope_key and risk_streak == 0)
                 )
-            )
+            ]
+            quota_exhausted = bool(quota_exhausted_keys)
             cooldown_rank = (
                 (1, 1 if quota_exhausted else 0, risk_streak)
                 if in_cooldown
@@ -402,6 +512,8 @@ class LoadBalancer:
                     "remaining": remaining,
                     "needs_refresh": self.token_manager.needs_at_refresh(token),
                     "quota_cooldown": in_cooldown,
+                    "quota_exhausted": quota_exhausted,
+                    "quota_exhausted_keys": quota_exhausted_keys,
                     "risk_streak": risk_streak,
                     "cooldown_rank": cooldown_rank,
                     "random": random.random(),
@@ -418,6 +530,46 @@ class LoadBalancer:
                 f"[LOAD_BALANCER] ❌ 没有可用的Token (图片生成={for_image_generation}, 视频生成={for_video_generation})"
             )
             return None
+
+        quota_probe_mode = False
+        if skip_quota_exhausted:
+            non_exhausted = [
+                item for item in available_tokens if not item["quota_exhausted"]
+            ]
+            if non_exhausted:
+                available_tokens = non_exhausted
+            elif allow_quota_probe:
+                now = time.monotonic()
+                eligible_probes = []
+                for item in available_tokens:
+                    last_probe = max(
+                        (
+                            self._quota_last_probe.get(k, 0.0)
+                            for k in item["quota_exhausted_keys"]
+                        ),
+                        default=0.0,
+                    )
+                    if now - last_probe >= QUOTA_PROBE_INTERVAL_SECONDS:
+                        eligible_probes.append((last_probe, item))
+                if not eligible_probes:
+                    debug_logger.log_info(
+                        f"[LOAD_BALANCER] ❌ 所有候选Token均处于配额/每日限额冷却期且未到探测间隔"
+                        f" (model={model}, scope={scope})"
+                    )
+                    return None
+                eligible_probes.sort(key=lambda pair: (pair[0], pair[1]["token"].id or 0))
+                available_tokens = [pair[1] for pair in eligible_probes]
+                quota_probe_mode = True
+                debug_logger.log_info(
+                    f"[LOAD_BALANCER] 🔎 所有候选Token均处于配额冷却期，放行 {len(available_tokens)} 个到期探测候选"
+                    f" (model={model}, scope={scope})"
+                )
+            else:
+                debug_logger.log_info(
+                    f"[LOAD_BALANCER] ❌ 剩余候选Token均处于配额/每日限额冷却期，跳过无效重试"
+                    f" (model={model}, scope={scope})"
+                )
+                return None
 
         # 最低 in-flight 优先；有并发上限时，剩余槽位更多的 token 优先；最后随机打散
         call_mode = config.call_logic_mode
@@ -517,6 +669,11 @@ class LoadBalancer:
                     token.id, for_image_generation, for_video_generation
                 )
 
+            if quota_probe_mode and item.get("quota_exhausted_keys"):
+                probe_now = time.monotonic()
+                for qkey in item["quota_exhausted_keys"]:
+                    self._quota_last_probe[qkey] = probe_now
+
             debug_logger.log_info(
                 f"[LOAD_BALANCER] ✅ 已选择Token {token.id} ({token.email}) - "
                 f"余额: {token.credits}, inflight={item['inflight']}"
@@ -528,6 +685,54 @@ class LoadBalancer:
         )
         return None
 
+    async def get_quota_cooldown_retry_after(
+        self,
+        *,
+        for_image_generation: bool = False,
+        for_video_generation: bool = False,
+        model: Optional[str] = None,
+    ) -> Optional[int]:
+        """当所有符合能力的账号都处于配额/每日限额冷却期时，返回建议的 Retry-After 秒数。"""
+        scope = self._scope(for_image_generation, for_video_generation)
+        if scope is None:
+            return None
+        active_tokens = await self.token_manager.get_active_tokens()
+        if not active_tokens:
+            return None
+
+        capability_tokens = []
+        for token in active_tokens:
+            normalized_tier = normalize_user_paygate_tier(token.user_paygate_tier)
+            if model and not supports_model_for_tier(model, normalized_tier):
+                continue
+            if for_image_generation and not token.image_enabled:
+                continue
+            if for_video_generation and not token.video_enabled:
+                continue
+            capability_tokens.append(token)
+
+        if not capability_tokens:
+            return None
+
+        now = time.monotonic()
+        min_remaining: Optional[float] = None
+        for token in capability_tokens:
+            exhausted_keys = self._get_active_quota_exhausted_keys(
+                token.id, scope, getattr(token, "credits", None), model=model
+            )
+            if not exhausted_keys:
+                return None
+            token_wait = max(
+                max(0.0, self._quota_cooldown.get(k, now) - now)
+                for k in exhausted_keys
+            )
+            if min_remaining is None or token_wait < min_remaining:
+                min_remaining = token_wait
+
+        if min_remaining is None:
+            return None
+        return max(5, min(QUOTA_EXHAUSTED_RETRY_AFTER_SECONDS, int(min_remaining) or 5))
+
     async def get_unavailable_reason(
         self,
         *,
@@ -535,7 +740,7 @@ class LoadBalancer:
         for_video_generation: bool = False,
         model: Optional[str] = None,
     ) -> Optional[str]:
-        """给出更明确的“无可用账号”原因，优先用于分辨率/tier 档位提示。"""
+        """给出更明确的“无可用账号”原因，优先用于分辨率/tier 档位与配额冷却提示。"""
         active_tokens = await self.token_manager.get_active_tokens()
         if not active_tokens:
             return None
@@ -565,5 +770,22 @@ class LoadBalancer:
                 return "当前有符合档位的账号，但图片生成功能已全部禁用。"
             if for_video_generation:
                 return "当前有符合档位的账号，但视频生成功能已全部禁用。"
+
+        scope = self._scope(for_image_generation, for_video_generation)
+        if capability_tokens and scope is not None:
+            all_exhausted = all(
+                bool(
+                    self._get_active_quota_exhausted_keys(
+                        token.id, scope, getattr(token, "credits", None), model=model
+                    )
+                )
+                for token in capability_tokens
+            )
+            if all_exhausted:
+                if model:
+                    return (
+                        f"当前所有可用账号在模型 {model} 上均处于配额/每日限额冷却期，请稍后重试。"
+                    )
+                return "当前所有可用账号均处于配额冷却期，请稍后重试。"
 
         return None
