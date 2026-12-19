@@ -3,9 +3,9 @@
     'use strict';
 
     const storageKey = 'flow2api.language';
-    const supported = ['zh-CN', 'en'];
-    const messages = { 'zh-CN': Object.create(null), en: Object.create(null) };
-    const errorMessages = { 'zh-CN': Object.create(null), en: Object.create(null) };
+    const supported = ['zh-CN', 'en', 'ko'];
+    const messages = { 'zh-CN': Object.create(null), en: Object.create(null), ko: Object.create(null) };
+    const errorMessages = { 'zh-CN': Object.create(null), en: Object.create(null), ko: Object.create(null) };
     const bindings = new WeakMap();
     const messageBindings = new WeakMap();
     const errorBindings = new WeakMap();
@@ -18,6 +18,7 @@
         const value = String(language || '').toLowerCase();
         if (/^zh(?:-|$)/.test(value)) return 'zh-CN';
         if (/^en(?:-|$)/.test(value)) return 'en';
+        if (/^ko(?:-|$)/.test(value)) return 'ko';
         return null;
     }
 
@@ -50,7 +51,11 @@
     function indexMessages(catalog, aliasMap) {
         const variants = [];
         for (const source of Object.keys(catalog['zh-CN'])) {
-            for (const text of new Set([source, catalog['zh-CN'][source], catalog.en[source]])) {
+            const texts = new Set([source]);
+            for (const language of supported) {
+                texts.add(catalog[language]?.[source]);
+            }
+            for (const text of texts) {
                 if (typeof text !== 'string') continue;
                 if (/\{\w+\}/.test(text)) variants.push({ source, text });
                 else if (!aliasMap.has(text)) aliasMap.set(text, source);

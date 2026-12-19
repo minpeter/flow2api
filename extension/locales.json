@@ -36,5 +36,24 @@
     "保存失败：{error}": "Unable to save settings: {error}",
     "已保存，后台连接会自动重连。": "Settings saved. The background connection will reconnect automatically.",
     "语言偏好保存失败：{error}": "Unable to save language preference: {error}"
+  },
+  "ko": {
+    "Flow2API Captcha Worker Settings": "Flow2API 캡차 워커 설정",
+    "界面语言": "인터페이스 언어",
+    "给当前浏览器实例设置一个独立的路由键，Flow2API 后端就能把对应账号的验证码请求固定发到这个实例。": "현재 브라우저 인스턴스에 고유한 라우트 키를 지정하면 Flow2API 백엔드가 해당 계정의 캡차 요청을 이 인스턴스로 고정 전송합니다.",
+    "Route Key": "라우트 키",
+    "Client Label": "클라이언트 이름",
+    "WebSocket URL": "WebSocket 주소",
+    "例如 9223": "예: 9223",
+    "例如 browser-9223": "예: browser-9223",
+    "管理后台里的 API Key": "관리자 콘솔의 API 키",
+    "保存": "저장",
+    "管理台 token 里填写同样的": "관리자 콘솔 토큰 설정에 동일한",
+    "，比如 9223 对 9223。后端会使用 API Key 校验 WebSocket 连接。": "를 입력하세요(예: 양쪽 모두 9223). 서버는 API 키로 WebSocket 연결을 인증합니다.",
+    "WebSocket URL 必须以 ws:// 或 wss:// 开头。": "WebSocket 주소는 ws:// 또는 wss://로 시작해야 합니다.",
+    "请填写 Flow2API API Key。": "Flow2API API 키를 입력하세요.",
+    "保存失败：{error}": "저장 실패: {error}",
+    "已保存，后台连接会自动重连。": "저장되었습니다. 백그라운드 연결이 자동으로 다시 연결됩니다.",
+    "语言偏好保存失败：{error}": "언어 설정 저장 실패: {error}"
   }
 }

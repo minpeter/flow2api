@@ -1,6 +1,7 @@
 """Locale negotiation and API messages must leave application data intact."""
 
 import asyncio
+import html
 import json
 import re
 from pathlib import Path
@@ -21,8 +22,10 @@ from src.core.i18n import I18nMiddleware, negotiate_language, translate_message
     [
         ("", "zh-CN"),
         ("en-US,en;q=0.9", "en"),
+        ("ko-KR,ko;q=0.9,en;q=0.5", "ko"),
         ("zh-TW,en;q=0.5", "zh-CN"),
         ("zh-CN;q=0.1,en-GB;q=0.8", "en"),
+        ("en;q=0.5,ko;q=0.9", "ko"),
         ("en;q=0,zh;q=0.5", "zh-CN"),
         ("fr-FR,en;q=invalid", "zh-CN"),
         ("en;q=2,zh-CN", "zh-CN"),
@@ -37,24 +40,62 @@ def test_catalogs_have_matching_keys_and_interpolation_parameters():
     for path in [*root.glob("*.json"), root.parents[1] / "extension" / "locales.json"]:
         catalog = json.loads(path.read_text(encoding="utf-8"))
         assert catalog["zh-CN"].keys() == catalog["en"].keys(), path.name
-        for language in ("zh-CN", "en"):
+        assert catalog["zh-CN"].keys() == catalog["ko"].keys(), path.name
+        for language in ("zh-CN", "en", "ko"):
             for key, translation in catalog[language].items():
                 assert sorted(re.findall(r"\{\w+\}", key)) == sorted(
                     re.findall(r"\{\w+\}", translation)
                 ), (path.name, language, key)
-        for key, translation in catalog["en"].items():
-            assert not re.search(r"[\u4e00-\u9fff]", translation), (path.name, key)
+        for language in ("en", "ko"):
+            for key, translation in catalog[language].items():
+                assert not re.search(r"[\u4e00-\u9fff]", translation), (
+                    path.name,
+                    language,
+                    key,
+                )
+
+
+def test_html_pages_have_no_unregistered_i18n_keys():
+    static_dir = Path(__file__).resolve().parents[1] / "static"
+    locales_dir = static_dir / "locales"
+    common = json.loads((locales_dir / "common.json").read_text(encoding="utf-8"))["zh-CN"]
+    backend = json.loads((locales_dir / "backend.json").read_text(encoding="utf-8"))["zh-CN"]
+    base_keys = set(common) | set(backend)
+    for page in ("login", "manage", "test"):
+        page_keys = base_keys | set(
+            json.loads((locales_dir / f"{page}.json").read_text(encoding="utf-8"))["zh-CN"]
+        )
+        content = (static_dir / f"{page}.html").read_text(encoding="utf-8")
+        for match in re.finditer(r'data-i18n(?:-[a-z-]+)?="([^"]+)"', content):
+            raw = match.group(1)
+            if raw == page and match.start() < 200:
+                continue
+            key = html.unescape(raw)
+            assert key in page_keys, (page, key)
 
 
 def test_translation_preserves_interpolated_values_and_unknown_diagnostics():
     assert translate_message("Google Cookie 验证失败：upstream detail", "en") == (
         "Google Cookie validation failed: upstream detail"
     )
+    assert translate_message("Google Cookie 验证失败：upstream detail", "ko") == (
+        "Google 쿠키 검증 실패: upstream detail"
+    )
     assert translate_message("Token updated for 保存@example.com", "en") == (
         "Token updated for 保存@example.com"
     )
+    assert translate_message("Token updated for 保存@example.com", "ko") == (
+        "保存@example.com의 토큰이 업데이트되었습니다"
+    )
     assert translate_message("Unrecognized upstream error: 保存", "en") == (
         "Unrecognized upstream error: 保存"
+    )
+    assert (
+        translate_message(
+            "当前所有可用账号在模型 gemini-3.1-flash-image 上均处于配额/每日限额冷却期，请稍后重试。",
+            "ko",
+        )
+        == "현재 사용 가능한 모든 계정이 모델 gemini-3.1-flash-image의 할당량/일일 한도 쿨다운 상태입니다. 잠시 후 다시 시도해 주세요."
     )
 
 
@@ -82,7 +123,12 @@ def test_nested_errors_translate_without_changing_other_parameters():
 
 @pytest.mark.parametrize("path", ["/v1/models", "/v1beta/models", "/models"])
 @pytest.mark.parametrize(
-    ("language", "message"), [("en", "Invalid API key"), ("zh-CN", "API Key 无效")]
+    ("language", "message"),
+    [
+        ("en", "Invalid API key"),
+        ("zh-CN", "API Key 无效"),
+        ("ko", "유효하지 않은 API 키입니다"),
+    ],
 )
 def test_model_list_aliases_localize_authentication_errors(path, language, message):
     app = FastAPI()
@@ -206,6 +252,16 @@ def test_existing_admin_endpoint_uses_request_language():
             assert response.status_code == 200
             assert response.json() == {"success": True, "message": "Token enabled"}
 
+            with patch.object(admin, "token_manager", AsyncMock()):
+                response_ko = await client.post(
+                    "/api/tokens/1/enable", headers={"Accept-Language": "ko-KR"}
+                )
+            assert response_ko.status_code == 200
+            assert response_ko.json() == {
+                "success": True,
+                "message": "토큰이 활성화되었습니다",
+            }
+
     asyncio.run(check())
 
 
@@ -217,9 +273,11 @@ def test_translation_assets_do_not_expose_protected_html_pages():
             transport=httpx.ASGITransport(app=app), base_url="http://localhost"
         ) as client:
             assert (await client.get("/static/i18n.js")).status_code == 200
+            assert (await client.get("/static/theme.js")).status_code == 200
             catalog = await client.get("/static/locales/login.json")
             assert catalog.status_code == 200
             assert catalog.json()["en"]["登录"] == "Sign in"
+            assert catalog.json()["ko"]["登录"] == "로그인"
             for path in ("/static/manage.html", "/static/test.html"):
                 assert (await client.get(path)).status_code == 404
             for path in ("/manage", "/test"):

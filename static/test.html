@@ -5,20 +5,69 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title data-i18n="Flow2API 模型测试">Flow2API 模型测试</title>
     <script src="/static/i18n.js"></script>
+    <script src="/static/theme.js"></script>
 <style>
+:root {
+  --bg: #f8fafc;
+  --surface: #ffffff;
+  --surface-hover: #f1f5f9;
+  --surface-active: #eef2ff;
+  --input-bg: #ffffff;
+  --border: #e2e8f0;
+  --border-subtle: #f1f5f9;
+  --text: #0f172a;
+  --text-muted: #64748b;
+  --text-log: #334155;
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-disabled: #cbd5e1;
+  --tag-image-bg: #dcfce7;
+  --tag-image-fg: #15803d;
+  --tag-video-bg: #ffedd5;
+  --tag-video-fg: #c2410c;
+  --scroll-thumb: #cbd5e1;
+}
+.dark {
+  --bg: #0f1117;
+  --surface: #1a1b26;
+  --surface-hover: #1e1f2e;
+  --surface-active: #2a2b5a;
+  --input-bg: #0f1117;
+  --border: #2a2b3a;
+  --border-subtle: #1e1f2e;
+  --text: #e1e1e6;
+  --text-muted: #888ea0;
+  --text-log: #aaa;
+  --accent: #7c8aff;
+  --accent-hover: #6b79ee;
+  --accent-disabled: #3a3b5a;
+  --tag-image-bg: #1a3a2a;
+  --tag-image-fg: #4ade80;
+  --tag-video-bg: #3a2a1a;
+  --tag-video-fg: #fb923c;
+  --scroll-thumb: #333;
+}
 * { margin: 0; padding: 0; box-sizing: border-box; }
-body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f1117; color: #e1e1e6; min-height: 100vh; }
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; transition: background-color 0.15s, color 0.15s; }
 .container { max-width: 1200px; margin: 0 auto; padding: 20px; }
-h1 { text-align: center; margin-bottom: 8px; font-size: 24px; color: #7c8aff; }
-.subtitle { text-align: center; color: #666; margin-bottom: 24px; font-size: 14px; }
+h1 { text-align: center; margin-bottom: 8px; font-size: 24px; color: var(--accent); }
+.subtitle { text-align: center; color: var(--text-muted); margin-bottom: 24px; font-size: 14px; }
+.toolbar-controls { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-bottom: 12px; }
+.toolbar-controls button, .toolbar-controls select {
+  height: 32px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px;
+}
+.toolbar-controls button { width: 32px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.toolbar-controls button:hover { background: var(--surface-hover); }
+.toolbar-controls button svg { width: 16px; height: 16px; }
+.toolbar-controls select { padding: 0 10px; }
 
 .config-bar {
   display: flex; gap: 12px; margin-bottom: 20px; align-items: center;
-  background: #1a1b26; padding: 12px 16px; border-radius: 10px; border: 1px solid #2a2b3a;
+  background: var(--surface); padding: 12px 16px; border-radius: 10px; border: 1px solid var(--border);
 }
-.config-bar label { font-size: 13px; color: #888; white-space: nowrap; }
-.config-bar input { flex: 1; background: #0f1117; border: 1px solid #2a2b3a; color: #e1e1e6; padding: 8px 12px; border-radius: 6px; font-size: 14px; }
-.config-note { margin-bottom: 20px; font-size: 12px; color: #7f8498; }
+.config-bar label { font-size: 13px; color: var(--text-muted); white-space: nowrap; }
+.config-bar input { flex: 1; background: var(--input-bg); border: 1px solid var(--border); color: var(--text); padding: 8px 12px; border-radius: 6px; font-size: 14px; }
+.config-note { margin-bottom: 20px; font-size: 12px; color: var(--text-muted); }
 
 .main-layout { display: flex; gap: 20px; }
 .sidebar { width: 280px; flex-shrink: 0; }
@@ -26,54 +75,54 @@ h1 { text-align: center; margin-bottom: 8px; font-size: 24px; color: #7c8aff; }
 
 .model-section { margin-bottom: 16px; }
 .section-title {
-  font-size: 13px; font-weight: 600; color: #7c8aff; padding: 8px 12px;
-  background: #1a1b26; border-radius: 8px 8px 0 0; border: 1px solid #2a2b3a; border-bottom: none;
+  font-size: 13px; font-weight: 600; color: var(--accent); padding: 8px 12px;
+  background: var(--surface); border-radius: 8px 8px 0 0; border: 1px solid var(--border); border-bottom: none;
   cursor: pointer; user-select: none; display: flex; justify-content: space-between; align-items: center;
 }
-.section-title:hover { background: #1e1f2e; }
+.section-title:hover { background: var(--surface-hover); }
 .section-title .arrow { transition: transform 0.2s; }
 .section-title.collapsed .arrow { transform: rotate(-90deg); }
 .model-list {
-  background: #1a1b26; border: 1px solid #2a2b3a; border-radius: 0 0 8px 8px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 0 0 8px 8px;
   max-height: 300px; overflow-y: auto;
 }
 .model-list.hidden { display: none; }
 .model-item {
-  padding: 8px 12px; font-size: 13px; cursor: pointer; border-bottom: 1px solid #1e1f2e;
+  padding: 8px 12px; font-size: 13px; cursor: pointer; border-bottom: 1px solid var(--border-subtle);
   display: flex; justify-content: space-between; align-items: center;
 }
 .model-item:last-child { border-bottom: none; }
-.model-item:hover { background: #1e1f2e; }
-.model-item.active { background: #2a2b5a; color: #7c8aff; }
+.model-item:hover { background: var(--surface-hover); }
+.model-item.active { background: var(--surface-active); color: var(--accent); }
 .model-tag {
   font-size: 10px; padding: 2px 6px; border-radius: 4px; font-weight: 500;
 }
-.tag-image { background: #1a3a2a; color: #4ade80; }
-.tag-video { background: #3a2a1a; color: #fb923c; }
+.tag-image { background: var(--tag-image-bg); color: var(--tag-image-fg); }
+.tag-video { background: var(--tag-video-bg); color: var(--tag-video-fg); }
 
 .gen-panel {
-  background: #1a1b26; border: 1px solid #2a2b3a; border-radius: 10px; padding: 20px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 20px;
 }
 .gen-panel h3 { font-size: 16px; margin-bottom: 4px; }
-.gen-panel .model-info { font-size: 12px; color: #666; margin-bottom: 16px; }
+.gen-panel .model-info { font-size: 12px; color: var(--text-muted); margin-bottom: 16px; }
 
 .form-group { margin-bottom: 14px; }
-.form-group label { display: block; font-size: 13px; color: #888; margin-bottom: 6px; }
+.form-group label { display: block; font-size: 13px; color: var(--text-muted); margin-bottom: 6px; }
 .form-group textarea, .form-group input[type="text"] {
-  width: 100%; background: #0f1117; border: 1px solid #2a2b3a; color: #e1e1e6;
+  width: 100%; background: var(--input-bg); border: 1px solid var(--border); color: var(--text);
   padding: 10px 12px; border-radius: 8px; font-size: 14px;
   font-family: inherit;
 }
 .form-group textarea { resize: vertical; min-height: 80px; }
-.form-group textarea:focus, .form-group input[type="text"]:focus { outline: none; border-color: #7c8aff; }
+.form-group textarea:focus, .form-group input[type="text"]:focus { outline: none; border-color: var(--accent); }
 
 .image-upload-area {
-  border: 2px dashed #2a2b3a; border-radius: 8px; padding: 20px; text-align: center;
+  border: 2px dashed var(--border); border-radius: 8px; padding: 20px; text-align: center;
   cursor: pointer; transition: border-color 0.2s; position: relative;
 }
-.image-upload-area:hover { border-color: #7c8aff; }
+.image-upload-area:hover { border-color: var(--accent); }
 .image-upload-area.has-images { padding: 10px; }
-.image-upload-hint { color: #555; font-size: 13px; }
+.image-upload-hint { color: var(--text-muted); font-size: 13px; }
 .image-preview-list { display: flex; gap: 8px; flex-wrap: wrap; }
 .image-preview-item {
   position: relative; width: 80px; height: 80px; border-radius: 6px; overflow: hidden;
@@ -86,35 +135,35 @@ h1 { text-align: center; margin-bottom: 8px; font-size: 24px; color: #7c8aff; }
 }
 
 .btn-generate {
-  width: 100%; padding: 12px; background: #7c8aff; color: #fff; border: none;
+  width: 100%; padding: 12px; background: var(--accent); color: #fff; border: none;
   border-radius: 8px; font-size: 15px; font-weight: 600; cursor: pointer;
   transition: background 0.2s;
 }
-.btn-generate:hover { background: #6b79ee; }
-.btn-generate:disabled { background: #3a3b5a; cursor: not-allowed; }
+.btn-generate:hover { background: var(--accent-hover); }
+.btn-generate:disabled { background: var(--accent-disabled); cursor: not-allowed; }
 
 .output-panel {
-  background: #1a1b26; border: 1px solid #2a2b3a; border-radius: 10px; padding: 20px; margin-top: 16px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 20px; margin-top: 16px;
 }
 .output-panel h3 { font-size: 15px; margin-bottom: 12px; display: flex; align-items: center; gap: 8px; }
 .status-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
-.status-idle { background: #555; }
+.status-idle { background: #64748b; }
 .status-running { background: #facc15; animation: pulse 1s infinite; }
 .status-done { background: #4ade80; }
 .status-error { background: #f87171; }
 @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
 
 .output-log {
-  background: #0f1117; border-radius: 8px; padding: 12px; font-size: 13px;
+  background: var(--input-bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-size: 13px;
   line-height: 1.6; max-height: 200px; overflow-y: auto; white-space: pre-wrap;
-  word-break: break-all; color: #aaa;
+  word-break: break-all; color: var(--text-log);
 }
 .output-result { margin-top: 12px; }
 .output-result img { max-width: 100%; border-radius: 8px; margin-top: 8px; }
 .output-result video { max-width: 100%; border-radius: 8px; margin-top: 8px; }
 
 .model-list::-webkit-scrollbar, .output-log::-webkit-scrollbar { width: 4px; }
-.model-list::-webkit-scrollbar-thumb, .output-log::-webkit-scrollbar-thumb { background: #333; border-radius: 2px; }
+.model-list::-webkit-scrollbar-thumb, .output-log::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 2px; }
 
 @media (max-width: 768px) {
   .main-layout { flex-direction: column; }
@@ -125,7 +174,10 @@ h1 { text-align: center; margin-bottom: 8px; font-size: 24px; color: #7c8aff; }
 </head>
 <body>
 <div class="container">
-  <div style="display:flex;justify-content:flex-end;margin-bottom:12px;"><select data-language-select aria-label="Language" style="padding:6px 10px;border-radius:6px;border:1px solid #2a2b3a;background:#1a1b26;color:#e1e1e6;"><option value="zh-CN">中文</option><option value="en">English</option></select></div>
+  <div class="toolbar-controls">
+    <button type="button" data-theme-toggle aria-label="Toggle theme"></button>
+    <select data-language-select aria-label="Language"><option value="zh-CN">中文</option><option value="en">English</option><option value="ko">한국어</option></select>
+  </div>
   <h1><span data-i18n="🧪 Flow2API 模型测试">🧪 Flow2API 模型测试</span></h1>
   <p class="subtitle"><span data-i18n="选择模型，输入提示词，测试生成效果">选择模型，输入提示词，测试生成效果</span></p>
 
@@ -146,7 +198,7 @@ h1 { text-align: center; margin-bottom: 8px; font-size: 24px; color: #7c8aff; }
 
         <div class="form-group">
           <label><span data-i18n="提示词 (Prompt)">提示词 (Prompt)</span></label>
-          <textarea id="promptInput" placeholder="描述你想生成的内容..." data-i18n-placeholder="描述你想生成的内容...">一只可爱的橘猫趴在窗台上晒太阳，窗外是樱花盛开的春天</textarea>
+          <textarea id="promptInput" placeholder="描述你想生成的内容..." data-i18n-placeholder="描述你想生成的内容..."></textarea>
         </div>
 
         <div class="form-group" id="videoSourceGroup" style="display:none;">
@@ -155,7 +207,7 @@ h1 { text-align: center; margin-bottom: 8px; font-size: 24px; color: #7c8aff; }
         </div>
 
         <div class="form-group" id="imageUploadGroup" style="display:none;">
-          <label><span data-i18n="上传图片">上传图片</span> <span id="imageLimit" style="color:#666;font-size:12px;"></span></label>
+          <label><span data-i18n="上传图片">上传图片</span> <span id="imageLimit" style="color:var(--text-muted);font-size:12px;"></span></label>
           <div class="image-upload-area" id="imageUploadArea">
             <div class="image-upload-hint" id="imageHint"><span data-i18n="点击或拖拽上传图片">点击或拖拽上传图片</span></div>
             <div class="image-preview-list" id="imagePreviewList"></div>
@@ -584,16 +636,30 @@ function renderResult(content) {
   // If no media found, show raw text
   if (resultDiv.children.length === 0 && content.trim()) {
     const pre = document.createElement("pre");
-    pre.style.cssText = "color:#aaa;font-size:13px;white-space:pre-wrap;word-break:break-all;";
+    pre.style.cssText = "color:var(--text-log);font-size:13px;white-space:pre-wrap;word-break:break-all;";
     I18n.setRawText(pre, content);
     resultDiv.appendChild(pre);
   }
 }
 
 // Auto-detect base URL and adapt API Key from current admin session when available
+const DEFAULT_SAMPLE_PROMPT_KEY = "一只可爱的橘猫趴在窗台上晒太阳，窗外是樱花盛开的春天";
+let promptTouched = false;
+function syncDefaultSamplePrompt() {
+  const input = document.getElementById("promptInput");
+  if (input && !promptTouched) {
+    input.value = I18n.t(DEFAULT_SAMPLE_PROMPT_KEY);
+  }
+}
+
 (function() {
   const baseUrlInput = document.getElementById("baseUrl");
   const apiKeyInput = document.getElementById("apiKey");
+  const promptInput = document.getElementById("promptInput");
+  if (promptInput) {
+    promptInput.addEventListener("input", () => { promptTouched = true; });
+    syncDefaultSamplePrompt();
+  }
   baseUrlInput.value = window.location.origin;
   baseUrlInput.addEventListener("change", loadModels);
   apiKeyInput.addEventListener("change", loadModels);
@@ -615,6 +681,7 @@ function renderResult(content) {
 
 
 window.addEventListener('languagechange', () => {
+  syncDefaultSamplePrompt();
   const collapsed = new Set(Array.from(document.querySelectorAll('.section-title.collapsed'), title => title.dataset.category));
   renderSidebar();
   document.querySelectorAll('.section-title').forEach(title => {

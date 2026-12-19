@@ -30,6 +30,14 @@ function renderLanguage() {
   if (statusMessage) $("status").textContent = translate(statusMessage.source, statusMessage.params);
 }
 
+function normalizeLocale(value) {
+  const lower = String(value || "").toLowerCase();
+  if (/^ko(-|$)/.test(lower)) return "ko";
+  if (/^en(-|$)/.test(lower)) return "en";
+  if (/^zh(-|$)/.test(lower)) return "zh-CN";
+  return null;
+}
+
 async function loadLanguage() {
   const stored = new Promise((resolve) => {
     chrome.storage.local.get({ uiLanguage: "" }, (settings) => {
@@ -46,8 +54,8 @@ async function loadLanguage() {
   const [settings, messages] = await Promise.all([stored, catalog]);
   translations = messages;
   const candidates = [settings.uiLanguage, ...(navigator.languages || [navigator.language])];
-  const language = candidates.find((value) => /^(zh|en)(-|$)/i.test(value || ""));
-  locale = /^en(-|$)/i.test(language || "") ? "en" : "zh-CN";
+  const matched = candidates.map(normalizeLocale).find(Boolean);
+  locale = matched || "zh-CN";
   renderLanguage();
 }
 
@@ -117,7 +125,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   loadSettings();
   $("saveBtn").addEventListener("click", saveSettings);
   $("language").addEventListener("change", () => {
-    locale = $("language").value === "en" ? "en" : "zh-CN";
+    locale = normalizeLocale($("language").value) || "zh-CN";
     renderLanguage();
     chrome.storage.local.set({ uiLanguage: locale }, () => {
       if (chrome.runtime.lastError) {

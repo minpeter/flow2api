@@ -354,6 +354,15 @@ async def i18n_script():
     )
 
 
+@app.get("/static/theme.js", include_in_schema=False)
+async def theme_script():
+    return FileResponse(
+        str(static_path / "theme.js"),
+        media_type="application/javascript",
+        headers=_STATIC_PAGE_NO_CACHE_HEADERS,
+    )
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index():
     """Redirect to login page (or serve manage directly in passwordless mode)"""
