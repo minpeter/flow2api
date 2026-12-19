@@ -93,7 +93,7 @@
           <option value="ko">한국어</option>
         </select>
       </div>
-      <h1>Flow2API Captcha Worker</h1>
+      <h1 data-i18n="Flow2API Captcha Worker">Flow2API Captcha Worker</h1>
       <p data-i18n="给当前浏览器实例设置一个独立的路由键，Flow2API 后端就能把对应账号的验证码请求固定发到这个实例。">给当前浏览器实例设置一个独立的路由键，Flow2API 后端就能把对应账号的验证码请求固定发到这个实例。</p>
 
       <label for="routeKey" data-i18n="Route Key">Route Key</label>
@@ -105,12 +105,12 @@
       <label for="serverUrl" data-i18n="WebSocket URL">WebSocket URL</label>
       <input id="serverUrl" type="text" placeholder="ws://127.0.0.1:8000/captcha_ws">
 
-      <label for="apiKey">Flow2API API Key</label>
+      <label for="apiKey" data-i18n="Flow2API API Key">Flow2API API Key</label>
       <input id="apiKey" type="password" placeholder="管理后台里的 API Key" data-i18n-placeholder="管理后台里的 API Key">
 
       <button id="saveBtn" type="button" data-i18n="保存">保存</button>
       <div class="status" id="status"></div>
-      <div class="hint"><span data-i18n="管理台 token 里填写同样的">管理台 token 里填写同样的</span> <code>Route Key</code><span data-i18n="，比如 9223 对 9223。后端会使用 API Key 校验 WebSocket 连接。">，比如 9223 对 9223。后端会使用 API Key 校验 WebSocket 连接。</span></div>
+      <div class="hint"><span data-i18n="管理台 token 里填写同样的">管理台 token 里填写同样的</span> <code data-i18n="Route Key">Route Key</code><span data-i18n="，比如 9223 对 9223。后端会使用 API Key 校验 WebSocket 连接。">，比如 9223 对 9223。后端会使用 API Key 校验 WebSocket 连接。</span></div>
     </div>
   </div>
   <script src="options.js"></script>

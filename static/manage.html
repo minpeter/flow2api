@@ -430,12 +430,12 @@
                                 <p class="text-xs text-muted-foreground mt-1"><span data-i18n="YesCaptcha服务地址，默认：https://api.yescaptcha.com">YesCaptcha服务地址，默认：https://api.yescaptcha.com</span></p>
                             </div>
                             <div>
-                                <label class="text-sm font-medium mb-2 block">YesCaptcha Type</label>
+                                <label class="text-sm font-medium mb-2 block"><span data-i18n="YesCaptcha 任务类型">YesCaptcha 任务类型</span></label>
                                 <select id="cfgYescaptchaTaskType" class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-2 text-sm">
-                                    <option value="RecaptchaV3TaskProxyless">RecaptchaV3TaskProxyless - 20 POINTS</option>
-                                    <option value="RecaptchaV3TaskProxylessM1">RecaptchaV3TaskProxylessM1 - 25 POINTS</option>
-                                    <option value="RecaptchaV3TaskProxylessM1S7">RecaptchaV3TaskProxylessM1S7 - 30 POINTS (minScore 0.7)</option>
-                                    <option value="RecaptchaV3TaskProxylessM1S9">RecaptchaV3TaskProxylessM1S9 - 35 POINTS (minScore 0.9)</option>
+                                    <option value="RecaptchaV3TaskProxyless" data-i18n="RecaptchaV3TaskProxyless - 20 积分">RecaptchaV3TaskProxyless - 20 积分</option>
+                                    <option value="RecaptchaV3TaskProxylessM1" data-i18n="RecaptchaV3TaskProxylessM1 - 25 积分">RecaptchaV3TaskProxylessM1 - 25 积分</option>
+                                    <option value="RecaptchaV3TaskProxylessM1S7" data-i18n="RecaptchaV3TaskProxylessM1S7 - 30 积分 (minScore 0.7)">RecaptchaV3TaskProxylessM1S7 - 30 积分 (minScore 0.7)</option>
+                                    <option value="RecaptchaV3TaskProxylessM1S9" data-i18n="RecaptchaV3TaskProxylessM1S9 - 35 积分 (minScore 0.9)">RecaptchaV3TaskProxylessM1S9 - 35 积分 (minScore 0.9)</option>
                                 </select>
                                 <p class="text-xs text-muted-foreground mt-1"><span data-i18n="S7/S9 会随 createTask 强制提交 minScore 0.7/0.9。">S7/S9 会随 createTask 强制提交 minScore 0.7/0.9。</span></p>
                             </div>
@@ -775,55 +775,55 @@
 
                         <div id="testGeminiOptions" class="grid gap-3 sm:grid-cols-3">
                             <div id="testAspectRatioGroup" class="space-y-1">
-                                <label for="testAspectRatio" class="text-xs font-medium text-muted-foreground">aspectRatio</label>
+                                <label for="testAspectRatio" class="text-xs font-medium text-muted-foreground" data-i18n="画面比例">画面比例</label>
                                 <select id="testAspectRatio" class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs">
                                     <option value="" data-i18n="模型默认">模型默认</option>
-                                    <option value="16:9">16:9 (landscape)</option>
-                                    <option value="9:16">9:16 (portrait)</option>
-                                    <option value="1:1">1:1 (square)</option>
-                                    <option value="4:3">4:3 (four-three)</option>
-                                    <option value="3:4">3:4 (three-four)</option>
-                                    <option value="3:2">3:2 (three-two)</option>
-                                    <option value="2:3">2:3 (two-three)</option>
-                                    <option value="5:4">5:4 (five-four)</option>
-                                    <option value="4:5">4:5 (four-five)</option>
-                                    <option value="21:9">21:9 (ultrawide)</option>
-                                    <option value="4:1">4:1 (four-one)</option>
-                                    <option value="1:4">1:4 (one-four)</option>
-                                    <option value="8:1">8:1 (eight-one)</option>
-                                    <option value="1:8">1:8 (one-eight)</option>
+                                    <option value="16:9" data-i18n="16:9 (横屏)">16:9 (横屏)</option>
+                                    <option value="9:16" data-i18n="9:16 (竖屏)">9:16 (竖屏)</option>
+                                    <option value="1:1" data-i18n="1:1 (正方形)">1:1 (正方形)</option>
+                                    <option value="4:3" data-i18n="4:3 (横版)">4:3 (横版)</option>
+                                    <option value="3:4" data-i18n="3:4 (竖版)">3:4 (竖版)</option>
+                                    <option value="3:2" data-i18n="3:2 (横版)">3:2 (横版)</option>
+                                    <option value="2:3" data-i18n="2:3 (竖版)">2:3 (竖版)</option>
+                                    <option value="5:4" data-i18n="5:4 (横版)">5:4 (横版)</option>
+                                    <option value="4:5" data-i18n="4:5 (竖版)">4:5 (竖版)</option>
+                                    <option value="21:9" data-i18n="21:9 (超宽屏)">21:9 (超宽屏)</option>
+                                    <option value="4:1" data-i18n="4:1 (超宽横幅)">4:1 (超宽横幅)</option>
+                                    <option value="1:4" data-i18n="1:4 (超长竖幅)">1:4 (超长竖幅)</option>
+                                    <option value="8:1" data-i18n="8:1 (极宽横幅)">8:1 (极宽横幅)</option>
+                                    <option value="1:8" data-i18n="1:8 (极长竖幅)">1:8 (极长竖幅)</option>
                                 </select>
                             </div>
                             <div id="testImageSizeGroup" class="space-y-1">
-                                <label for="testImageSize" class="text-xs font-medium text-muted-foreground">imageSize</label>
+                                <label for="testImageSize" class="text-xs font-medium text-muted-foreground" data-i18n="分辨率">分辨率</label>
                                 <select id="testImageSize" class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs">
                                     <option value="" data-i18n="默认 (1K)">默认 (1K)</option>
-                                    <option value="1080p">1080p (Veo 3.1 Quality)</option>
+                                    <option value="1080p" data-i18n="1080p (Veo 3.1 高清)">1080p (Veo 3.1 高清)</option>
                                     <option value="2K" data-i18n="2K (Plus 原生 / SPrCad 回退)">2K (Plus 原生 / SPrCad 回退)</option>
-                                    <option value="4K">4K (Pro+ / Veo Quality)</option>
-                                    <option value="8K">8K (Ultra TIER1P5)</option>
+                                    <option value="4K" data-i18n="4K (Pro+ / Veo 高清)">4K (Pro+ / Veo 高清)</option>
+                                    <option value="8K" data-i18n="8K (Ultra TIER1P5)">8K (Ultra TIER1P5)</option>
                                 </select>
                             </div>
                             <div id="testThinkingLevelGroup" class="space-y-1">
-                                <label for="testThinkingLevel" class="text-xs font-medium text-muted-foreground">thinkingLevel</label>
+                                <label for="testThinkingLevel" class="text-xs font-medium text-muted-foreground" data-i18n="思考深度">思考深度</label>
                                 <select id="testThinkingLevel" class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs">
                                     <option value="" data-i18n="不传">不传</option>
-                                    <option value="minimal">minimal</option>
-                                    <option value="low">low</option>
-                                    <option value="medium">medium</option>
-                                    <option value="high">high</option>
+                                    <option value="minimal" data-i18n="极低">极低</option>
+                                    <option value="low" data-i18n="低">低</option>
+                                    <option value="medium" data-i18n="中">中</option>
+                                    <option value="high" data-i18n="高">高</option>
                                 </select>
                             </div>
                             <div id="testDurationSecondsGroup" class="hidden space-y-1">
                                 <label for="testDurationSeconds" class="text-xs font-medium text-muted-foreground" data-i18n="durationSeconds (视频时长)">durationSeconds (视频时长)</label>
                                 <select id="testDurationSeconds" class="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs">
                                     <option value="" data-i18n="模型默认 (8s)">模型默认 (8s)</option>
-                                    <option value="3">3s (Omni 1.2)</option>
-                                    <option value="4">4s</option>
-                                    <option value="6">6s</option>
-                                    <option value="8">8s</option>
-                                    <option value="10">10s (Omni 1.2)</option>
-                                    <option value="15">15s (Omni 1.2)</option>
+                                    <option value="3" data-i18n="3秒 (Omni 1.2)">3秒 (Omni 1.2)</option>
+                                    <option value="4" data-i18n="4秒">4秒</option>
+                                    <option value="6" data-i18n="6秒">6秒</option>
+                                    <option value="8" data-i18n="8秒">8秒</option>
+                                    <option value="10" data-i18n="10秒 (Omni 1.2)">10秒 (Omni 1.2)</option>
+                                    <option value="15" data-i18n="15秒 (Omni 1.2)">15秒 (Omni 1.2)</option>
                                 </select>
                             </div>
                         </div>
@@ -888,7 +888,7 @@
             <div class="p-5 space-y-4 max-h-[calc(100vh-200px)] overflow-y-auto">
                 <!-- Current Flow credentials -->
                 <div class="space-y-2">
-                    <label class="text-sm font-medium">Google Cookies <span class="text-red-500">*</span></label>
+                    <label class="text-sm font-medium"><span data-i18n="Google Cookies">Google Cookies</span> <span class="text-red-500">*</span></label>
                     <textarea id="addTokenGoogleCookies" rows="5" class="flex w-full rounded-md border border-input bg-background px-3 py-2 text-sm font-mono resize-y" placeholder="支持 JSON 导出或 name=value; name2=value2" required data-i18n-placeholder="支持 JSON 导出或 name=value; name2=value2"></textarea>
                     <p class="text-xs text-muted-foreground"><span data-i18n="填写当前 flow.google.com 和 Google 账号域的登录 Cookie">填写当前 flow.google.com 和 Google 账号域的登录 Cookie</span></p>
                 </div>
@@ -906,14 +906,14 @@
 
                 <!-- Project ID -->
                 <div class="space-y-2">
-                    <label class="text-sm font-medium">Project ID <span class="text-muted-foreground text-xs"><span data-i18n="- 可选">- 可选</span></span></label>
+                    <label class="text-sm font-medium"><span data-i18n="项目ID">项目ID</span> <span class="text-muted-foreground text-xs"><span data-i18n="- 可选">- 可选</span></span></label>
                     <input id="addTokenProjectId" class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-2 text-sm font-mono" placeholder="若不填写则系统自动生成" data-i18n-placeholder="若不填写则系统自动生成">
                     <p class="text-xs text-muted-foreground"><span data-i18n="如果已有Project ID可直接输入,留空则创建新项目">如果已有Project ID可直接输入,留空则创建新项目</span></p>
                 </div>
 
                 <!-- Project Name -->
                 <div class="space-y-2">
-                    <label class="text-sm font-medium">Project Name <span class="text-muted-foreground text-xs"><span data-i18n="- 可选">- 可选</span></span></label>
+                    <label class="text-sm font-medium"><span data-i18n="项目名称">项目名称</span> <span class="text-muted-foreground text-xs"><span data-i18n="- 可选">- 可选</span></span></label>
                     <input id="addTokenProjectName" class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-2 text-sm" placeholder="若不填写则自动生成 (如: Jan 01 - 12:00)" data-i18n-placeholder="若不填写则自动生成 (如: Jan 01 - 12:00)">
                 </div>
 
@@ -998,7 +998,7 @@
 
                 <!-- Current Flow credentials -->
                 <div class="space-y-2">
-                    <label class="text-sm font-medium">Google Cookies <span class="text-red-500">*</span></label>
+                    <label class="text-sm font-medium"><span data-i18n="Google Cookies">Google Cookies</span> <span class="text-red-500">*</span></label>
                     <textarea id="editTokenGoogleCookies" rows="5" class="flex w-full rounded-md border border-input bg-background px-3 py-2 text-sm font-mono resize-y" placeholder="支持 JSON 导出或 name=value; name2=value2" required data-i18n-placeholder="支持 JSON 导出或 name=value; name2=value2"></textarea>
                     <p class="text-xs text-muted-foreground"><span data-i18n="更新后会立即验证当前 Flow 登录态">更新后会立即验证当前 Flow 登录态</span></p>
                 </div>
@@ -1015,14 +1015,14 @@
 
                 <!-- Project ID -->
                 <div class="space-y-2">
-                    <label class="text-sm font-medium">Project ID <span class="text-muted-foreground text-xs"><span data-i18n="- 可选">- 可选</span></span></label>
+                    <label class="text-sm font-medium"><span data-i18n="项目ID">项目ID</span> <span class="text-muted-foreground text-xs"><span data-i18n="- 可选">- 可选</span></span></label>
                     <input id="editTokenProjectId" class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-2 text-sm font-mono" placeholder="若不填写则保持原有值" data-i18n-placeholder="若不填写则保持原有值">
                     <p class="text-xs text-muted-foreground"><span data-i18n="修改Project ID会更新Token使用的项目">修改Project ID会更新Token使用的项目</span></p>
                 </div>
 
                 <!-- Project Name -->
                 <div class="space-y-2">
-                    <label class="text-sm font-medium">Project Name <span class="text-muted-foreground text-xs"><span data-i18n="- 可选">- 可选</span></span></label>
+                    <label class="text-sm font-medium"><span data-i18n="项目名称">项目名称</span> <span class="text-muted-foreground text-xs"><span data-i18n="- 可选">- 可选</span></span></label>
                     <input id="editTokenProjectName" class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-2 text-sm" placeholder="若不填写则保持原有值" data-i18n-placeholder="若不填写则保持原有值">
                 </div>
 
@@ -1200,7 +1200,7 @@
         toggleATAutoRefresh=async()=>{try{const enabled=$('atAutoRefreshToggle').checked;const r=await apiRequest('/api/token-refresh/enabled',{method:'POST',body:JSON.stringify({enabled:enabled})});if(!r){$('atAutoRefreshToggle').checked=!enabled;return}const d=await r.json();if(d.success){showToast(enabled?I18n.t("AT自动刷新已启用"):I18n.t("AT自动刷新已禁用"),'success')}else{showToast(I18n.t("操作失败: {error}", {error: (d.detail||I18n.t("未知错误"))}),'error');$('atAutoRefreshToggle').checked=!enabled}}catch(e){showToast(I18n.t("操作失败: {error}", {error: (e.message)}),'error');$('atAutoRefreshToggle').checked=!enabled}},
         loadATAutoRefreshConfig=async()=>{try{const r=await apiRequest('/api/token-refresh/config');if(!r)return;const d=await r.json();if(d.success&&d.config){$('atAutoRefreshToggle').checked=d.config.at_auto_refresh_enabled||false;$('globalRefreshIntervalMinutes').value=d.config.refresh_interval_minutes||30}else{console.error(I18n.t("AT自动刷新配置数据格式错误:"),d)}}catch(e){console.error(I18n.t("加载AT自动刷新配置失败:"),e)}},
         applyGlobalRefreshInterval=async()=>{const minutes=parseInt($('globalRefreshIntervalMinutes').value);if(!minutes||minutes<1||minutes>10080)return showToast(I18n.t("刷新间隔需在 1-10080 分钟之间"),'error');try{const r=await apiRequest('/api/token-refresh/config',{method:'POST',body:JSON.stringify({refresh_interval_minutes:minutes,apply_to_tokens:true})});if(!r)return;const d=await r.json();if(d.success){showToast(I18n.t("已设置为 {0} 分钟，并应用到 {1} 个账号", {"0": (minutes), "1": (d.applied_to_tokens||0)}),'success');await refreshTokens()}else{showToast(I18n.t("保存失败: {error}", {error: (d.detail||d.message||I18n.t("未知错误"))}),'error')}}catch(e){showToast(I18n.t("保存失败: {error}", {error: (e.message)}),'error')}},
-        formatLogStatus=l=>{const statusText=(l.status_text||'').trim();if(statusText){const map={started:I18n.t("已启动"),token_selected:I18n.t("已选中账号"),token_ready:I18n.t("准备生成环境"),project_ready:I18n.t("项目已就绪"),uploading_images:I18n.t("上传参考图中"),solving_image_captcha:I18n.t("图片打码验证中"),submitting_image:I18n.t("图片提交中"),image_generated:I18n.t("图片生成完成"),preparing_video:I18n.t("准备视频任务"),submitting_video:I18n.t("视频提交中"),video_submitted:I18n.t("视频任务已提交"),video_polling:I18n.t("视频生成中"),caching_image:I18n.t("缓存图片中"),caching_video:I18n.t("缓存视频中"),completed:I18n.t("已完成"),failed:I18n.t("失败"),processing:I18n.t("处理中"),upsampling_2k:I18n.t("正在放大到2K"),upsampling_4k:I18n.t("正在放大到4K"),upsampling_1080p:I18n.t("正在放大到1080P")};return map[statusText]||I18n.translateMessage(statusText)}if(l.status_code===102)return I18n.t("处理中");if(l.status_code===200)return I18n.t("已完成");if(l.status_code&&l.status_code>=400)return I18n.t("失败");return'-'},
+        formatLogStatus=l=>{const statusText=(l.status_text||'').trim();if(statusText){const map={started:I18n.t("已启动"),token_selected:I18n.t("已选中账号"),token_ready:I18n.t("准备生成环境"),project_ready:I18n.t("项目已就绪"),uploading_images:I18n.t("上传参考图中"),solving_image_captcha:I18n.t("图片打码验证中"),submitting_image:I18n.t("图片提交中"),image_generated:I18n.t("图片生成完成"),preparing_video:I18n.t("准备视频任务"),submitting_video:I18n.t("视频提交中"),video_submitted:I18n.t("视频任务已提交"),video_polling:I18n.t("视频生成中"),caching_image:I18n.t("缓存图片中"),caching_video:I18n.t("缓存视频中"),completed:I18n.t("已完成"),failed:I18n.t("失败"),processing:I18n.t("处理中"),upsampling_2k:I18n.t("正在放大到2K"),upsampling_4k:I18n.t("正在放大到4K"),upsampling_8k:I18n.t("正在放大到8K"),upsampling_1080p:I18n.t("正在放大到1080P")};return map[statusText]||I18n.translateMessage(statusText)}if(l.status_code===102)return I18n.t("处理中");if(l.status_code===200)return I18n.t("已完成");if(l.status_code&&l.status_code>=400)return I18n.t("失败");return'-'},
         formatLogStatusClass=l=>{
             switch(String(l.status_text||'').trim()){
                 case 'processing':return 'bg-amber-50 text-amber-700';
@@ -1270,9 +1270,15 @@
             const labels={
                 generate_image:'生成图片',
                 generate_video:'生成视频',
+                edit_video:'编辑视频',
                 extend_video:'续写视频',
                 upsample_image:'放大图片',
                 upsample_video:'放大视频',
+                generate_svg:'生成 SVG',
+                generate_layers:'拆图层',
+                generate_segments:'对象分割',
+                generate_audio:'生成音频',
+                generate_unknown:'生成请求',
             };
             return labels[operation]?I18n.t(labels[operation]):operation||'-';
         }
@@ -1432,7 +1438,7 @@
             if(!url) return '';
             const normalizedUrl=normalizeLogMediaUrl(url);
             if(/^data:/i.test(String(normalizedUrl))){
-                return `<p class="text-xs"><span class="font-medium">${label}:</span> <span class="text-muted-foreground"><span data-i18n="data URL（长度">data URL（长度</span> ${String(normalizedUrl).length}）</span></p>`;
+                return `<p class="text-xs"><span class="font-medium">${label}:</span> <span class="text-muted-foreground">${escapeLogHtml(I18n.t("data URL（长度 {0}）", {"0": String(normalizedUrl).length}))}</span></p>`;
             }
             const safeUrl=escapeLogHtml(normalizedUrl);
             return `<p class="text-xs"><span class="font-medium">${label}:</span> <a href="${safeUrl}" target="_blank" class="text-blue-600 hover:underline break-all">${safeUrl}</a></p>`;
@@ -1544,7 +1550,7 @@
                 detailHtml+=`<div class="space-y-2"><h4 class="font-medium text-sm text-red-600"><span data-i18n="错误响应">错误响应</span></h4><pre class="rounded-md border border-red-200 p-3 bg-red-50 text-xs overflow-x-auto">${escapeLogHtml(responsePayloadText)}</pre></div>`;
             }
 
-            detailHtml+=`<div class="space-y-2 pt-4 border-t border-border"><h4 class="font-medium text-sm"><span data-i18n="基本信息">基本信息</span></h4><div class="grid grid-cols-2 gap-2 text-sm"><div><span class="text-muted-foreground"><span data-i18n="操作类型:">操作:</span></span> <span data-i18n-message title="${escapeLogHtml(log.operation||'')}">${escapeLogHtml(formatLogOperation(log))}</span></div><div><span class="text-muted-foreground"><span data-i18n="状态:">状态:</span></span> <span data-i18n-message>${escapeLogHtml(formatLogStatus(log))}</span></div><div><span class="text-muted-foreground"><span data-i18n="状态码:">状态码:</span></span> <span class="inline-flex items-center rounded px-2 py-0.5 text-xs ${log.status_code===200?'bg-green-50 text-green-700':(log.status_code===102?'bg-amber-50 text-amber-700':'bg-red-50 text-red-700')}">${escapeLogHtml(log.status_code??'-')}</span></div><div><span class="text-muted-foreground"><span data-i18n="耗时:">耗时:</span></span> ${Number(log.duration||0).toFixed(2)}<span data-i18n="秒">秒</span></div><div><span class="text-muted-foreground"><span data-i18n="时间:">时间:</span></span> ${log.created_at?new Date(log.created_at).toLocaleString(I18n.locale):'-'}</div><div><span class="text-muted-foreground">Token:</span> ${escapeLogHtml(log.token_email||log.token_username||I18n.t("未知"))}</div><div><span class="text-muted-foreground"><span data-i18n="日志ID:">日志ID:</span></span> ${escapeLogHtml(log.id??'-')}</div><div><span class="text-muted-foreground"><span data-i18n="进度:">进度:</span></span> ${escapeLogHtml(formatLogProgress(log))}</div></div></div>`;
+            detailHtml+=`<div class="space-y-2 pt-4 border-t border-border"><h4 class="font-medium text-sm"><span data-i18n="基本信息">基本信息</span></h4><div class="grid grid-cols-2 gap-2 text-sm"><div><span class="text-muted-foreground"><span data-i18n="操作类型:">操作:</span></span> <span data-i18n-message title="${escapeLogHtml(log.operation||'')}">${escapeLogHtml(formatLogOperation(log))}</span></div><div><span class="text-muted-foreground"><span data-i18n="状态:">状态:</span></span> <span data-i18n-message>${escapeLogHtml(formatLogStatus(log))}</span></div><div><span class="text-muted-foreground"><span data-i18n="状态码:">状态码:</span></span> <span class="inline-flex items-center rounded px-2 py-0.5 text-xs ${log.status_code===200?'bg-green-50 text-green-700':(log.status_code===102?'bg-amber-50 text-amber-700':'bg-red-50 text-red-700')}">${escapeLogHtml(log.status_code??'-')}</span></div><div><span class="text-muted-foreground"><span data-i18n="耗时:">耗时:</span></span> ${Number(log.duration||0).toFixed(2)}<span data-i18n="秒">秒</span></div><div><span class="text-muted-foreground"><span data-i18n="时间:">时间:</span></span> ${log.created_at?new Date(log.created_at).toLocaleString(I18n.locale):'-'}</div><div><span class="text-muted-foreground"><span data-i18n="Token:">Token:</span></span> ${escapeLogHtml(log.token_email||log.token_username||I18n.t("未知"))}</div><div><span class="text-muted-foreground"><span data-i18n="日志ID:">日志ID:</span></span> ${escapeLogHtml(log.id??'-')}</div><div><span class="text-muted-foreground"><span data-i18n="进度:">进度:</span></span> ${escapeLogHtml(formatLogProgress(log))}</div></div></div>`;
 
             const detailContent=$('logDetailContent');detailContent.dataset.logId=String(log.id??'');detailContent.innerHTML=detailHtml;I18n.apply(detailContent);syncLogDetailViewState();
         }
@@ -1555,6 +1561,9 @@
         window.addEventListener('languagechange',()=>{
             renderTokens();
             if(Array.isArray(window.allLogs)) renderLogs(window.allLogs);
+            if(window.activeLogDetailId&&window.logDetailCache&&window.logDetailCache[window.activeLogDetailId]&&!$('logDetailModal').classList.contains('hidden')){
+                renderLogDetail(window.logDetailCache[window.activeLogDetailId]);
+            }
             renderProxyTestResult();
             syncEmbeddedTestDefaultPrompt();
             renderEmbeddedTestModels();

@@ -16,7 +16,9 @@
     "请填写 Flow2API API Key。": "请填写 Flow2API API Key。",
     "保存失败：{error}": "保存失败：{error}",
     "已保存，后台连接会自动重连。": "已保存，后台连接会自动重连。",
-    "语言偏好保存失败：{error}": "语言偏好保存失败：{error}"
+    "语言偏好保存失败：{error}": "语言偏好保存失败：{error}",
+    "Flow2API Captcha Worker": "Flow2API 验证码助手",
+    "Flow2API API Key": "Flow2API API 密钥"
   },
   "en": {
     "Flow2API Captcha Worker Settings": "Flow2API Captcha Worker Settings",
@@ -35,7 +37,9 @@
     "请填写 Flow2API API Key。": "Enter your Flow2API API key.",
     "保存失败：{error}": "Unable to save settings: {error}",
     "已保存，后台连接会自动重连。": "Settings saved. The background connection will reconnect automatically.",
-    "语言偏好保存失败：{error}": "Unable to save language preference: {error}"
+    "语言偏好保存失败：{error}": "Unable to save language preference: {error}",
+    "Flow2API Captcha Worker": "Flow2API Captcha Worker",
+    "Flow2API API Key": "Flow2API API Key"
   },
   "ko": {
     "Flow2API Captcha Worker Settings": "Flow2API 캡차 워커 설정",
@@ -54,6 +58,8 @@
     "请填写 Flow2API API Key。": "Flow2API API 키를 입력하세요.",
     "保存失败：{error}": "저장 실패: {error}",
     "已保存，后台连接会自动重连。": "저장되었습니다. 백그라운드 연결이 자동으로 다시 연결됩니다.",
-    "语言偏好保存失败：{error}": "언어 설정 저장 실패: {error}"
+    "语言偏好保存失败：{error}": "언어 설정 저장 실패: {error}",
+    "Flow2API Captcha Worker": "Flow2API 캡차 워커",
+    "Flow2API API Key": "Flow2API API 키"
   }
 }

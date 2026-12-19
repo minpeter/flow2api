@@ -53,10 +53,58 @@ def test_catalogs_have_matching_keys_and_interpolation_parameters():
                     language,
                     key,
                 )
+        for key, translation in catalog["ko"].items():
+            assert re.search(r"[\uac00-\ud7a3]", translation), (
+                path.name,
+                "ko-missing-hangul",
+                key,
+                translation,
+            )
+        allowed_camel = {
+            "YesCaptcha",
+            "CapSolver",
+            "CapMonster",
+            "EzCaptcha",
+            "WebSocket",
+            "JavaScript",
+            "Flow2API",
+            "Playwright",
+            "Chromium",
+            "OpenAI",
+            "Cloudflare",
+            "SPrCad",
+            "GitHub",
+            "systemInstruction",
+            "createTask",
+            "getTaskResult",
+            "minScore",
+            "fileUri",
+            "inlineData",
+            "aspectRatio",
+            "imageSize",
+            "thinkingLevel",
+            "durationSeconds",
+            "videoMediaId",
+            "mediaGenerationId",
+            "generateContent",
+            "reCAPTCHA",
+            "RecaptchaV3TaskProxyless",
+            "RecaptchaV3TaskProxylessM1",
+            "RecaptchaV3TaskProxylessM1S7",
+            "RecaptchaV3TaskProxylessM1S9",
+        }
+        for key, translation in catalog["en"].items():
+            glued = [
+                word
+                for word in re.findall(r"\b[A-Za-z][a-z]{2,}[A-Z][a-z]{2,}\b", translation)
+                if word not in allowed_camel
+            ]
+            assert not glued, (path.name, "en-glued-words", key, translation, glued)
 
 
 def test_html_pages_have_no_unregistered_i18n_keys():
-    static_dir = Path(__file__).resolve().parents[1] / "static"
+    root = Path(__file__).resolve().parents[1]
+    static_dir = root / "static"
     locales_dir = static_dir / "locales"
     common = json.loads((locales_dir / "common.json").read_text(encoding="utf-8"))["zh-CN"]
     backend = json.loads((locales_dir / "backend.json").read_text(encoding="utf-8"))["zh-CN"]
@@ -72,6 +120,14 @@ def test_html_pages_have_no_unregistered_i18n_keys():
                 continue
             key = html.unescape(raw)
             assert key in page_keys, (page, key)
+
+    ext_keys = set(
+        json.loads((root / "extension" / "locales.json").read_text(encoding="utf-8"))["zh-CN"]
+    )
+    ext_html = (root / "extension" / "options.html").read_text(encoding="utf-8")
+    for match in re.finditer(r'data-i18n(?:-[a-z-]+)?="([^"]+)"', ext_html):
+        key = html.unescape(match.group(1))
+        assert key in ext_keys, ("extension/options.html", key)
 
 
 def test_translation_preserves_interpolated_values_and_unknown_diagnostics():
