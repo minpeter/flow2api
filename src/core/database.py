@@ -2791,7 +2791,7 @@ class Database:
                     else official_cap
                 )
             )
-            used_for_pct = max(int(win["window_used"]), int(b["last_24h_ok"]))
+            used_for_pct = int(win["window_used"])
             utilization_pct = (
                 round(min(999.0, 100.0 * used_for_pct / effective_ceiling), 1)
                 if effective_ceiling and effective_ceiling > 0
