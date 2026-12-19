@@ -46,6 +46,8 @@ class LoadBalancer:
         self._quota_cooldown: Dict[tuple[int, str], float] = {}
         # 配额耗尽时记录的余额；余额高于该值说明已充值，解除冷却
         self._quota_credits: Dict[tuple[int, str], int] = {}
+        # 显式标记配额/每日限额耗尽（包含 credits=None 的每日模型限额冷却）
+        self._quota_exhausted: set[tuple[int, str]] = set()
         # 连续风控次数，用于递增风控冷却
         self._risk_streak: Dict[tuple[int, str], int] = {}
 
@@ -70,6 +72,7 @@ class LoadBalancer:
         """
         key = (token_id, scope)
         self._quota_cooldown[key] = time.monotonic() + seconds
+        self._quota_exhausted.add(key)
         if credits is None:
             self._quota_credits.pop(key, None)
         else:
@@ -105,6 +108,9 @@ class LoadBalancer:
             for key in list(state):
                 if key[0] == token_id and (scope is None or key[1] == scope):
                     state.pop(key, None)
+        for key in list(self._quota_exhausted):
+            if key[0] == token_id and (scope is None or key[1] == scope):
+                self._quota_exhausted.discard(key)
 
     def _in_quota_cooldown(
         self, token_id: int, scope: Optional[str], credits: Optional[int] = None
@@ -118,6 +124,7 @@ class LoadBalancer:
         if time.monotonic() >= expires_at:
             self._quota_cooldown.pop(key, None)
             self._quota_credits.pop(key, None)
+            self._quota_exhausted.discard(key)
             return False
         exhausted_credits = self._quota_credits.get(key)
         if (
@@ -128,6 +135,7 @@ class LoadBalancer:
             # 余额比耗尽时高，说明已充值或额度已刷新
             self._quota_cooldown.pop(key, None)
             self._quota_credits.pop(key, None)
+            self._quota_exhausted.discard(key)
             return False
         return True
 
@@ -376,8 +384,11 @@ class LoadBalancer:
             quota_exhausted = bool(
                 in_cooldown
                 and key is not None
-                and key in self._quota_credits
-                and risk_streak == 0
+                and (
+                    key in self._quota_exhausted
+                    or key in self._quota_credits
+                    or risk_streak == 0
+                )
             )
             cooldown_rank = (
                 (1, 1 if quota_exhausted else 0, risk_streak)

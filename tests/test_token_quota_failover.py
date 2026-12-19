@@ -429,6 +429,49 @@ class TokenCooldownPollingTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    async def test_select_token_ranks_non_cooled_then_risk_streak_then_quota_exhausted(
+        self,
+    ):
+        for mode in ("random", "polling"):
+            with self.subTest(mode=mode):
+                tokens = [_token(i) for i in range(1, 6)]
+                handler, _ = _build_handler(tokens, set())
+                lb = handler.load_balancer
+
+                lb.mark_risk_cooldown(2, "image")
+                for _ in range(3):
+                    lb.mark_risk_cooldown(3, "image")
+                lb.mark_quota_cooldown(4, "image", credits=100)
+                lb.mark_quota_cooldown(5, "image", credits=None)
+
+                with patch.object(
+                    type(config),
+                    "call_logic_mode",
+                    new_callable=PropertyMock,
+                    return_value=mode,
+                ):
+                    for _ in range(5):
+                        picked = await lb.select_token(for_image_generation=True)
+                        self.assertEqual(picked.id, 1)
+
+                    for _ in range(5):
+                        picked = await lb.select_token(
+                            for_image_generation=True, exclude_token_ids={1}
+                        )
+                        self.assertEqual(picked.id, 2)
+
+                    for _ in range(5):
+                        picked = await lb.select_token(
+                            for_image_generation=True, exclude_token_ids={1, 2}
+                        )
+                        self.assertEqual(picked.id, 3)
+
+                    for _ in range(5):
+                        picked = await lb.select_token(
+                            for_image_generation=True, exclude_token_ids={1, 2, 3}
+                        )
+                        self.assertIn(picked.id, (4, 5))
+
 
 if __name__ == "__main__":
     unittest.main()
