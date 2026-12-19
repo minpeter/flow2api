@@ -31,6 +31,7 @@ from .file_cache import FileCache
 from .egress_failover import is_proxy_transport_error, PROXY_TRANSPORT_ERROR_MARKERS
 from .flow_client import TRANSPORT_FAULT_MARKERS
 from .generation_queue import (
+    GenerationDrainingError,
     GenerationQueueFullError,
     GenerationQueueManager,
     GenerationQueueTimeoutError,
@@ -2455,10 +2456,15 @@ class GenerationHandler:
                         yield self._create_stream_chunk(
                             f"排队中 (第 {queued_positions[0]} 位)...\n"
                         )
-            except (GenerationQueueFullError, GenerationQueueTimeoutError) as q_err:
+            except (
+                GenerationDrainingError,
+                GenerationQueueFullError,
+                GenerationQueueTimeoutError,
+            ) as q_err:
                 if queue_ticket is not None:
                     queue_ticket.abort()
                 error_msg = str(q_err)
+                retry_after = int(getattr(q_err, "retry_after_seconds", 5) or 5)
                 duration = time.time() - start_time
                 perf_trace["queue_wait_ms"] = int(
                     round((time.monotonic() - queue_wait_started_at) * 1000.0)
@@ -2485,7 +2491,7 @@ class GenerationHandler:
                 if stream:
                     yield self._create_stream_chunk(f"错误: {error_msg}\n")
                 yield self._create_error_response(
-                    error_msg, status_code=503, retry_after=5
+                    error_msg, status_code=503, retry_after=retry_after
                 )
                 return
             except asyncio.CancelledError:

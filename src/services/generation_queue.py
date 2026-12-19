@@ -35,6 +35,14 @@ class GenerationQueueTimeoutError(GenerationQueueError):
     """Raised when a queued request exceeds wait_timeout_seconds before admission."""
 
 
+class GenerationDrainingError(GenerationQueueError):
+    """Raised immediately when the server is draining for maintenance/deploy."""
+
+    def __init__(self, message: str, *, retry_after_seconds: int = 5):
+        super().__init__(message)
+        self.retry_after_seconds = max(1, int(retry_after_seconds or 5))
+
+
 def _parse_env_int(name: str, default: int, lo: int, hi: int) -> int:
     raw = os.environ.get(name)
     if raw is None or not str(raw).strip():
@@ -321,6 +329,126 @@ class GenerationQueueManager:
                 wait_timeout_seconds=timeout,
             ),
         }
+        self._draining: bool = False
+        self._drain_reason: str = ""
+        self._drain_started_at: Optional[float] = None
+        self._drain_started_mono: Optional[float] = None
+        self._drain_retry_after: int = 5
+        self._drain_max_duration: int = 600
+        self._direct_active: int = 0
+        self._direct_total_rejected: int = 0
+        self._drain_total_rejected: int = 0
+
+    def _maybe_expire_drain(self) -> None:
+        if (
+            self._draining
+            and self._drain_max_duration > 0
+            and self._drain_started_mono is not None
+            and (time.monotonic() - self._drain_started_mono) >= self._drain_max_duration
+        ):
+            self._draining = False
+            self._drain_reason = ""
+            self._drain_started_at = None
+            self._drain_started_mono = None
+
+    def is_draining(self) -> bool:
+        """Return True when drain mode is active (auto-expiring after max_duration)."""
+        self._maybe_expire_drain()
+        return self._draining
+
+    def get_drain_retry_after(self) -> int:
+        return self._drain_retry_after
+
+    def get_drain_message(self) -> str:
+        suffix = f" ({self._drain_reason})" if self._drain_reason else ""
+        return (
+            f"Server is draining for maintenance/deploy{suffix}. "
+            f"Please retry after {self._drain_retry_after}s."
+        )
+
+    def set_draining(
+        self,
+        enabled: bool,
+        *,
+        reason: str = "",
+        retry_after_seconds: int = 5,
+        max_duration_seconds: int = 600,
+    ) -> Dict[str, Any]:
+        """Enable or disable graceful drain mode in memory."""
+        if enabled:
+            self._draining = True
+            self._drain_reason = str(reason or "").strip()[:200]
+            self._drain_started_at = time.time()
+            self._drain_started_mono = time.monotonic()
+            self._drain_retry_after = max(1, min(120, int(retry_after_seconds or 5)))
+            self._drain_max_duration = max(0, min(3600, int(max_duration_seconds)))
+        else:
+            self._draining = False
+            self._drain_reason = ""
+            self._drain_started_at = None
+            self._drain_started_mono = None
+        return self.get_drain_status()
+
+    def in_flight_total(self) -> int:
+        """Total active + queued generation jobs plus active direct media-tool calls."""
+        lane_total = sum(
+            state.active + len(state.waiters) for state in self._lanes.values()
+        )
+        return lane_total + self._direct_active
+
+    def get_drain_status(self) -> Dict[str, Any]:
+        """Return drain mode state and total in-flight request count."""
+        self._maybe_expire_drain()
+        in_flight = self.in_flight_total()
+        remaining_seconds: Optional[float] = None
+        if (
+            self._draining
+            and self._drain_max_duration > 0
+            and self._drain_started_mono is not None
+        ):
+            elapsed = time.monotonic() - self._drain_started_mono
+            remaining_seconds = round(max(0.0, self._drain_max_duration - elapsed), 1)
+        return {
+            "enabled": self._draining,
+            "reason": self._drain_reason,
+            "started_at": self._drain_started_at,
+            "retry_after_seconds": self._drain_retry_after,
+            "max_duration_seconds": self._drain_max_duration,
+            "remaining_seconds": remaining_seconds,
+            "direct_active": self._direct_active,
+            "direct_total_rejected": self._direct_total_rejected,
+            "total_rejected": self._drain_total_rejected,
+            "in_flight_total": in_flight,
+            "ready_for_restart": in_flight == 0,
+        }
+
+    def ensure_not_draining(self, *, lane: Optional[str] = None) -> None:
+        """Raise GenerationDrainingError immediately if drain mode is active."""
+        if not self.is_draining():
+            return
+        self._drain_total_rejected += 1
+        if lane is not None:
+            self._get_lane(lane).total_rejected += 1
+        raise GenerationDrainingError(
+            self.get_drain_message(),
+            retry_after_seconds=self._drain_retry_after,
+        )
+
+    @asynccontextmanager
+    async def track_direct_request(self, label: str = "direct") -> AsyncIterator[None]:
+        """Gate and track non-queued media endpoints (TTS, V2V, upsample, image tools)."""
+        if self.is_draining():
+            self._direct_total_rejected += 1
+            self._drain_total_rejected += 1
+            raise GenerationDrainingError(
+                self.get_drain_message(),
+                retry_after_seconds=self._drain_retry_after,
+            )
+        self._direct_active += 1
+        try:
+            yield
+        finally:
+            self._direct_active = max(0, self._direct_active - 1)
 
     @staticmethod
     def _normalize_lane(lane: str) -> str:
@@ -343,6 +471,14 @@ class GenerationQueueManager:
     ) -> GenerationQueueTicket:
         """Synchronously admit immediately or enqueue a FIFO waiter ticket."""
         state = self._get_lane(lane)
+
+        if self.is_draining():
+            state.total_rejected += 1
+            self._drain_total_rejected += 1
+            raise GenerationDrainingError(
+                self.get_drain_message(),
+                retry_after_seconds=self._drain_retry_after,
+            )
 
         # Concurrency 0 disables queueing for this lane (unlimited passthrough).
         if state.max_concurrency <= 0:

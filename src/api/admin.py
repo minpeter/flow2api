@@ -3009,12 +3009,25 @@ class AlertTestRequest(BaseModel):
     message: Optional[str] = "Flow2API alert channel test"
 
 
+class DrainModeRequest(BaseModel):
+    enabled: bool
+    reason: Optional[str] = ""
+    retry_after_seconds: int = 5
+    max_duration_seconds: int = 600
+
+
 @router.get("/api/queue/status")
 async def get_queue_status(token: str = Depends(verify_admin_token)):
-    """Inspect generation FIFO queue lanes and browser captcha queue state."""
+    """Inspect generation FIFO queue lanes, drain state, and browser captcha queue state."""
     gen_queue_status = (
         generation_queue_manager.get_status()
         if generation_queue_manager is not None
+        else None
+    )
+    drain_status = (
+        generation_queue_manager.get_drain_status()
+        if generation_queue_manager is not None
+        and hasattr(generation_queue_manager, "get_drain_status")
         else None
     )
     captcha_queue_status = None
@@ -3060,6 +3073,43 @@ async def get_queue_status(token: str = Depends(verify_admin_token)):
     return {
         "generation_queue": gen_queue_status,
         "captcha_queue": captcha_queue_status,
+        "drain": drain_status,
+    }
+
+
+@router.get("/api/admin/drain")
+async def get_drain_status(token: str = Depends(verify_admin_token)):
+    """Inspect graceful drain mode and active in-flight generation count."""
+    if generation_queue_manager is None:
+        raise HTTPException(
+            status_code=503, detail="Generation queue manager not initialized"
+        )
+    return {
+        "drain": generation_queue_manager.get_drain_status(),
+        "generation_queue": generation_queue_manager.get_status(),
+    }
+
+
+@router.post("/api/admin/drain")
+async def set_drain_mode(
+    request: DrainModeRequest,
+    token: str = Depends(verify_admin_token),
+):
+    """Toggle in-memory graceful drain mode for zero-drop restarts/deployments."""
+    if generation_queue_manager is None:
+        raise HTTPException(
+            status_code=503, detail="Generation queue manager not initialized"
+        )
+    drain_state = generation_queue_manager.set_draining(
+        request.enabled,
+        reason=str(request.reason or ""),
+        retry_after_seconds=request.retry_after_seconds,
+        max_duration_seconds=request.max_duration_seconds,
+    )
+    return {
+        "success": True,
+        "drain": drain_state,
+        "generation_queue": generation_queue_manager.get_status(),
     }
 
 
