@@ -1770,6 +1770,7 @@ async def _select_flow_video_tool_context(
     *,
     source_media_id: Optional[str] = None,
     model: Optional[str] = None,
+    exclude_token_ids: Optional[set[int]] = None,
 ):
     handler = _ensure_generation_handler()
     origin = (
@@ -1787,6 +1788,8 @@ async def _select_flow_video_tool_context(
     }
     if model:
         select_kwargs["model"] = model
+    if exclude_token_ids:
+        select_kwargs["exclude_token_ids"] = exclude_token_ids
     token = await handler.load_balancer.select_token(**select_kwargs)
     if not token:
         reason = None
@@ -2300,93 +2303,144 @@ async def flow_edit_video(
         for image_item in raw_images:
             image_upload_payloads.append(await _load_flow_tool_image_bytes(image_item))
 
-        handler, token, project_id = await _select_flow_video_tool_context(
-            source_media_id=source_media_id or None,
-            model=model_key,
-        )
-        if hasattr(handler.flow_client, "clear_request_fingerprint"):
-            handler.flow_client.clear_request_fingerprint()
-        try:
-            if video_upload_payload is not None:
-                video_bytes, mime_type, filename = video_upload_payload
-                if hasattr(handler, "_refresh_token_credentials_snapshot"):
-                    await handler._refresh_token_credentials_snapshot(token)
-                source_media_id = await handler.flow_client.upload_video(
-                    token.at,
-                    video_bytes,
-                    project_id=project_id,
-                    filename=filename,
-                    mime_type=mime_type,
-                    trim_start_ms=trim_start_ms,
-                    trim_end_ms=trim_end_ms,
-                    token_id=token.id,
-                    google_cookies=getattr(token, "google_cookies", None),
-                )
-                if hasattr(handler, "_record_video_media_origin"):
-                    await handler._record_video_media_origin(
-                        source_media_id,
-                        getattr(token, "id", None),
-                        project_id,
-                    )
+        can_failover_tokens = video_upload_payload is not None and not raw_ref_ids
+        max_attempts = MAX_TOKEN_FAILOVER_ATTEMPTS if can_failover_tokens else 1
+        failed_token_ids: set[int] = set()
+        last_error: Optional[Exception] = None
+        completed: Optional[Dict[str, Any]] = None
+        effective_source_media_id = source_media_id
 
-            reference_media_ids = list(raw_ref_ids)
-            if image_upload_payloads:
-                upload_aspect = (
-                    "IMAGE_ASPECT_RATIO_PORTRAIT"
-                    if aspect_ratio == "VIDEO_ASPECT_RATIO_PORTRAIT"
-                    else "IMAGE_ASPECT_RATIO_LANDSCAPE"
+        for _ in range(max_attempts):
+            try:
+                handler, token, project_id = await _select_flow_video_tool_context(
+                    source_media_id=source_media_id or None,
+                    model=model_key,
+                    exclude_token_ids=failed_token_ids or None,
                 )
-                for image_bytes in image_upload_payloads:
-                    uploaded_ref_id = await handler.flow_client.upload_image(
+            except HTTPException:
+                if last_error is not None:
+                    _raise_flow_image_tool_error(last_error)
+                raise
+
+            if hasattr(handler.flow_client, "clear_request_fingerprint"):
+                handler.flow_client.clear_request_fingerprint()
+            attempt_source_media_id = source_media_id
+            try:
+                if video_upload_payload is not None:
+                    video_bytes, mime_type, filename = video_upload_payload
+                    if hasattr(handler, "_refresh_token_credentials_snapshot"):
+                        await handler._refresh_token_credentials_snapshot(token)
+                    attempt_source_media_id = await handler.flow_client.upload_video(
                         token.at,
-                        image_bytes,
-                        upload_aspect,
+                        video_bytes,
                         project_id=project_id,
+                        filename=filename,
+                        mime_type=mime_type,
+                        trim_start_ms=trim_start_ms,
+                        trim_end_ms=trim_end_ms,
                         token_id=token.id,
                         google_cookies=getattr(token, "google_cookies", None),
                     )
-                    reference_media_ids.append(uploaded_ref_id)
+                    if hasattr(handler, "_record_video_media_origin"):
+                        await handler._record_video_media_origin(
+                            attempt_source_media_id,
+                            getattr(token, "id", None),
+                            project_id,
+                        )
 
-            if hasattr(handler, "_refresh_token_credentials_snapshot"):
-                await handler._refresh_token_credentials_snapshot(token)
+                reference_media_ids = list(raw_ref_ids)
+                if image_upload_payloads:
+                    upload_aspect = (
+                        "IMAGE_ASPECT_RATIO_PORTRAIT"
+                        if aspect_ratio == "VIDEO_ASPECT_RATIO_PORTRAIT"
+                        else "IMAGE_ASPECT_RATIO_LANDSCAPE"
+                    )
+                    for image_bytes in image_upload_payloads:
+                        uploaded_ref_id = await handler.flow_client.upload_image(
+                            token.at,
+                            image_bytes,
+                            upload_aspect,
+                            project_id=project_id,
+                            token_id=token.id,
+                            google_cookies=getattr(token, "google_cookies", None),
+                        )
+                        reference_media_ids.append(uploaded_ref_id)
 
-            submission = await handler.flow_client.generate_video_edit(
-                token.at,
-                project_id,
-                prompt,
-                model_key,
-                aspect_ratio,
-                source_media_id,
-                reference_media_ids=reference_media_ids or None,
-                resolution=(
-                    target_resolution
-                    if target_resolution == "VIDEO_RESOLUTION_360P"
-                    else None
-                ),
-                token_id=token.id,
-                token_video_concurrency=getattr(token, "video_concurrency", None),
-                google_cookies=getattr(token, "google_cookies", None),
-            )
-            completed = await handler.poll_video_operation_result(
-                token,
-                project_id,
-                submission,
-                upsample=False,
-            )
-        except HTTPException:
-            raise
-        except Exception as exc:
-            _raise_flow_image_tool_error(exc)
-        finally:
-            if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
-                try:
-                    await handler.token_manager.persist_rotated_cookies(token)
-                except Exception:
-                    pass
+                if hasattr(handler, "_refresh_token_credentials_snapshot"):
+                    await handler._refresh_token_credentials_snapshot(token)
+
+                submission = await handler.flow_client.generate_video_edit(
+                    token.at,
+                    project_id,
+                    prompt,
+                    model_key,
+                    aspect_ratio,
+                    attempt_source_media_id,
+                    reference_media_ids=reference_media_ids or None,
+                    resolution=(
+                        target_resolution
+                        if target_resolution == "VIDEO_RESOLUTION_360P"
+                        else None
+                    ),
+                    token_id=token.id,
+                    token_video_concurrency=getattr(token, "video_concurrency", None),
+                    google_cookies=getattr(token, "google_cookies", None),
+                )
+                completed = await handler.poll_video_operation_result(
+                    token,
+                    project_id,
+                    submission,
+                    upsample=False,
+                )
+                effective_source_media_id = attempt_source_media_id
+                egress_mgr = getattr(handler, "egress_failover_manager", None)
+                if egress_mgr is not None and hasattr(egress_mgr, "record_generation_success"):
+                    egress_mgr.record_generation_success(token.id)
+                break
+            except HTTPException:
+                raise
+            except Exception as exc:
+                last_error = exc
+                if GenerationHandler._is_unusual_activity_error(exc):
+                    if hasattr(handler.load_balancer, "mark_risk_cooldown"):
+                        handler.load_balancer.mark_risk_cooldown(token.id, "video")
+                    egress_mgr = getattr(handler, "egress_failover_manager", None)
+                    if egress_mgr is not None and hasattr(egress_mgr, "record_risk_rejection"):
+                        try:
+                            await egress_mgr.record_risk_rejection(token.id, str(exc))
+                        except Exception:
+                            pass
+                if can_failover_tokens and token.id is not None:
+                    if is_fatal_session_auth_error(exc):
+                        if hasattr(handler, "_maybe_quarantine_expired_token"):
+                            await handler._maybe_quarantine_expired_token(token, exc)
+                        failed_token_ids.add(token.id)
+                        continue
+                    is_failover = (
+                        GenerationHandler._is_quota_exhausted_error(exc)
+                        or GenerationHandler._is_unusual_activity_error(exc)
+                        or GenerationHandler._is_captcha_queue_timeout_error(exc)
+                        or is_proxy_transport_error(exc)
+                    )
+                    if is_failover:
+                        failed_token_ids.add(token.id)
+                        continue
+                _raise_flow_image_tool_error(exc)
+            finally:
+                if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
+                    try:
+                        await handler.token_manager.persist_rotated_cookies(token)
+                    except Exception:
+                        pass
+
+        if completed is None:
+            if last_error is not None:
+                _raise_flow_image_tool_error(last_error)
+            raise HTTPException(status_code=503, detail="Failed to edit video")
 
         return {
             "mediaId": completed["media_id"],
-            "sourceMediaId": source_media_id,
+            "sourceMediaId": effective_source_media_id,
             "modelKey": model_key,
             "aspectRatio": aspect_ratio,
             "resolution": target_resolution,

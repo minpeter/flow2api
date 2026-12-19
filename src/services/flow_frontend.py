@@ -1448,9 +1448,12 @@ class FlowFrontendMixin:
         exclude_video_media_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         records = cls._extract_frontend_video_records(payload, project_id)
+        excluded_id = str(exclude_video_media_id or "").strip().lower()
         operations: List[Dict[str, Any]] = []
         for record in records:
             operation_id = str(record[0])
+            if excluded_id and operation_id.strip().lower() == excluded_id:
+                continue
             media_name = (
                 str(record[2])
                 if len(record) > 2 and cls._is_uuid(record[2])
@@ -1469,7 +1472,6 @@ class FlowFrontendMixin:
                 }
             )
         video_url = cls._find_flow_content_url(payload, "video")
-        excluded_id = str(exclude_video_media_id or "").strip().lower()
         if video_url and excluded_id:
             url_id_match = re.search(r"/video/([^/?#]+)", video_url)
             if url_id_match and url_id_match.group(1).strip().lower() == excluded_id:

@@ -1269,6 +1269,147 @@ class ScottyUploadAndV2VEditTests(unittest.IsolatedAsyncioTestCase):
             upsampled_id,
         )
 
+    async def test_submission_excludes_echoed_source_video_record(self):
+        client = FlowClient(proxy_manager=None, db=self.db)
+        src_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        out_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        payload = [
+            [
+                [src_id, "proj-1", "11111111-1111-1111-1111-111111111111"],
+                [out_id, "proj-1", "22222222-2222-2222-2222-222222222222"],
+            ]
+        ]
+        sub = client._normalize_frontend_video_submission(
+            payload,
+            project_id="proj-1",
+            aspect_ratio="VIDEO_ASPECT_RATIO_LANDSCAPE",
+            model_key="macaron_cookie_edit",
+            rpc_id="jIps6",
+            exclude_video_media_id=src_id,
+        )
+        self.assertEqual([op["name"] for op in sub["operations"]], [out_id])
+
+    async def test_check_video_status_downgrades_url_less_successful_until_as29s_ready(self):
+        client = FlowClient(proxy_manager=None, db=self.db)
+        out_id = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        op_in = [
+            {
+                "operation": {"name": out_id},
+                "name": out_id,
+                "mediaName": out_id,
+                "projectId": "proj-1",
+                "status": "MEDIA_GENERATION_STATUS_ACTIVE",
+            }
+        ]
+        jwpduf_no_url = [
+            None,
+            23444,
+            [
+                [
+                    out_id,
+                    "proj-1",
+                    "33333333-3333-3333-3333-333333333333",
+                    None,
+                    None,
+                    [
+                        [1797676942, 0],
+                        None, None, None, None, None,
+                        None, None, [3], 1, None, None, None, 12345,
+                    ],
+                ]
+            ],
+        ]
+        client._current_rpc = AsyncMock(return_value=jwpduf_no_url)
+        # First poll: as29s returns empty URL -> must downgrade to ACTIVE instead of premature SUCCESS
+        client.get_media = AsyncMock(return_value={"video": {"fifeUrl": ""}})
+        res1 = await client.check_video_status("at", op_in, token_id=1)
+        self.assertEqual(res1["operations"][0]["status"], "MEDIA_GENERATION_STATUS_ACTIVE")
+
+        # Second poll: as29s returns signed /video/ URL -> promotes to SUCCESSFUL with fifeUrl
+        signed_url = f"https://flow-content.google/video/{out_id}?Expires=999"
+        client.get_media = AsyncMock(return_value={"video": {"fifeUrl": signed_url}})
+        res2 = await client.check_video_status("at", op_in, token_id=1)
+        self.assertEqual(res2["operations"][0]["status"], "MEDIA_GENERATION_STATUS_SUCCESSFUL")
+        self.assertEqual(
+            res2["operations"][0]["operation"]["metadata"]["video"]["fifeUrl"],
+            signed_url,
+        )
+
+    async def test_flow_edit_video_fails_over_to_next_token_on_unusual_activity(self):
+        await self.db.init_db()
+        tok1 = types.SimpleNamespace(
+            id=1, at="at-1", st="st-1", user_paygate_tier="PAYGATE_TIER_TWO",
+            video_concurrency=-1, google_cookies="SID=1",
+        )
+        tok3 = types.SimpleNamespace(
+            id=3, at="at-3", st="st-3", user_paygate_tier="PAYGATE_TIER_TWO",
+            video_concurrency=-1, google_cookies="SID=3",
+        )
+
+        async def select_token(**kwargs):
+            excluded = kwargs.get("exclude_token_ids") or set()
+            for tok in (tok1, tok3):
+                if tok.id not in excluded:
+                    return tok
+            return None
+
+        risk_mock = AsyncMock(return_value=None)
+        success_mock = MagicMock()
+        cooldown_mock = MagicMock()
+
+        async def generate_video_edit(*args, **kwargs):
+            if kwargs.get("token_id") == 1:
+                raise RuntimeError(
+                    "Flow frontend RPC rejected: rpc=jIps6, error=PUBLIC_ERROR_UNUSUAL_ACTIVITY_TOO_MUCH_TRAFFIC"
+                )
+            return {"operations": [{"name": "op-3"}]}
+
+        handler = types.SimpleNamespace(
+            generation_queue=None,
+            load_balancer=types.SimpleNamespace(
+                select_token=AsyncMock(side_effect=select_token),
+                mark_risk_cooldown=cooldown_mock,
+                get_unavailable_reason=AsyncMock(return_value=None),
+            ),
+            egress_failover_manager=types.SimpleNamespace(
+                record_risk_rejection=risk_mock,
+                record_generation_success=success_mock,
+            ),
+            token_manager=types.SimpleNamespace(
+                ensure_valid_token=AsyncMock(side_effect=lambda t: t),
+                ensure_project_exists=AsyncMock(side_effect=lambda tid: f"proj-{tid}"),
+                persist_rotated_cookies=AsyncMock(),
+            ),
+            flow_client=types.SimpleNamespace(
+                clear_request_fingerprint=MagicMock(),
+                upload_video=AsyncMock(side_effect=["up-1", "up-3"]),
+                generate_video_edit=AsyncMock(side_effect=generate_video_edit),
+            ),
+            poll_video_operation_result=AsyncMock(
+                return_value={
+                    "media_id": "edited-3",
+                    "video_url": "https://flow-content.google/video/edited-3?sig=1",
+                }
+            ),
+        )
+
+        with patch.object(api_routes, "generation_handler", handler):
+            resp = await api_routes.flow_edit_video(
+                api_routes.FlowVideoEditRequest(
+                    prompt="cyberpunk rain",
+                    video="data:video/mp4;base64,ZmFrZS1tcDQ=",
+                    aspectRatio="16:9",
+                    resolution="720p",
+                ),
+                api_key="test-key",
+            )
+
+        self.assertEqual(resp["mediaId"], "edited-3")
+        self.assertEqual(resp["sourceMediaId"], "up-3")
+        cooldown_mock.assert_called_once_with(1, "video")
+        risk_mock.assert_awaited_once()
+        success_mock.assert_called_once_with(3)
+
 
 if __name__ == "__main__":
     unittest.main()

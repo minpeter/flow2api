@@ -1622,13 +1622,17 @@ class CurrentFlowClientMixin:
         normalized = self._normalize_frontend_video_status(payload, operations)
         checked_operations = normalized.get("operations") or []
         for operation in checked_operations:
-            if "SUCCESSFUL" in str(operation.get("status") or ""):
+            status_str = str(operation.get("status") or "")
+            if "FAILED" in status_str:
                 continue
             operation_body = operation.get("operation") or {}
             metadata = operation_body.get("metadata") or {}
             video_info = (
                 metadata.get("video") if isinstance(metadata.get("video"), dict) else {}
             )
+            existing_url = str(video_info.get("fifeUrl") or "").strip()
+            if "SUCCESSFUL" in status_str and existing_url:
+                continue
             media_name = str(
                 operation.get("mediaName")
                 or video_info.get("mediaName")
@@ -1637,6 +1641,9 @@ class CurrentFlowClientMixin:
                 or ""
             ).strip()
             if not media_name:
+                if "SUCCESSFUL" in status_str:
+                    operation["status"] = "MEDIA_GENERATION_STATUS_ACTIVE"
+                    operation["progress"] = 90
                 continue
             try:
                 operation_id = str(
@@ -1654,9 +1661,15 @@ class CurrentFlowClientMixin:
                 debug_logger.log_warning(
                     f"[VIDEO POLL] media fallback failed for {media_name}: {media_error}"
                 )
+                if "SUCCESSFUL" in status_str:
+                    operation["status"] = "MEDIA_GENERATION_STATUS_ACTIVE"
+                    operation["progress"] = 90
                 continue
             video_url = str((media.get("video") or {}).get("fifeUrl") or "").strip()
             if "/video/" not in video_url:
+                if "SUCCESSFUL" in status_str:
+                    operation["status"] = "MEDIA_GENERATION_STATUS_ACTIVE"
+                    operation["progress"] = 90
                 continue
             video_info = dict(video_info or {})
             video_info["fifeUrl"] = video_url
