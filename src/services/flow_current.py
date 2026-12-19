@@ -313,6 +313,8 @@ class CurrentFlowClientMixin:
             ),
         )
         media_url = self._find_media_url(payload)
+        video_url = self._find_flow_content_url(payload, "video") or media_url
+        image_url = self._find_flow_content_url(payload, "image") or media_url
         audio_url = self._extract_frontend_audio_url(payload)
         project_id = (
             str(payload[1] or "")
@@ -322,11 +324,13 @@ class CurrentFlowClientMixin:
         return {
             "name": normalized_name,
             "projectId": project_id,
+            "videoUrl": video_url,
+            "imageUrl": image_url,
             "video": {
-                "fifeUrl": media_url,
-                "generatedVideo": {"fifeUrl": media_url},
+                "fifeUrl": video_url,
+                "generatedVideo": {"fifeUrl": video_url},
             },
-            "image": {"generatedImage": {"fifeUrl": media_url}},
+            "image": {"generatedImage": {"fifeUrl": image_url}},
             "audio": {
                 "fifeUrl": audio_url,
                 "generatedAudio": {"fifeUrl": audio_url},
@@ -498,37 +502,86 @@ class CurrentFlowClientMixin:
                 if progress_callback:
                     await progress_callback("submitting_image", 48)
                 session_id = str(uuid.uuid4()).upper()
-                payload = await self._current_rpc(
-                    rpc_id="ogiZ0b",
-                    argument=self._build_frontend_image_generation_argument(
-                        project_id=project_id,
-                        prompt=prompt,
-                        model_name=model_name,
-                        aspect_ratio=aspect_ratio,
-                        recaptcha_token=token,
-                        session_id=session_id,
-                        image_inputs=image_inputs,
-                        thinking_level=thinking_level,
-                        segment_edits=segment_edits,
-                        image_resolution=image_resolution,
-                        count=count,
-                        seed=seed,
-                    ),
-                    google_cookies=google_cookies,
-                    token_id=token_id,
+                image_arg = self._build_frontend_image_generation_argument(
                     project_id=project_id,
-                    timeout=max(
-                        self._get_runtime_config().flow_image_request_timeout, 90
-                    ),
+                    prompt=prompt,
+                    model_name=model_name,
+                    aspect_ratio=aspect_ratio,
+                    recaptcha_token=token,
+                    session_id=session_id,
+                    image_inputs=image_inputs,
+                    thinking_level=thinking_level,
+                    segment_edits=segment_edits,
+                    image_resolution=image_resolution,
+                    count=count,
+                    seed=seed,
                 )
-                submission_accepted = True
+                image_timeout = max(
+                    self._get_runtime_config().flow_image_request_timeout, 90
+                )
+                used_async_rpc = False
                 try:
-                    result = await self._resolve_frontend_image_generation_response(
-                        payload,
-                        google_cookies=cookie_storage,
+                    payload = await self._current_rpc(
+                        rpc_id="ogiZ0b",
+                        argument=image_arg,
+                        google_cookies=google_cookies,
                         token_id=token_id,
                         project_id=project_id,
+                        timeout=image_timeout,
                     )
+                except Exception as ogiz_err:
+                    err_low = str(ogiz_err).lower()
+                    if any(
+                        marker in err_low
+                        for marker in ("unimplemented", "code=12", "code=[12]", "http 404", "code=404")
+                    ) and "ogi" in err_low:
+                        debug_logger.log_warning(
+                            f"[FLOW_CURRENT] ogiZ0b retired/unavailable ({ogiz_err}); falling back to async Z9cAtf + iFxMud"
+                        )
+                        payload = await self._current_rpc(
+                            rpc_id="Z9cAtf",
+                            argument=image_arg,
+                            google_cookies=google_cookies,
+                            token_id=token_id,
+                            project_id=project_id,
+                            timeout=image_timeout,
+                        )
+                        used_async_rpc = True
+                    else:
+                        raise
+                submission_accepted = True
+                try:
+                    if used_async_rpc:
+                        result = await self._resolve_async_image_operations(
+                            payload,
+                            project_id=project_id,
+                            timeout=image_timeout,
+                            token_id=token_id,
+                            google_cookies=cookie_storage,
+                        )
+                    else:
+                        try:
+                            result = await self._resolve_frontend_image_generation_response(
+                                payload,
+                                google_cookies=cookie_storage,
+                                token_id=token_id,
+                                project_id=project_id,
+                            )
+                        except Exception as sync_resolve_err:
+                            # If ogiZ0b returned async operation UUIDs without immediate URLs, poll via iFxMud.
+                            op_ids = self._extract_async_operation_ids(
+                                payload, excluded={project_id}
+                            )
+                            if op_ids and not self._is_frontend_auth_error(sync_resolve_err):
+                                result = await self._resolve_async_image_operations(
+                                    payload,
+                                    project_id=project_id,
+                                    timeout=image_timeout,
+                                    token_id=token_id,
+                                    google_cookies=cookie_storage,
+                                )
+                            else:
+                                raise
                 except Exception as resolve_err:
                     if isinstance(resolve_err, ImageResultError) or getattr(
                         resolve_err, "outcome_unknown", False
@@ -576,6 +629,124 @@ class CurrentFlowClientMixin:
                 else:
                     await self._notify_browser_captcha_request_finished(browser_id)
         raise last_error or RuntimeError("Flow frontend image generation failed")
+
+    def _extract_async_operation_ids(
+        self, payload: Any, *, excluded: Optional[set] = None
+    ) -> List[str]:
+        excluded_norm = {str(x).strip().lower() for x in (excluded or set()) if x}
+        found: List[str] = []
+        seen: set = set()
+
+        def walk(node: Any) -> None:
+            if isinstance(node, str):
+                cleaned = node.strip()
+                low = cleaned.lower()
+                if (
+                    self._is_uuid(cleaned)
+                    and low not in excluded_norm
+                    and low not in seen
+                ):
+                    seen.add(low)
+                    found.append(cleaned)
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item)
+            elif isinstance(node, dict):
+                for item in node.values():
+                    walk(item)
+
+        walk(payload)
+        return found
+
+    async def _resolve_async_image_operations(
+        self,
+        payload: Any,
+        *,
+        project_id: str,
+        timeout: int = 300,
+        poll_interval: int = 3,
+        token_id: Optional[int] = None,
+        google_cookies: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Poll async Z9cAtf / ogiZ0b image operations via iFxMud (with as29s fallback)."""
+        direct_media = self._extract_frontend_image_entries(payload)
+        immediate = [
+            {
+                "name": mid,
+                "image": {"generatedImage": {"fifeUrl": url}},
+            }
+            for mid, url in direct_media
+            if url
+        ]
+        if immediate:
+            return {"media": immediate, "frontendRpc": "Z9cAtf"}
+
+        op_ids = self._extract_async_operation_ids(payload, excluded={project_id})
+        if not op_ids:
+            raise ImageResultError(
+                "Async image RPC returned neither image URLs nor operation IDs"
+            )
+
+        deadline = time.monotonic() + max(int(timeout or 90), 15)
+        resolved: Dict[str, str] = {}
+        while time.monotonic() < deadline and len(resolved) < len(op_ids):
+            pending = [oid for oid in op_ids if oid not in resolved]
+            try:
+                status_payload = await self._current_rpc(
+                    rpc_id="iFxMud",
+                    argument=[project_id, pending],
+                    google_cookies=google_cookies,
+                    token_id=token_id,
+                    project_id=project_id,
+                    timeout=30,
+                )
+                for mid, url in self._extract_frontend_image_entries(status_payload):
+                    if url:
+                        target_key = mid if mid in pending else pending[0]
+                        resolved[target_key] = url
+                # Also check single direct image URL when polling 1 op
+                if len(pending) == 1 and pending[0] not in resolved:
+                    single_url = self._find_flow_content_url(status_payload, "image") or self._find_media_url(status_payload)
+                    if single_url:
+                        resolved[pending[0]] = single_url
+            except Exception as poll_err:
+                if self._is_frontend_auth_error(poll_err):
+                    raise
+                # Fallback to as29s get_media per operation ID
+                for oid in pending:
+                    try:
+                        media_payload = await self.get_media(
+                            self.FRONTEND_ACCESS_TOKEN,
+                            oid,
+                            google_cookies=google_cookies,
+                            token_id=token_id,
+                            project_id=project_id,
+                        )
+                        url = str(
+                            ((media_payload.get("image") or {}).get("generatedImage") or {}).get("fifeUrl")
+                            or ""
+                        ).strip()
+                        if url:
+                            resolved[oid] = url
+                    except Exception:
+                        continue
+            if len(resolved) >= len(op_ids):
+                break
+            await asyncio.sleep(poll_interval)
+
+        media = [
+            {
+                "name": oid,
+                "image": {"generatedImage": {"fifeUrl": resolved[oid]}},
+            }
+            for oid in op_ids
+            if oid in resolved
+        ]
+        if not media:
+            raise ImageResultError(
+                f"Async image operations timed out without media URLs: {op_ids}"
+            )
+        return {"media": media, "frontendRpc": "Z9cAtf+iFxMud"}
 
     async def _poll_async_image_media(
         self,

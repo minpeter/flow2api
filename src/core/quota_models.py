@@ -119,11 +119,20 @@ def normalize_quota_model_family(model: Optional[str]) -> Optional[str]:
         return "flow-layers"
     if norm.startswith("gemini-flow-segments"):
         return "flow-segments"
-    if norm.startswith("gemini-tts"):
+    if (
+        norm.startswith("gemini-tts")
+        or norm.startswith("tts-")
+        or norm == "gemini-v4s-tts-flow"
+    ):
         return "gemini-tts"
 
     # Video families
-    if norm == "omni" or norm.startswith("omni-") or norm.startswith("abra"):
+    if (
+        norm == "omni"
+        or norm.startswith("omni-")
+        or norm.startswith("abra")
+        or norm.startswith("macaron-cookie")
+    ):
         return "omni"
     if norm == "veo" or norm.startswith("veo-"):
         return "veo"
@@ -158,6 +167,7 @@ def extract_model_resolution(
         ("-2k", "2K"),
         ("-1080p", "1080p"),
         ("-720p", "720p"),
+        ("-360p", "360p"),
     ):
         if norm.endswith(suffix) or f"{suffix}-" in norm:
             return label
@@ -201,9 +211,18 @@ def classify_request_media_type(
                     image_size_hint = str(img_cfg.get("imageSize"))
 
     op_str = str(operation or "").strip().lower()
-    scope = "video" if "video" in op_str else ("image" if op_str else "")
+    if "audio" in op_str or "tts" in op_str:
+        scope = "audio"
+    elif "video" in op_str:
+        scope = "video"
+    elif op_str:
+        scope = "image"
+    else:
+        scope = ""
     family = normalize_quota_model_family(parsed_model) or ""
-    if not scope and family in {"omni", "veo"}:
+    if not scope and family == "gemini-tts":
+        scope = "audio"
+    elif not scope and family in {"omni", "veo"}:
         scope = "video"
     elif not scope and family:
         scope = "image"

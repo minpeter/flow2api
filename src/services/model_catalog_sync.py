@@ -276,8 +276,12 @@ class ModelCatalogSyncManager:
                 continue
             model_type = cfg.get("type")
             if model_type == "video":
-                model_key = str(cfg.get("model_key") or "").strip()
-                if model_key and model_key not in live_video_keys:
+                primary_key = str(cfg.get("model_key") or "").strip()
+                ref_key = str(cfg.get("reference_model_key") or "").strip()
+                start_key = str(cfg.get("start_model_key") or "").strip()
+                checked_keys = [k for k in (primary_key, ref_key, start_key) if k]
+                missing_keys = [k for k in checked_keys if k not in live_video_keys]
+                if primary_key and primary_key not in live_video_keys:
                     was_active = not bool(cfg.get("deprecated", False))
                     cfg["deprecated"] = True
                     cfg["listed"] = False
@@ -288,7 +292,15 @@ class ModelCatalogSyncManager:
                     )
                     if was_active:
                         newly_deprecated_models.append(model_id)
-                        newly_deprecated_keys.add(model_key)
+                        newly_deprecated_keys.update(missing_keys)
+                elif missing_keys:
+                    # Drop stale secondary reference/start keys so runtime does not route to dead keys
+                    if ref_key and ref_key not in live_video_keys:
+                        cfg.pop("reference_model_key", None)
+                        newly_deprecated_keys.add(ref_key)
+                    if start_key and start_key not in live_video_keys:
+                        cfg.pop("start_model_key", None)
+                        newly_deprecated_keys.add(start_key)
             elif model_type == "image":
                 model_name = str(cfg.get("model_name") or "").strip()
                 if not model_name or model_name in _PSEUDO_IMAGE_TOOL_MODELS:

@@ -1853,6 +1853,18 @@ class Database:
             await db.execute("DELETE FROM tasks WHERE token_id = ?", (token_id,))
             await db.execute("DELETE FROM token_stats WHERE token_id = ?", (token_id,))
             await db.execute("DELETE FROM projects WHERE token_id = ?", (token_id,))
+            for table in (
+                "token_quota_cooldowns",
+                "quota_events",
+                "video_media_origins",
+            ):
+                try:
+                    await db.execute(
+                        f"DELETE FROM {table} WHERE token_id = ?",
+                        (token_id,),
+                    )
+                except Exception:
+                    pass
             await db.execute("DELETE FROM tokens WHERE id = ?", (token_id,))
             await db.commit()
 
@@ -1962,6 +1974,123 @@ class Database:
                 query = f"UPDATE tasks SET {', '.join(updates)} WHERE task_id = ?"
                 await db.execute(query, params)
                 await db.commit()
+
+    async def list_tasks(
+        self,
+        *,
+        limit: int = 20,
+        after: Optional[str] = None,
+        order: str = "desc",
+    ) -> List[Task]:
+        """List tasks ordered by id (for /v1/videos listing)."""
+        safe_limit = max(1, min(100, int(limit or 20)))
+        direction = "ASC" if str(order or "").lower() == "asc" else "DESC"
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            where = ""
+            params: List[Any] = []
+            if after:
+                cursor_id = await db.execute(
+                    "SELECT id FROM tasks WHERE task_id = ?",
+                    (str(after).strip(),),
+                )
+                after_row = await cursor_id.fetchone()
+                if after_row is not None:
+                    op = ">" if direction == "ASC" else "<"
+                    where = f"WHERE id {op} ?"
+                    params.append(int(after_row["id"]))
+            params.append(safe_limit)
+            cursor = await db.execute(
+                f"SELECT * FROM tasks {where} ORDER BY id {direction} LIMIT ?",
+                params,
+            )
+            rows = await cursor.fetchall()
+            result: List[Task] = []
+            for row in rows:
+                d = dict(row)
+                if d.get("result_urls"):
+                    try:
+                        d["result_urls"] = json.loads(d["result_urls"])
+                    except Exception:
+                        pass
+                result.append(Task(**d))
+            return result
+
+    async def delete_task(self, task_id: str) -> bool:
+        """Delete a task by task_id and return True if a row was removed."""
+        async with self._connect(write=True) as db:
+            cursor = await db.execute(
+                "DELETE FROM tasks WHERE task_id = ?", (task_id,)
+            )
+            await db.commit()
+            return bool(cursor.rowcount)
+
+    async def delete_video_media_origins(self, media_ids: List[str]) -> int:
+        """Delete persisted origin entries for deleted Flow media IDs."""
+        cleaned = [str(m or "").strip() for m in (media_ids or []) if str(m or "").strip()]
+        if not cleaned:
+            return 0
+        placeholders = ",".join("?" for _ in cleaned)
+        async with self._connect(write=True) as db:
+            cursor = await db.execute(
+                f"DELETE FROM video_media_origins WHERE media_id IN ({placeholders})",
+                cleaned,
+            )
+            await db.commit()
+            return int(cursor.rowcount or 0)
+
+    async def get_request_log_by_request_id(
+        self, request_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """Lookup a request_logs row matching an embedded request_id string."""
+        cleaned = str(request_id or "").strip()
+        if not cleaned:
+            return None
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            # Match either numeric log ID or embedded request_id inside JSON response_body/request_body
+            if cleaned.isdigit():
+                cursor = await db.execute(
+                    "SELECT * FROM request_logs WHERE id = ?",
+                    (int(cleaned),),
+                )
+                row = await cursor.fetchone()
+                if row:
+                    return dict(row)
+            pattern = f'%"{cleaned}"%'
+            cursor = await db.execute(
+                """
+                SELECT * FROM request_logs
+                WHERE response_body LIKE ? OR request_body LIKE ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (pattern, pattern),
+            )
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+    async def prune_old_records(self, retention_days: int = 30) -> Dict[str, int]:
+        """Prune old request_logs, tasks, and quota_events and run WAL checkpoint."""
+        days = max(1, int(retention_days or 30))
+        modifier = f"-{days} days"
+        deleted = {"request_logs": 0, "tasks": 0, "quota_events": 0}
+        async with self._connect(write=True) as db:
+            for table in ("request_logs", "tasks", "quota_events"):
+                try:
+                    cur = await db.execute(
+                        f"DELETE FROM {table} WHERE created_at < datetime('now', ?)",
+                        (modifier,),
+                    )
+                    deleted[table] = int(cur.rowcount or 0)
+                except Exception:
+                    pass
+            await db.commit()
+            try:
+                await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+        return deleted
 
     # Video media origin persistence (keeps video_media_id -> (token_id, project_id) across restarts)
     async def upsert_video_media_origin(

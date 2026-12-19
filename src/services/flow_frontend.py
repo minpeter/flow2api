@@ -1832,11 +1832,13 @@ class FlowFrontendMixin:
         bootstrap_cache = self._get_bootstrap_cache()
         now = time.monotonic()
         cached_entry = bootstrap_cache.get(cache_key)
+        used_cached_bootstrap = False
         if (
             cached_entry is not None
             and (now - float(cached_entry.get("cached_at") or 0.0))
             < self.BOOTSTRAP_CACHE_TTL_SECONDS
         ):
+            used_cached_bootstrap = True
             bootloader_id = cached_entry["bootloader_id"]
             frontend_session_id = cached_entry["frontend_session_id"]
             at_token = cached_entry.get("at_token") or ""
@@ -1878,48 +1880,48 @@ class FlowFrontendMixin:
             else:
                 bootstrap_cache.pop(cache_key, None)
 
-        request_counter = random.randint(10_000, 90_000)
-        url = (
-            "https://flow.google.com/_/AiSandboxAngularFrontend/data/batchexecute"
-            f"?rpcids={quote(rpc_id, safe='')}"
-            f"&source-path={quote(resolved_source_path, safe='')}"
-            f"&bl={quote(bootloader_id, safe='')}"
-            f"&f.sid={frontend_session_id}&hl=en"
-            f"&_reqid={request_counter}&rt=c"
-        )
-        rpc_cookie_header = serialize_cookie_header_for_url(
-            cookie_jar.export_storage(), url
-        )
-        if not rpc_cookie_header:
-            raise RuntimeError("Flow frontend RPC requires Google session cookies")
-        headers = {
-            "Accept": "*/*",
-            "Accept-Language": self._get_primary_accept_language(
-                fallback="en-US,en;q=0.9"
-            ),
-            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-            "Cookie": rpc_cookie_header,
-            "Origin": "https://flow.google.com",
-            "Referer": "https://flow.google.com/",
-            "sec-fetch-dest": "empty",
-            "sec-fetch-mode": "cors",
-            "sec-fetch-site": "same-origin",
-            "x-same-domain": "1",
-        }
-        f_request = self._compact_json_dumps(
-            [[[rpc_id, self._compact_json_dumps(argument), None, "generic"]]]
-        )
-        request_fields = {"f.req": f_request}
-        if at_token:
-            request_fields["at"] = at_token
-        request_body = urlencode(request_fields)
-        resolved_proxy_url = await self._resolve_token_proxy_url(token_id)
-        try:
-            response_text = await self._make_text_request(
+        async def _execute_once(
+            bl_id: str, f_sid: str, xsrf_token: str
+        ) -> tuple[str, List[Any], Any]:
+            request_counter = random.randint(10_000, 90_000)
+            req_url = (
+                "https://flow.google.com/_/AiSandboxAngularFrontend/data/batchexecute"
+                f"?rpcids={quote(rpc_id, safe='')}"
+                f"&source-path={quote(resolved_source_path, safe='')}"
+                f"&bl={quote(bl_id, safe='')}"
+                f"&f.sid={f_sid}&hl=en"
+                f"&_reqid={request_counter}&rt=c"
+            )
+            rpc_cookie_header = serialize_cookie_header_for_url(
+                cookie_jar.export_storage(), req_url
+            )
+            if not rpc_cookie_header:
+                raise RuntimeError("Flow frontend RPC requires Google session cookies")
+            req_headers = {
+                "Accept": "*/*",
+                "Accept-Language": self._get_primary_accept_language(
+                    fallback="en-US,en;q=0.9"
+                ),
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                "Cookie": rpc_cookie_header,
+                "Origin": "https://flow.google.com",
+                "Referer": "https://flow.google.com/",
+                "sec-fetch-dest": "empty",
+                "sec-fetch-mode": "cors",
+                "sec-fetch-site": "same-origin",
+                "x-same-domain": "1",
+            }
+            f_request = self._compact_json_dumps(
+                [[[rpc_id, self._compact_json_dumps(argument), None, "generic"]]]
+            )
+            req_fields = {"f.req": f_request}
+            if xsrf_token:
+                req_fields["at"] = xsrf_token
+            resp_text = await self._make_text_request(
                 method="POST",
-                url=url,
-                headers=headers,
-                raw_body=request_body,
+                url=req_url,
+                headers=req_headers,
+                raw_body=urlencode(req_fields),
                 timeout=timeout,
                 apply_default_client_headers=False,
                 return_error_response=True,
@@ -1927,33 +1929,86 @@ class FlowFrontendMixin:
                 cookie_jar=cookie_jar,
                 proxy_url_override=resolved_proxy_url,
             )
-            xsrf_match = re.search(r'\["xsrf"\s*,\s*"((?:\\.|[^"\\])*)"', response_text)
+            parsed_frames = self._parse_batchexecute_frames(resp_text)
+            parsed_payload = self._extract_batchexecute_payload(parsed_frames, rpc_id)
+            xsrf_match = re.search(r'\["xsrf"\s*,\s*"((?:\\.|[^"\\])*)"', resp_text)
             if xsrf_match:
                 refreshed_at = json.loads('"' + xsrf_match.group(1) + '"')
-                request_fields["at"] = refreshed_at
                 if cache_key in bootstrap_cache:
                     bootstrap_cache[cache_key]["at_token"] = refreshed_at
-                refreshed_cookie_header = serialize_cookie_header_for_url(
-                    cookie_jar.export_storage(), url
-                )
-                if refreshed_cookie_header:
-                    headers["Cookie"] = refreshed_cookie_header
-                response_text = await self._make_text_request(
-                    method="POST",
-                    url=url,
-                    headers=headers,
-                    raw_body=urlencode(request_fields),
-                    timeout=timeout,
-                    apply_default_client_headers=False,
-                    return_error_response=True,
-                    redact_sensitive_logs=True,
-                    cookie_jar=cookie_jar,
-                    proxy_url_override=resolved_proxy_url,
-                )
+                # Skip unnecessary retry when response already carries a valid wrb.fr payload.
+                if parsed_payload is None:
+                    req_fields["at"] = refreshed_at
+                    refreshed_cookie_header = serialize_cookie_header_for_url(
+                        cookie_jar.export_storage(), req_url
+                    )
+                    if refreshed_cookie_header:
+                        req_headers["Cookie"] = refreshed_cookie_header
+                    resp_text = await self._make_text_request(
+                        method="POST",
+                        url=req_url,
+                        headers=req_headers,
+                        raw_body=urlencode(req_fields),
+                        timeout=timeout,
+                        apply_default_client_headers=False,
+                        return_error_response=True,
+                        redact_sensitive_logs=True,
+                        cookie_jar=cookie_jar,
+                        proxy_url_override=resolved_proxy_url,
+                    )
+                    parsed_frames = self._parse_batchexecute_frames(resp_text)
+                    parsed_payload = self._extract_batchexecute_payload(
+                        parsed_frames, rpc_id
+                    )
+            return resp_text, parsed_frames, parsed_payload
 
-            frames = self._parse_batchexecute_frames(response_text)
+        resolved_proxy_url = await self._resolve_token_proxy_url(token_id)
+        try:
+            response_text, frames, payload = await _execute_once(
+                bootloader_id, frontend_session_id, at_token
+            )
+            # 1-time bl re-bootstrap retry on pre-accept 400 / stale bootloader when using cached metadata.
+            if (
+                used_cached_bootstrap
+                and payload is None
+                and (
+                    not frames
+                    or "400" in str(response_text[:256])
+                    or "Bad Request" in str(response_text[:512])
+                )
+            ):
+                bootstrap_cache.pop(cache_key, None)
+                bootstrap_kwargs_retry: Dict[str, Any] = {"cookie_jar": cookie_jar}
+                if token_id is not None:
+                    bootstrap_kwargs_retry["token_id"] = token_id
+                bootstrap_text = await self._load_flow_frontend_bootstrap(
+                    page_url,
+                    bootstrap_cookie_header,
+                    timeout,
+                    **bootstrap_kwargs_retry,
+                )
+                self._remember_flow_cookies(original_cookies, cookie_jar)
+                bl_m = re.search(
+                    r"boq_labs-ai-sandbox-frontend_[A-Za-z0-9_.-]+",
+                    bootstrap_text,
+                )
+                sid_m = re.search(r'"FdrFJe":"(-?[0-9]+)"', bootstrap_text)
+                if bl_m and sid_m:
+                    bootloader_id = bl_m.group(0)
+                    frontend_session_id = sid_m.group(1)
+                    at_token = self._extract_stream_chat_at_token(bootstrap_text) or ""
+                    if at_token:
+                        bootstrap_cache[cache_key] = {
+                            "bootloader_id": bootloader_id,
+                            "frontend_session_id": frontend_session_id,
+                            "at_token": at_token,
+                            "cached_at": time.monotonic(),
+                        }
+                    response_text, frames, payload = await _execute_once(
+                        bootloader_id, frontend_session_id, at_token
+                    )
+
             self._raise_batchexecute_error(frames, rpc_id)
-            payload = self._extract_batchexecute_payload(frames, rpc_id)
             if payload is None:
                 raise RuntimeError(f"Flow frontend RPC returned no payload: rpc={rpc_id}")
         except Exception:
@@ -2067,28 +2122,59 @@ class FlowFrontendMixin:
             cookie_storage if str(cookie_storage or "").strip() else cookie_header
         )
         cookie_jar = FlowCookieJar(self.get_updated_flow_cookies(original_cookies))
-        bootstrap_text = await self._load_flow_frontend_bootstrap(
-            page_url,
-            bootstrap_cookie_header,
-            timeout,
-            cookie_jar=cookie_jar,
-        )
-        self._remember_flow_cookies(original_cookies, cookie_jar)
-        bootloader_match = re.search(
-            r"boq_labs-ai-sandbox-frontend_[A-Za-z0-9_.-]+",
-            bootstrap_text,
-        )
-        session_match = re.search(r'"FdrFJe":"(-?[0-9]+)"', bootstrap_text)
-        if not bootloader_match or not session_match:
-            raise RuntimeError("Flow frontend bootstrap metadata is unavailable")
-        at_token = self._extract_stream_chat_at_token(bootstrap_text)
-        if not at_token:
-            raise RuntimeError("Flow frontend bootstrap XSRF token is unavailable")
+        bootstrap_cache = self._get_bootstrap_cache()
+        cookie_fingerprint = hashlib.sha256(
+            bootstrap_cookie_header.encode("utf-8")
+        ).hexdigest()[:16]
+        cache_key = (page_url, cookie_fingerprint)
+        now = time.monotonic()
+        cached_entry = bootstrap_cache.get(cache_key)
+        if (
+            cached_entry is not None
+            and (now - float(cached_entry.get("cached_at") or 0.0))
+            < self.BOOTSTRAP_CACHE_TTL_SECONDS
+            and cached_entry.get("at_token")
+        ):
+            bootloader_id = cached_entry["bootloader_id"]
+            frontend_session_id = cached_entry["frontend_session_id"]
+            at_token = cached_entry["at_token"]
+        else:
+            bootstrap_text = await self._load_flow_frontend_bootstrap(
+                page_url,
+                bootstrap_cookie_header,
+                timeout,
+                cookie_jar=cookie_jar,
+            )
+            self._remember_flow_cookies(original_cookies, cookie_jar)
+            bootloader_match = re.search(
+                r"boq_labs-ai-sandbox-frontend_[A-Za-z0-9_.-]+",
+                bootstrap_text,
+            )
+            session_match = re.search(r'"FdrFJe":"(-?[0-9]+)"', bootstrap_text)
+            if not bootloader_match or not session_match:
+                raise RuntimeError("Flow frontend bootstrap metadata is unavailable")
+            at_token = self._extract_stream_chat_at_token(bootstrap_text)
+            if not at_token:
+                raise RuntimeError("Flow frontend bootstrap XSRF token is unavailable")
+            bootloader_id = bootloader_match.group(0)
+            frontend_session_id = session_match.group(1)
+            if len(bootstrap_cache) >= self.BOOTSTRAP_CACHE_MAX_ENTRIES:
+                oldest_key = min(
+                    bootstrap_cache,
+                    key=lambda k: float(bootstrap_cache[k].get("cached_at") or 0.0),
+                )
+                bootstrap_cache.pop(oldest_key, None)
+            bootstrap_cache[cache_key] = {
+                "bootloader_id": bootloader_id,
+                "frontend_session_id": frontend_session_id,
+                "at_token": at_token,
+                "cached_at": now,
+            }
 
         url = (
             f"https://flow.google.com{self.STREAM_CHAT_RPC_PATH}"
-            f"?bl={quote(bootloader_match.group(0), safe='')}"
-            f"&f.sid={session_match.group(1)}&hl=en"
+            f"?bl={quote(bootloader_id, safe='')}"
+            f"&f.sid={frontend_session_id}&hl=en"
             f"&_reqid={random.randint(100000, 999999)}&rt=c"
         )
         rpc_cookie_header = serialize_cookie_header_for_url(

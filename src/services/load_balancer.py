@@ -1243,29 +1243,34 @@ class LoadBalancer:
                     self._quota_probe_inflight[qkey] = lease_until
                     claimed_probe_keys.append(qkey)
 
-            token = await self.token_manager.ensure_valid_token(token)
-            if not token:
-                for qkey in claimed_probe_keys:
-                    self._quota_probe_inflight.pop(qkey, None)
-                debug_logger.log_info(
-                    f"[LOAD_BALANCER] 跳过 Token {token_id}: AT无效或已过期"
-                )
-                continue
+            try:
+                token = await self.token_manager.ensure_valid_token(token)
+                if not token:
+                    for qkey in claimed_probe_keys:
+                        self._quota_probe_inflight.pop(qkey, None)
+                    debug_logger.log_info(
+                        f"[LOAD_BALANCER] 跳过 Token {token_id}: AT无效或已过期"
+                    )
+                    continue
 
-            if reserve and not await self._reserve_slot(
-                token.id, for_image_generation, for_video_generation
-            ):
-                for qkey in claimed_probe_keys:
-                    self._quota_probe_inflight.pop(qkey, None)
-                debug_logger.log_info(
-                    f"[LOAD_BALANCER] 跳过 Token {token.id}: 预占槽位失败"
-                )
-                continue
-
-            if track_pending:
-                await self._add_pending(
+                if reserve and not await self._reserve_slot(
                     token.id, for_image_generation, for_video_generation
-                )
+                ):
+                    for qkey in claimed_probe_keys:
+                        self._quota_probe_inflight.pop(qkey, None)
+                    debug_logger.log_info(
+                        f"[LOAD_BALANCER] 跳过 Token {token.id}: 预占槽位失败"
+                    )
+                    continue
+
+                if track_pending:
+                    await self._add_pending(
+                        token.id, for_image_generation, for_video_generation
+                    )
+            except BaseException:
+                for qkey in claimed_probe_keys:
+                    self._quota_probe_inflight.pop(qkey, None)
+                raise
 
             now_selected = time.monotonic()
             self._last_used_mono[token.id] = now_selected
@@ -1387,6 +1392,41 @@ class LoadBalancer:
 
         return None
 
+    def clear_token_state(self, token_id: int) -> None:
+        """Purge all in-memory load balancer state associated with a deleted token."""
+        tid = int(token_id)
+        self._image_pending.pop(tid, None)
+        self._video_pending.pop(tid, None)
+        self._health_score.pop(tid, None)
+        self._last_used_mono.pop(tid, None)
+        self._pacing_gear.pop(tid, None)
+        self._pacing_ok_streak.pop(tid, None)
+        self._pacing_last_submit_mono.pop(tid, None)
+        self._pacing_locks.pop(tid, None)
+        self._warm_tokens.discard(tid)
+        self._warmup_locks.pop(tid, None)
+        for key, val in list(self._round_robin_state.items()):
+            if val == tid:
+                self._round_robin_state[key] = None
+        for mapping in (
+            self._quota_cooldown,
+            self._quota_credits,
+            self._quota_hit_streak,
+            self._quota_last_probe,
+            self._quota_probe_inflight,
+            self._risk_streak,
+            self._risk_penalty_memory,
+            self._window_usage_counts,
+            self._window_usage_events,
+        ):
+            for k in list(mapping.keys()):
+                if isinstance(k, tuple) and k and k[0] == tid:
+                    mapping.pop(k, None)
+        for s in (self._quota_exhausted, self._soft_throttle_keys):
+            for k in list(s):
+                if isinstance(k, tuple) and k and k[0] == tid:
+                    s.discard(k)
+
     async def check_pre_queue_fast_fail(
         self,
         *,
@@ -1394,15 +1434,19 @@ class LoadBalancer:
         for_video_generation: bool = False,
         model: Optional[str] = None,
     ) -> tuple[Optional[str], int]:
-        """Return (error_message, retry_after_seconds) if every eligible token is blocked in cooldown
-        with no probe due, so callers fail fast instead of sitting in the 300s generation queue."""
+        """Return (error_message, retry_after_seconds) if 0 eligible tokens exist or every eligible
+        token is blocked in quota cooldown with no probe due, so callers fail fast instead of
+        sitting in the 300s generation queue."""
         scope = self._scope(for_image_generation, for_video_generation)
         if scope is None:
             return None, 0
 
         active_tokens = await self.token_manager.get_active_tokens()
         if not active_tokens:
-            return None, 0
+            return (
+                "当前没有可用的活跃账号，请先在管理后台添加或启用账号后重试。",
+                60,
+            )
 
         capability_tokens = []
         for token in active_tokens:
@@ -1416,7 +1460,12 @@ class LoadBalancer:
             capability_tokens.append(token)
 
         if not capability_tokens:
-            return None, 0
+            return (
+                f"当前没有支持模型 {model} 的可用账号，请检查账号权限或套餐等级。"
+                if model
+                else "当前没有支持该生成类型的可用账号。",
+                60,
+            )
 
         now = time.monotonic()
         min_remaining: Optional[float] = None

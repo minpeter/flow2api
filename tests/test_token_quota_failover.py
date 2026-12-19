@@ -80,7 +80,12 @@ def _build_handler(tokens, quota_token_ids, error=QUOTA_ERROR, errors_by_token=N
 
 async def _collect(handler):
     with patch("src.services.generation_handler.record_generation_result"):
-        return [chunk async for chunk in handler.handle_generation(MODEL, "prompt")]
+        return [
+            chunk
+            async for chunk in handler.handle_generation(
+                MODEL, "prompt", images=[b"fake-i2v-frame"]
+            )
+        ]
 
 
 class TokenQuotaFailoverTests(unittest.IsolatedAsyncioTestCase):

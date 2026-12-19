@@ -840,6 +840,10 @@ def _extract_duration_seconds(request: Any) -> Optional[int]:
                 return parsed
         return None
 
+    parsed = _from_container(request)
+    if parsed is not None:
+        return parsed
+
     gen_config = getattr(request, "generationConfig", None)
     parsed = _from_container(gen_config)
     if parsed is not None:
@@ -887,6 +891,10 @@ def _resolve_canonical_video_model(
     if model == "omni-1.2-flash":
         dur = seconds if (seconds is not None and 3 <= seconds <= 15) else 8
         candidate = f"omni-1.2-flash-{dur}s-{aspect_ratio}{omni_suffix}"
+    elif model in ("omni-1.2-flash-1080p", "omni-1.2-flash-4k"):
+        res_suffix = "-4k" if model.endswith("-4k") else "-1080p"
+        dur = seconds if (seconds is not None and 3 <= seconds <= 15) else 8
+        candidate = f"omni-1.2-flash-{dur}s-{aspect_ratio}{res_suffix}"
     elif model == "omni-1.2-flash-360p-720p":
         dur = seconds if (seconds is not None and 3 <= seconds <= 15) else 8
         candidate = f"omni-1.2-flash-{dur}s-{aspect_ratio}-360p-720p"
@@ -894,10 +902,16 @@ def _resolve_canonical_video_model(
         dur = seconds if (seconds is not None and 3 <= seconds <= 15) else 8
         candidate = f"omni-1.2-flash-i2v-{dur}s-{aspect_ratio}{omni_suffix}"
     elif model == "omni-1.2-flash-fl":
-        dur = seconds if (seconds is not None and 3 <= seconds <= 10) else 8
+        if seconds is not None and seconds > 10:
+            dur = 10
+        else:
+            dur = seconds if (seconds is not None and 3 <= seconds <= 10) else 8
         candidate = f"omni-1.2-flash-fl-{dur}s-{aspect_ratio}{omni_suffix}"
     elif model == "omni-1.2-flash-extend":
-        dur = seconds if (seconds is not None and 3 <= seconds <= 10) else 8
+        if seconds is not None and seconds > 10:
+            dur = 10
+        else:
+            dur = seconds if (seconds is not None and 3 <= seconds <= 10) else 8
         candidate = f"omni-1.2-flash-extend-{dur}s-{aspect_ratio}{omni_360p_suffix}"
     elif model == "omni-1.2-flash-edit":
         candidate = f"omni-1.2-flash-edit-{aspect_ratio}{omni_360p_suffix}"
@@ -1053,6 +1067,8 @@ def resolve_model_name(
         or model in _CANONICAL_VEO_EXTEND_MODELS
         or model in {
             "omni-1.2-flash",
+            "omni-1.2-flash-1080p",
+            "omni-1.2-flash-4k",
             "omni-1.2-flash-360p-720p",
             "omni-1.2-flash-i2v",
             "omni-1.2-flash-fl",

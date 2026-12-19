@@ -228,7 +228,19 @@ async def lifespan(app: FastAPI):
             except Exception as e:
                 print(f"Auto-unban task error: {e}")
 
+    async def db_retention_prune_task():
+        """Daily maintenance task: prune old request logs, quota events, and stale tasks."""
+        while True:
+            try:
+                await asyncio.sleep(86400)
+                await db.prune_old_records(retention_days=30)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"DB retention prune task error: {e}")
+
     auto_unban_task_handle = asyncio.create_task(auto_unban_task())
+    db_prune_task_handle = asyncio.create_task(db_retention_prune_task())
     token_manager.start_protocol_refresher()
     egress_failover_manager.start()
     model_catalog_sync_manager.start()
@@ -257,12 +269,14 @@ async def lifespan(app: FastAPI):
     await generation_handler.file_cache.stop_cleanup_task()
     await generation_handler.file_cache.close()
     await routes.close_http_sessions()
-    # Stop auto-unban task
+    # Stop auto-unban & DB prune tasks
     auto_unban_task_handle.cancel()
-    try:
-        await auto_unban_task_handle
-    except asyncio.CancelledError:
-        pass
+    db_prune_task_handle.cancel()
+    for handle in (auto_unban_task_handle, db_prune_task_handle):
+        try:
+            await handle
+        except asyncio.CancelledError:
+            pass
     await token_manager.stop_protocol_refresher()
     await egress_failover_manager.stop()
     await model_catalog_sync_manager.stop()

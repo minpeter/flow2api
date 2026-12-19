@@ -1308,6 +1308,8 @@ async def delete_token(token_id: int, token: str = Depends(verify_admin_token)):
         await token_manager.delete_token(token_id)
         if concurrency_manager:
             await concurrency_manager.remove_token(token_id)
+        if load_balancer is not None and hasattr(load_balancer, "clear_token_state"):
+            load_balancer.clear_token_state(token_id)
         return {"success": True, "message": "Token删除成功"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
