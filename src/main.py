@@ -208,6 +208,14 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         print(f"Warning: orphaned task startup sweep failed: {exc}")
     try:
+        orphaned_logs = await db.fail_orphaned_request_logs()
+        if orphaned_logs:
+            print(
+                f"Marked {orphaned_logs} orphaned processing request log(s) as failed after restart."
+            )
+    except Exception as exc:
+        print(f"Warning: orphaned request log startup sweep failed: {exc}")
+    try:
         await db.prune_expired_idempotency_records()
     except Exception as exc:
         print(f"Warning: idempotency cleanup failed: {exc}")

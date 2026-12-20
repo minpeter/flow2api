@@ -608,6 +608,63 @@ class TrackACoreParityTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await db.close()
 
+    async def test_startup_orphan_request_log_sweep_finalizes_102_rows(self):
+        from src.core.models import RequestLog
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Database(db_path=os.path.join(tmpdir, "orphan_logs.db"))
+            await db.init_db()
+            try:
+                tok_id = await db.add_token(Token(st="st-rl", email="rl@example.com"))
+                stuck_id = await db.add_request_log(
+                    RequestLog(
+                        token_id=tok_id,
+                        operation="generate_image",
+                        status_code=102,
+                        duration=0.0,
+                        status_text="solving_image_captcha",
+                        progress=38,
+                        response_body=json.dumps(
+                            {
+                                "status": "processing",
+                                "status_text": "solving_image_captcha",
+                                "progress": 38,
+                            }
+                        ),
+                    )
+                )
+                done_id = await db.add_request_log(
+                    RequestLog(
+                        token_id=tok_id,
+                        operation="generate_image",
+                        status_code=200,
+                        duration=42.5,
+                        status_text="completed",
+                        progress=100,
+                        response_body=json.dumps({"status": "success"}),
+                    )
+                )
+
+                swept = await db.fail_orphaned_request_logs()
+                self.assertEqual(swept, 1)
+                # Idempotent on second sweep
+                self.assertEqual(await db.fail_orphaned_request_logs(), 0)
+
+                logs = await db.get_logs(limit=10, include_payload=True)
+                by_id = {row["id"]: row for row in logs}
+                self.assertEqual(by_id[stuck_id]["status_code"], 503)
+                self.assertEqual(by_id[stuck_id]["status_text"], "interrupted_by_restart")
+                self.assertEqual(by_id[stuck_id]["failure_category"], "server_restarted")
+                stuck_body = json.loads(by_id[stuck_id]["response_body"])
+                self.assertEqual(stuck_body["status"], "failed")
+                self.assertEqual(stuck_body["interrupted_stage"], "solving_image_captcha")
+                self.assertIn("restarted", stuck_body["error"].lower())
+
+                self.assertEqual(by_id[done_id]["status_code"], 200)
+                self.assertEqual(by_id[done_id]["status_text"], "completed")
+            finally:
+                await db.close()
+
     async def test_flow_client_cancel_media_generation_calls_ck0pk(self):
         client = FlowClient(proxy_manager=None)
         with patch.object(
