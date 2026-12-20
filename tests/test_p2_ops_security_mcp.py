@@ -268,6 +268,7 @@ class TestP2FlowRpcsCapabilitiesAndMcp(unittest.IsolatedAsyncioTestCase):
             "st", "proj-1", page_size=25, google_cookies="SID=1", token_id=1
         )
         self.assertEqual(listed["frontendRpc"], "Zzl0ze")
+        self.assertEqual(calls[-1], ("Zzl0ze", ["projects/proj-1"]))
         self.assertEqual(listed["count"], 1)
         self.assertEqual(listed["items"][0]["mediaId"], "media-uuid-1234")
 
@@ -450,6 +451,141 @@ class TestP2FlowRpcsCapabilitiesAndMcp(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r_bad_method.json()["error"]["code"], -32601)
         finally:
             routes.set_generation_handler(orig_handler)
+
+
+class TestZzl0zeGetMediaAndPredictMimeFixes(unittest.IsolatedAsyncioTestCase):
+    async def test_list_project_media_parses_real_ky_payload_and_paginates(self):
+        client = FlowClient(proxy_manager=MagicMock())
+        calls = []
+
+        async def fake_current_rpc(*, rpc_id, argument, **kwargs):
+            calls.append((rpc_id, argument))
+            return [
+                None,
+                [
+                    [
+                        "wf-old",
+                        None,
+                        None,
+                        ["Old Image", [1700000100, 0], None, None, "img-1"],
+                        "proj-99",
+                    ],
+                    [
+                        "wf-new",
+                        None,
+                        None,
+                        ["Ocean waves", [1700000500, 0], None, None, "vid-2"],
+                        "proj-99",
+                    ],
+                ],
+                [
+                    [
+                        "img-1",
+                        "proj-99",
+                        "wf-old",
+                        None,
+                        None,
+                        [[1700000100, 0], "blue crane", None, None, None, None, None, None, None, 1, None, None, None, 12345],
+                        [None, [None, None, None, None, 0, None, "image/jpeg"], [1024, 1024]],
+                    ],
+                    [
+                        "vid-2",
+                        "proj-99",
+                        "wf-new",
+                        None,
+                        None,
+                        [
+                            [1700000500, 0],
+                            "ocean waves",
+                            None,
+                            None,
+                            None,
+                            None,
+                            [None, [["veo_3_1_t2v_lite_4s_low_priority", 1]]],
+                            None,
+                            None,
+                            1,
+                            None,
+                            None,
+                            None,
+                            2464793,
+                        ],
+                        None,
+                        [[None, 123], [None, None, [4]], ["vid-2"]],
+                    ],
+                ],
+            ]
+
+        client._current_rpc = fake_current_rpc
+        page1 = await client.list_project_media(
+            "st", "proj-99", page_size=1, google_cookies="SID=1", token_id=1
+        )
+        self.assertEqual(calls[-1], ("Zzl0ze", ["projects/proj-99"]))
+        self.assertEqual(page1["totalCount"], 2)
+        self.assertEqual(page1["count"], 1)
+        self.assertEqual(page1["nextPageToken"], "1")
+        self.assertEqual(page1["items"][0]["mediaId"], "vid-2")
+        self.assertEqual(page1["items"][0]["mediaType"], "video")
+        self.assertEqual(page1["items"][0]["title"], "Ocean waves")
+        self.assertEqual(page1["items"][0]["modelKey"], "veo_3_1_t2v_lite_4s_low_priority")
+
+        page2 = await client.list_project_media(
+            "st", "proj-99", page_size=1, page_token="1", google_cookies="SID=1", token_id=1
+        )
+        self.assertIsNone(page2["nextPageToken"])
+        self.assertEqual(page2["items"][0]["mediaId"], "img-1")
+        self.assertEqual(page2["items"][0]["mediaType"], "image")
+        self.assertEqual(page2["items"][0]["mimeType"], "image/jpeg")
+        self.assertEqual(page2["items"][0]["width"], 1024)
+        self.assertEqual(page2["items"][0]["height"], 1024)
+
+    async def test_get_media_does_not_leak_image_url_into_video_url(self):
+        client = FlowClient(proxy_manager=MagicMock())
+
+        async def fake_current_rpc(*, rpc_id, argument, **kwargs):
+            return [
+                "img-id-1",
+                "proj-1",
+                "https://flow-content.google/image/img-id-1?Signature=abc",
+            ]
+
+        client._current_rpc = fake_current_rpc
+        res = await client.get_media("at", "img-id-1", google_cookies="SID=1", token_id=1)
+        self.assertEqual(
+            res["imageUrl"],
+            "https://flow-content.google/image/img-id-1?Signature=abc",
+        )
+        self.assertEqual(res["videoUrl"], "")
+        self.assertEqual(res["video"]["fifeUrl"], "")
+
+    async def test_predict_imagen_sniffs_actual_jpeg_mime_type(self):
+        import base64
+
+        app = FastAPI()
+        app.include_router(routes.router)
+        app.dependency_overrides[routes.verify_api_key_flexible] = lambda: "test-key"
+
+        jpeg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 32).decode()
+        fake_resp = routes.JSONResponse(
+            status_code=200,
+            content={"created": 1, "data": [{"b64_json": jpeg_b64}]},
+        )
+
+        with patch.object(
+            routes,
+            "_execute_openai_images_request",
+            new=AsyncMock(return_value=fake_resp),
+        ) as mock_exec:
+            client = TestClient(app)
+            resp = client.post(
+                "/v1beta/models/gemini-3.1-flash-lite-image:predict",
+                json={"instances": [{"prompt": "crane"}], "parameters": {"sampleCount": 1}},
+            )
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertEqual(body["predictions"][0]["mimeType"], "image/jpeg")
+            # Default output_format should stay None unless caller asks for outputOptions.mimeType
+            self.assertIsNone(mock_exec.call_args.kwargs["output_format"])
 
 
 class TestP2DeadCodeRemoved(unittest.TestCase):

@@ -303,12 +303,18 @@ class CurrentFlowClientMixin:
         token_id: Optional[int] = None,
     ) -> dict:
         cleaned_project_id = str(project_id or "").strip()
+        if cleaned_project_id.startswith("projects/"):
+            cleaned_project_id = cleaned_project_id[len("projects/"):].strip()
         if not cleaned_project_id:
             raise ValueError("project_id cannot be empty")
         limit = max(1, min(int(page_size or 50), 200))
+        try:
+            offset = max(0, int(str(page_token).strip())) if page_token is not None and str(page_token).strip() else 0
+        except Exception:
+            offset = 0
         payload = await self._current_rpc(
             rpc_id="Zzl0ze",
-            argument=[cleaned_project_id, limit, page_token],
+            argument=[f"projects/{cleaned_project_id}"],
             google_cookies=google_cookies,
             token_id=token_id,
             project_id=cleaned_project_id,
@@ -316,42 +322,148 @@ class CurrentFlowClientMixin:
         items: List[dict] = []
         seen_ids: set[str] = set()
 
-        def _collect_entries(node: Any) -> None:
-            if isinstance(node, list):
-                if (
-                    node
-                    and isinstance(node[0], str)
-                    and len(node[0]) >= 8
-                    and not node[0].startswith("http")
-                ):
-                    media_id = self._normalize_media_name(node[0])
-                    video_url = self._find_flow_content_url(node, "video")
-                    image_url = self._find_flow_content_url(node, "image")
-                    audio_url = self._extract_frontend_audio_url(node)
-                    any_url = video_url or image_url or audio_url or self._find_media_url(node)
-                    if media_id and any_url and media_id not in seen_ids:
-                        seen_ids.add(media_id)
-                        items.append(
-                            {
-                                "mediaId": media_id,
-                                "videoUrl": video_url,
-                                "imageUrl": image_url,
-                                "audioUrl": audio_url,
-                                "url": any_url,
-                            }
-                        )
-                        return
-                for child in node:
-                    _collect_entries(child)
-            elif isinstance(node, dict):
-                for child in node.values():
-                    _collect_entries(child)
+        # Parse real Flow _.Ky response:
+        #   payload[1]: workflow summaries [workflow_id, ..., [title, [sec, nsec], ..., primary_media_id, ...], project_id]
+        #   payload[2]: _.fy media entities [media_id, project_id, workflow_id, ..., meta, image_info?, video_info?, ...]
+        workflow_titles: Dict[str, str] = {}
+        if isinstance(payload, list) and len(payload) > 1 and isinstance(payload[1], list):
+            for wf in payload[1]:
+                if isinstance(wf, list) and len(wf) >= 4 and isinstance(wf[0], str):
+                    wf_meta = wf[3] if isinstance(wf[3], list) else None
+                    if wf_meta and isinstance(wf_meta[0], str) and wf_meta[0].strip():
+                        workflow_titles[wf[0]] = wf_meta[0].strip()
 
-        _collect_entries(payload)
+        def _extract_model_key(meta: Any) -> Optional[str]:
+            if not isinstance(meta, list) or len(meta) <= 6 or not isinstance(meta[6], list):
+                return None
+            gen_info = meta[6]
+            if len(gen_info) > 1 and isinstance(gen_info[1], list) and gen_info[1]:
+                first = gen_info[1][0]
+                if isinstance(first, list) and first and isinstance(first[0], str):
+                    return first[0].strip() or None
+            return None
+
+        if isinstance(payload, list) and len(payload) > 2 and isinstance(payload[2], list):
+            for entry in payload[2]:
+                if not isinstance(entry, list) or len(entry) < 6 or not isinstance(entry[0], str):
+                    continue
+                media_id = self._normalize_media_name(entry[0])
+                if not media_id or media_id in seen_ids:
+                    continue
+                entry_project_id = str(entry[1] or cleaned_project_id) if len(entry) > 1 else cleaned_project_id
+                workflow_id = str(entry[2] or "") if len(entry) > 2 and entry[2] else None
+                meta = entry[5] if isinstance(entry[5], list) else []
+                created_sec: Optional[int] = None
+                if meta and isinstance(meta[0], list) and meta[0] and isinstance(meta[0][0], (int, float)):
+                    created_sec = int(meta[0][0])
+                prompt = str(meta[1]).strip() if len(meta) > 1 and isinstance(meta[1], str) and meta[1].strip() else None
+                size_bytes = int(meta[13]) if len(meta) > 13 and isinstance(meta[13], (int, float)) else None
+                model_key = _extract_model_key(meta)
+
+                img_info = entry[6] if len(entry) > 6 and isinstance(entry[6], list) else None
+                vid_info = entry[7] if len(entry) > 7 and isinstance(entry[7], list) else None
+                aud_info = entry[10] if len(entry) > 10 and isinstance(entry[10], list) else None
+
+                media_type = "unknown"
+                mime_type = None
+                width = None
+                height = None
+                if vid_info is not None:
+                    media_type = "video"
+                    mime_type = "video/mp4"
+                elif img_info is not None:
+                    media_type = "image"
+                    if len(img_info) > 1 and isinstance(img_info[1], list) and len(img_info[1]) > 6 and isinstance(img_info[1][6], str):
+                        mime_type = img_info[1][6]
+                    if len(img_info) > 2 and isinstance(img_info[2], list) and len(img_info[2]) >= 2:
+                        if isinstance(img_info[2][0], (int, float)) and isinstance(img_info[2][1], (int, float)):
+                            width, height = int(img_info[2][0]), int(img_info[2][1])
+                elif aud_info is not None:
+                    media_type = "audio"
+
+                video_url = self._find_flow_content_url(entry, "video")
+                image_url = self._find_flow_content_url(entry, "image")
+                audio_url = self._extract_frontend_audio_url(entry)
+                any_url = video_url or image_url or audio_url or self._find_media_url(entry)
+
+                seen_ids.add(media_id)
+                item: Dict[str, Any] = {
+                    "mediaId": media_id,
+                    "projectId": entry_project_id,
+                    "mediaType": media_type,
+                }
+                if workflow_id:
+                    item["workflowId"] = workflow_id
+                    if workflow_id in workflow_titles:
+                        item["title"] = workflow_titles[workflow_id]
+                if prompt:
+                    item["prompt"] = prompt
+                if model_key:
+                    item["modelKey"] = model_key
+                if mime_type:
+                    item["mimeType"] = mime_type
+                if width is not None and height is not None:
+                    item["width"] = width
+                    item["height"] = height
+                if size_bytes is not None:
+                    item["sizeBytes"] = size_bytes
+                if created_sec is not None:
+                    item["createdAt"] = created_sec
+                if video_url:
+                    item["videoUrl"] = video_url
+                if image_url:
+                    item["imageUrl"] = image_url
+                if audio_url:
+                    item["audioUrl"] = audio_url
+                if any_url:
+                    item["url"] = any_url
+                items.append(item)
+
+        if items:
+            items.sort(key=lambda it: int(it.get("createdAt") or 0), reverse=True)
+        else:
+            def _collect_entries(node: Any) -> None:
+                if isinstance(node, list):
+                    if (
+                        node
+                        and isinstance(node[0], str)
+                        and len(node[0]) >= 8
+                        and not node[0].startswith("http")
+                    ):
+                        media_id = self._normalize_media_name(node[0])
+                        video_url = self._find_flow_content_url(node, "video")
+                        image_url = self._find_flow_content_url(node, "image")
+                        audio_url = self._extract_frontend_audio_url(node)
+                        any_url = video_url or image_url or audio_url or self._find_media_url(node)
+                        if media_id and any_url and media_id not in seen_ids:
+                            seen_ids.add(media_id)
+                            items.append(
+                                {
+                                    "mediaId": media_id,
+                                    "videoUrl": video_url,
+                                    "imageUrl": image_url,
+                                    "audioUrl": audio_url,
+                                    "url": any_url,
+                                }
+                            )
+                            return
+                    for child in node:
+                        _collect_entries(child)
+                elif isinstance(node, dict):
+                    for child in node.values():
+                        _collect_entries(child)
+
+            _collect_entries(payload)
+
+        total_count = len(items)
+        sliced_items = items[offset : offset + limit]
+        next_page_token = str(offset + limit) if (offset + limit) < total_count else None
         return {
             "projectId": cleaned_project_id,
-            "items": items,
-            "count": len(items),
+            "items": sliced_items,
+            "count": len(sliced_items),
+            "totalCount": total_count,
+            "nextPageToken": next_page_token,
             "raw": payload,
             "frontendRpc": "Zzl0ze",
         }
@@ -438,9 +550,19 @@ class CurrentFlowClientMixin:
             ),
         )
         media_url = self._find_media_url(payload)
-        video_url = self._find_flow_content_url(payload, "video") or media_url
-        image_url = self._find_flow_content_url(payload, "image") or media_url
+        typed_video_url = self._find_flow_content_url(payload, "video")
+        typed_image_url = self._find_flow_content_url(payload, "image")
         audio_url = self._extract_frontend_audio_url(payload)
+        video_url = typed_video_url or (
+            media_url
+            if media_url and "/image/" not in media_url and not typed_image_url
+            else ""
+        )
+        image_url = typed_image_url or (
+            media_url
+            if media_url and "/video/" not in media_url and not typed_video_url
+            else ""
+        )
         project_id = (
             str(payload[1] or "")
             if isinstance(payload, list) and len(payload) > 1

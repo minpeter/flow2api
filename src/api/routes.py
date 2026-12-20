@@ -4251,7 +4251,9 @@ async def flow_delete_project(
 async def flow_list_project_media(
     project_id: str,
     page_size: int = Query(50, ge=1, le=200),
+    pageSize: Optional[int] = Query(None, ge=1, le=200),
     page_token: Optional[str] = Query(None),
+    pageToken: Optional[str] = Query(None),
     token_id: Optional[int] = Query(None),
     api_key: str = Depends(verify_api_key_flexible),
 ):
@@ -4259,6 +4261,8 @@ async def flow_list_project_media(
     cleaned_project_id = str(project_id or "").strip()
     if not cleaned_project_id:
         raise HTTPException(status_code=400, detail="project_id cannot be empty")
+    effective_page_size = pageSize if pageSize is not None else page_size
+    effective_page_token = pageToken if pageToken is not None else page_token
     handler, token, _ = await _select_flow_control_context(
         token_id=token_id,
         project_id=cleaned_project_id,
@@ -4269,8 +4273,8 @@ async def flow_list_project_media(
         result = await handler.flow_client.list_project_media(
             getattr(token, "st", "") or "",
             cleaned_project_id,
-            page_size=page_size,
-            page_token=page_token,
+            page_size=effective_page_size,
+            page_token=effective_page_token,
             google_cookies=getattr(token, "google_cookies", None),
             token_id=token.id,
         )
@@ -4288,13 +4292,19 @@ async def flow_list_project_media(
             except Exception:
                 pass
 
-    return {
+    items = result.get("items") or []
+    resp: Dict[str, Any] = {
         "projectId": cleaned_project_id,
-        "items": result.get("items") or [],
-        "count": int(result.get("count") or len(result.get("items") or [])),
+        "items": items,
+        "count": int(result.get("count") if result.get("count") is not None else len(items)),
         "tokenId": token.id,
         "frontendRpc": "Zzl0ze",
     }
+    if result.get("totalCount") is not None:
+        resp["totalCount"] = int(result["totalCount"])
+    if result.get("nextPageToken") is not None:
+        resp["nextPageToken"] = result["nextPageToken"]
+    return resp
 
 
 @router.patch("/v1/flow/projects/{project_id}")
@@ -5095,7 +5105,7 @@ async def predict_imagen(
         if isinstance(params.get("outputOptions"), dict)
         else {}
     )
-    mime_pref = str(output_options.get("mimeType") or "image/png").strip().lower()
+    mime_pref = str(output_options.get("mimeType") or "").strip().lower()
     output_format = None
     if mime_pref in {"image/jpeg", "image/jpg"}:
         output_format = "jpeg"
@@ -5143,10 +5153,17 @@ async def predict_imagen(
     for item in parsed.get("data") or []:
         b64 = item.get("b64_json") or ""
         if b64:
+            detected_mime = f"image/{output_format or 'png'}"
+            try:
+                header_bytes = base64.b64decode(b64[:64])
+                if header_bytes:
+                    detected_mime = _detect_image_mime_type(header_bytes)
+            except Exception:
+                pass
             predictions.append(
                 {
                     "bytesBase64Encoded": b64,
-                    "mimeType": f"image/{output_format or 'png'}",
+                    "mimeType": detected_mime,
                 }
             )
     return JSONResponse(content={"predictions": predictions})
