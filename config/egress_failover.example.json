@@ -8,14 +8,14 @@
   "proxy_password": "x",
   "chains": {
     "account1@example.com": [
-      "slot=jp-tyo-wg-socks5-101",
-      "slot=jp-tyo-wg-socks5-201",
-      "city=jp-tyo;sess=flow-acct1;ttl=24h"
+      "city=jp-tyo;sess=flow-acct1;ttl=24h;health=flow2api",
+      "city=jp-osa;sess=flow-acct1-b;ttl=24h;health=flow2api",
+      "cc=jp;sess=flow-acct1-c;ttl=24h;health=flow2api"
     ],
     "account2@example.com": [
-      "slot=jp-tyo-wg-socks5-102",
-      "slot=jp-osa-wg-socks5-101",
-      "city=jp-osa;sess=flow-acct2;ttl=24h"
+      "city=jp-osa;sess=flow-acct2;ttl=24h;health=flow2api",
+      "city=jp-tyo;sess=flow-acct2-b;ttl=24h;health=flow2api",
+      "cc=jp;sess=flow-acct2-c;ttl=24h;health=flow2api"
     ]
   }
 }

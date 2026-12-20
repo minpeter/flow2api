@@ -3824,7 +3824,11 @@ class GenerationHandler:
                         if is_proxy_transport_error(error_msg):
                             mgr = getattr(self, "egress_failover_manager", None)
                             if mgr is not None:
-                                await mgr.record_proxy_failure(token.id, error_msg)
+                                await mgr.record_proxy_failure(
+                                    token.id,
+                                    error_msg,
+                                    failed_proxy_url=getattr(token, "proxy_url", None),
+                                )
                         should_count = generation_result.get(
                             "count_token_error", True
                         ) and self._should_count_token_error(raw_error_msg)
@@ -4090,7 +4094,11 @@ class GenerationHandler:
                         egress_mgr = getattr(self, "egress_failover_manager", None)
                         if egress_mgr is not None and hasattr(egress_mgr, "record_risk_rejection"):
                             try:
-                                await egress_mgr.record_risk_rejection(token.id, str(e))
+                                await egress_mgr.record_risk_rejection(
+                                    token.id,
+                                    str(e),
+                                    failed_proxy_url=getattr(token, "proxy_url", None),
+                                )
                             except Exception as ef_err:
                                 debug_logger.log_warning(
                                     f"[GENERATION] egress risk rotation check failed for token {token.id}: {ef_err}"
@@ -4179,7 +4187,9 @@ class GenerationHandler:
                             mgr = getattr(self, "egress_failover_manager", None)
                             if mgr is not None:
                                 promoted_slot = await mgr.record_proxy_failure(
-                                    token.id, str(e)
+                                    token.id,
+                                    str(e),
+                                    failed_proxy_url=getattr(token, "proxy_url", None),
                                 )
                             failed_token_ids.add(token.id)
                             if promoted_slot:
@@ -4241,7 +4251,11 @@ class GenerationHandler:
                     if is_proxy_err:
                         mgr = getattr(self, "egress_failover_manager", None)
                         if mgr is not None:
-                            await mgr.record_proxy_failure(token.id, str(e))
+                            await mgr.record_proxy_failure(
+                                token.id,
+                                str(e),
+                                failed_proxy_url=getattr(token, "proxy_url", None),
+                            )
                     if self._should_count_token_error(e):
                         quarantined = await self._maybe_quarantine_expired_token(
                             token, e

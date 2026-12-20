@@ -3554,7 +3554,11 @@ async def flow_upsample_video(
                 egress_mgr = getattr(handler, "egress_failover_manager", None)
                 if egress_mgr is not None and hasattr(egress_mgr, "record_risk_rejection"):
                     try:
-                        await egress_mgr.record_risk_rejection(token.id, str(exc))
+                        await egress_mgr.record_risk_rejection(
+                            token.id,
+                            str(exc),
+                            failed_proxy_url=getattr(token, "proxy_url", None),
+                        )
                     except Exception:
                         pass
             _raise_flow_image_tool_error(exc)
@@ -3770,7 +3774,11 @@ async def flow_edit_video(
                     egress_mgr = getattr(handler, "egress_failover_manager", None)
                     if egress_mgr is not None and hasattr(egress_mgr, "record_risk_rejection"):
                         try:
-                            await egress_mgr.record_risk_rejection(token.id, str(exc))
+                            await egress_mgr.record_risk_rejection(
+                                token.id,
+                                str(exc),
+                                failed_proxy_url=getattr(token, "proxy_url", None),
+                            )
                         except Exception:
                             pass
                 if can_failover_tokens and token.id is not None:

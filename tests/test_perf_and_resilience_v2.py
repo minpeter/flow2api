@@ -1015,6 +1015,88 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
             )
             self.assertEqual(s5.id, 1)
 
+    async def test_egress_failover_ignores_stale_slot_cascade_failures(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from src.services.egress_failover import EgressFailoverManager
+
+        chain = [
+            "city=jp-tyo;sess=flow-t2;ttl=24h;health=flow2api",
+            "city=jp-osa;sess=flow-t2-b;ttl=24h;health=flow2api",
+            "cc=jp;sess=flow-t2-c;ttl=24h;health=flow2api",
+        ]
+        state = {
+            "proxy_url": f"http://{chain[0]}:x@egress.minpeter.internal:3128",
+            "captcha_proxy_url": f"http://{chain[0]}:x@egress.minpeter.internal:3128",
+        }
+
+        def _make_tok():
+            return Token(
+                id=2, st="st-2", email="crit2@example.com", is_active=True,
+                proxy_url=state["proxy_url"], captcha_proxy_url=state["captcha_proxy_url"],
+            )
+
+        async def _update_token(tid, **kwargs):
+            if "proxy_url" in kwargs:
+                state["proxy_url"] = kwargs["proxy_url"]
+            if "captcha_proxy_url" in kwargs:
+                state["captcha_proxy_url"] = kwargs["captcha_proxy_url"]
+
+        fake_db = SimpleNamespace(
+            get_token=AsyncMock(side_effect=lambda tid: _make_tok()),
+            get_all_tokens=AsyncMock(side_effect=lambda: [_make_tok()]),
+            update_token=AsyncMock(side_effect=_update_token),
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "egress_failover.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "enabled": True,
+                        "failure_threshold": 3,
+                        "risk_failure_threshold": 1,
+                        "proxy_host": "egress.minpeter.internal:3128",
+                        "proxy_password": "x",
+                        "chains": {"crit2@example.com": chain},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mgr = EgressFailoverManager(fake_db, config_path=cfg_path, alert_notifier=None)
+            mgr.probe_proxy = AsyncMock(return_value=(True, None))
+
+            old_url = state["proxy_url"]
+            # 1) First hard 502 on chain[0] promotes cleanly to chain[1]
+            promoted = await mgr.record_proxy_failure(
+                2,
+                "Failed to perform, curl: (56) CONNECT tunnel failed, response 502",
+                failed_proxy_url=old_url,
+            )
+            self.assertEqual(promoted, chain[1])
+            self.assertIn(chain[1], state["proxy_url"])
+            self.assertTrue(mgr.is_slot_breaker_open(chain[0]))
+            self.assertFalse(mgr.is_slot_breaker_open(chain[1]))
+
+            # 2) Stale parallel 502 arriving later for old_url MUST be ignored (no cascade to chain[2]!)
+            stale_promoted = await mgr.record_proxy_failure(
+                2,
+                "Failed to perform, curl: (56) CONNECT tunnel failed, response 502",
+                failed_proxy_url=old_url,
+            )
+            self.assertIsNone(stale_promoted)
+            self.assertIn(chain[1], state["proxy_url"])
+            self.assertFalse(mgr.is_slot_breaker_open(chain[1]))
+
+            # 3) Stale risk rejection for old_url MUST also be ignored
+            stale_risk = await mgr.record_risk_rejection(
+                2, "TOO_MUCH_TRAFFIC", failed_proxy_url=old_url
+            )
+            self.assertIsNone(stale_risk)
+            self.assertIn(chain[1], state["proxy_url"])
+            self.assertFalse(mgr.is_slot_breaker_open(chain[1]))
+
 
 if __name__ == "__main__":
     unittest.main()

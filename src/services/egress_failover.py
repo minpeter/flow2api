@@ -18,11 +18,15 @@ DEFAULT_CONFIG_PATH = Path("config/egress_failover.json")
 
 PROXY_TRANSPORT_ERROR_MARKERS = (
     "connect tunnel failed",
+    "could not resolve proxy",
+    "failed to connect to proxy",
+    "curl: (5)",
     "curl: (56)",
     "curl: (7)",
     "curl: (28)",
     "curl: (35)",
     "curl: (52)",
+    "curl: (97)",
     "proxyerror",
     "proxy connect",
     "failed to connect to egress",
@@ -62,6 +66,17 @@ def _is_hard_tunnel_failure(reason: Optional[str]) -> bool:
     if "curl: (56)" in text and any(
         marker in text
         for marker in ("response 502", "response 503", "response 504", "response 407")
+    ):
+        return True
+    if any(
+        marker in text
+        for marker in (
+            "could not resolve proxy",
+            "failed to connect to proxy",
+            "curl: (5)",
+            "curl: (7)",
+            "curl: (97)",
+        )
     ):
         return True
     return False
@@ -299,18 +314,32 @@ class EgressFailoverManager:
         return None
 
     async def _handle_failure(
-        self, token: Any, cfg: Dict[str, Any], reason: str
+        self,
+        token: Any,
+        cfg: Dict[str, Any],
+        reason: str,
+        *,
+        failed_proxy_url: Optional[str] = None,
     ) -> Optional[str]:
         threshold = max(1, int(cfg.get("failure_threshold") or 3))
+        failed_policy = (
+            extract_proxy_policy(failed_proxy_url) if failed_proxy_url else ""
+        )
         async with self._get_lock(token.id):
             fresh = await self.db.get_token(token.id)
             if not fresh or not fresh.is_active:
+                return None
+            current_policy = extract_proxy_policy(getattr(fresh, "proxy_url", None))
+            if failed_policy and current_policy and failed_policy != current_policy:
+                debug_logger.log_info(
+                    f"[EGRESS_FAILOVER] Ignoring stale proxy failure for token {token.id}: "
+                    f"failed_policy={failed_policy} != current_policy={current_policy}"
+                )
                 return None
             count = self._consecutive_failures.get(token.id, 0) + 1
             self._consecutive_failures[token.id] = count
             self._last_status[token.id] = f"error({count}/{threshold}): {str(reason)[:100]}"
             self._last_check_at[token.id] = datetime.now(timezone.utc).isoformat()
-            current_policy = extract_proxy_policy(getattr(fresh, "proxy_url", None))
             if self.alert_notifier is not None and hasattr(
                 self.alert_notifier, "notify_delayed"
             ):
@@ -338,14 +367,22 @@ class EgressFailoverManager:
                 return await self._promote_backup_locked(fresh, cfg, reason)
             return None
 
-    async def record_proxy_failure(self, token_id: int, reason: str) -> Optional[str]:
+    async def record_proxy_failure(
+        self,
+        token_id: int,
+        reason: str,
+        *,
+        failed_proxy_url: Optional[str] = None,
+    ) -> Optional[str]:
         cfg = self._load_config()
         if not cfg.get("enabled"):
             return None
         token = await self.db.get_token(token_id)
         if not token or not token.is_active:
             return None
-        return await self._handle_failure(token, cfg, reason)
+        return await self._handle_failure(
+            token, cfg, reason, failed_proxy_url=failed_proxy_url
+        )
 
     def record_generation_success(
         self, token_id: int, *, proxy_url: Optional[str] = None
@@ -367,20 +404,35 @@ class EgressFailoverManager:
                 details={"token_id": token_id, "policy": policy or "default"},
             )
 
-    async def record_risk_rejection(self, token_id: int, reason: str) -> Optional[str]:
+    async def record_risk_rejection(
+        self,
+        token_id: int,
+        reason: str,
+        *,
+        failed_proxy_url: Optional[str] = None,
+    ) -> Optional[str]:
         """Rotate to a clean same-region egress slot after repeated risk/TOO_MUCH_TRAFFIC rejections."""
         cfg = self._load_config()
         if not cfg.get("enabled"):
             return None
         threshold = max(1, int(cfg.get("risk_failure_threshold") or 3))
         cooldown = max(60.0, float(cfg.get("risk_rotate_cooldown_seconds") or 600))
+        failed_policy = (
+            extract_proxy_policy(failed_proxy_url) if failed_proxy_url else ""
+        )
         async with self._get_lock(token_id):
             fresh = await self.db.get_token(token_id)
             if not fresh or not fresh.is_active:
                 return None
+            current_policy = extract_proxy_policy(getattr(fresh, "proxy_url", None))
+            if failed_policy and current_policy and failed_policy != current_policy:
+                debug_logger.log_info(
+                    f"[EGRESS_FAILOVER] Ignoring stale risk rejection for token {token_id}: "
+                    f"failed_policy={failed_policy} != current_policy={current_policy}"
+                )
+                return None
             count = self._consecutive_risk_rejections.get(token_id, 0) + 1
             self._consecutive_risk_rejections[token_id] = count
-            current_policy = extract_proxy_policy(getattr(fresh, "proxy_url", None))
             is_too_much_traffic = "too_much_traffic" in str(reason or "").lower()
             if current_policy and (count >= threshold or is_too_much_traffic):
                 self.trip_slot_breaker(current_policy, reason)
@@ -439,7 +491,12 @@ class EgressFailoverManager:
                         },
                     )
             else:
-                promoted = await self._handle_failure(token, cfg, err or "probe_failed")
+                promoted = await self._handle_failure(
+                    token,
+                    cfg,
+                    err or "probe_failed",
+                    failed_proxy_url=token.proxy_url,
+                )
                 if promoted:
                     failovers.append({"token_id": token.id, "promoted": promoted})
         return {"enabled": True, "checked": checked, "failovers": failovers}
