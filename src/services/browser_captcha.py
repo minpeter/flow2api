@@ -3704,6 +3704,7 @@ class BrowserCaptchaService:
     _lock = asyncio.Lock()
     QUEUE_WAIT_SECONDS = 180.0
     WARM_AFFINITY_WAIT_SECONDS = 12.0
+    COLD_BOOT_AFFINITY_WAIT_SECONDS = 45.0
     DRAIN_WAIT_SECONDS = 120.0
     RECOVERY_TIMEOUT_SECONDS = 60.0
     RECOVERY_BACKOFF_SECONDS = (5.0, 15.0, 30.0, 60.0)
@@ -3723,6 +3724,27 @@ class BrowserCaptchaService:
         if not math.isfinite(value):
             return float(self.WARM_AFFINITY_WAIT_SECONDS)
         return max(0.0, min(60.0, value))
+
+    def _resolve_cold_boot_affinity_wait_seconds(
+        self, warm_grace: Optional[float] = None
+    ) -> float:
+        base_warm = (
+            self._resolve_warm_affinity_wait_seconds()
+            if warm_grace is None
+            else float(warm_grace)
+        )
+        if base_warm <= 0.0:
+            return 0.0
+        raw = os.environ.get("FLOW2API_BROWSER_COLD_AFFINITY_WAIT_SECONDS")
+        if raw is None or not str(raw).strip():
+            return max(base_warm, float(self.COLD_BOOT_AFFINITY_WAIT_SECONDS))
+        try:
+            value = float(str(raw).strip())
+        except ValueError:
+            return max(base_warm, float(self.COLD_BOOT_AFFINITY_WAIT_SECONDS))
+        if not math.isfinite(value):
+            return max(base_warm, float(self.COLD_BOOT_AFFINITY_WAIT_SECONDS))
+        return max(0.0, min(120.0, value))
     
     def __init__(self, db=None):
         self.db = db
@@ -4482,6 +4504,7 @@ class BrowserCaptchaService:
                     # preserving strict FIFO order among waiters for the SAME token.
                     all_ahead_affinity_waiting = False
                     same_token_ahead_affinity = False
+                    ahead_affinity_tokens: set[int] = set()
                     if not is_head and expected_token_id is not None and self._affinity_waiting_tokens:
                         ahead_ok = True
                         for ahead_ticket in self._slot_waiters:
@@ -4490,7 +4513,10 @@ class BrowserCaptchaService:
                             if ahead_ticket not in self._affinity_waiting_tokens:
                                 ahead_ok = False
                                 break
-                            if self._affinity_waiting_tokens[ahead_ticket] == expected_token_id:
+                            ahead_tok = self._affinity_waiting_tokens[ahead_ticket]
+                            if ahead_tok is not None:
+                                ahead_affinity_tokens.add(ahead_tok)
+                            if ahead_tok == expected_token_id:
                                 same_token_ahead_affinity = True
                         all_ahead_affinity_waiting = ahead_ok
 
@@ -4543,7 +4569,10 @@ class BrowserCaptchaService:
                                     foreign_warm_idle_candidates.append(
                                         (self._slot_warm_last_used_at(slot_id), offset, slot_id)
                                     )
-                                elif foreign_cold_tab_idle_slot is None:
+                                elif (
+                                    foreign_cold_tab_idle_slot is None
+                                    and bound_token_id not in ahead_affinity_tokens
+                                ):
                                     foreign_cold_tab_idle_slot = slot_id
 
                         if matching_idle_slot is not None and (
@@ -4569,12 +4598,31 @@ class BrowserCaptchaService:
                                     and matching_busy_healthy_slot is not None
                                 )
                             ):
-                                grace = self._resolve_warm_affinity_wait_seconds()
-                                if grace > 0.0:
-                                    if affinity_deadline is None:
-                                        affinity_deadline = min(deadline, queued_at + grace)
-                                    if now < affinity_deadline or same_token_ahead_affinity:
-                                        waiting_for_affinity = True
+                                warm_grace = self._resolve_warm_affinity_wait_seconds()
+                                if warm_grace > 0.0:
+                                    is_cold_boot = (
+                                        matching_busy_healthy_slot is not None
+                                        and not self._slot_has_warm_page(
+                                            matching_busy_healthy_slot
+                                        )
+                                    )
+                                    grace = (
+                                        self._resolve_cold_boot_affinity_wait_seconds(
+                                            warm_grace=warm_grace
+                                        )
+                                        if is_cold_boot
+                                        else warm_grace
+                                    )
+                                    if grace > 0.0:
+                                        candidate_deadline = min(deadline, queued_at + grace)
+                                        if affinity_deadline is None:
+                                            affinity_deadline = candidate_deadline
+                                        elif is_cold_boot:
+                                            affinity_deadline = max(
+                                                affinity_deadline, candidate_deadline
+                                            )
+                                        if now < affinity_deadline or same_token_ahead_affinity:
+                                            waiting_for_affinity = True
 
                             if not waiting_for_affinity:
                                 can_claim_unbound_or_cold = is_head or (
@@ -4590,7 +4638,10 @@ class BrowserCaptchaService:
                                     selected_slot = unbound_idle_slot
                                 elif can_claim_unbound_or_cold and cold_idle_slot is not None:
                                     selected_slot = cold_idle_slot
-                                elif is_head and foreign_cold_tab_idle_slot is not None:
+                                elif (
+                                    can_claim_unbound_or_cold
+                                    and foreign_cold_tab_idle_slot is not None
+                                ):
                                     selected_slot = foreign_cold_tab_idle_slot
                                 elif is_head and foreign_warm_idle_candidates:
                                     # Evict the least-recently-used foreign warm tab last.

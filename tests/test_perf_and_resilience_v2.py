@@ -676,6 +676,122 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
             await svc._release_slot_reservation(0)
             await svc._release_slot_reservation(1)
 
+    async def test_cold_boot_affinity_uses_longer_grace_than_warm_affinity(self):
+        svc = BrowserCaptchaService(db=None)
+        svc._browser_count = 3
+        # Slot 0 is bound to Token 1 with NO warm page (simulating post-idle cold SPA boot);
+        # Slot 1 is bound to Token 3 with NO warm page; Slot 2 is completely cold.
+        svc._browsers = {
+            0: SimpleNamespace(
+                is_busy=lambda: False,
+                has_shared_browser=lambda: True,
+                _shared_bound_token_id=1,
+                _warm_page=None,
+                _warm_page_last_used_at=0.0,
+                has_warm_page=lambda: False,
+            ),
+            1: SimpleNamespace(
+                is_busy=lambda: False,
+                has_shared_browser=lambda: True,
+                _shared_bound_token_id=3,
+                _warm_page=None,
+                _warm_page_last_used_at=0.0,
+                has_warm_page=lambda: False,
+            ),
+        }
+
+        # First upload for Token 1 starts cold boot on Slot 0
+        self.assertEqual(await svc._select_browser_id("p1", token_id=1), 0)
+
+        with patch.dict(
+            os.environ,
+            {
+                "FLOW2API_BROWSER_AFFINITY_WAIT_SECONDS": "0.04",
+                "FLOW2API_BROWSER_COLD_AFFINITY_WAIT_SECONDS": "0.35",
+            },
+        ):
+            # Parallel upload for Token 1 MUST keep waiting past the 40ms warm grace
+            # while Slot 0 is cold-booting, instead of stampeding onto Slot 1/Slot 2.
+            waiter = asyncio.create_task(
+                svc._select_browser_id("p1", token_id=1, timeout_seconds=2.0)
+            )
+            await asyncio.sleep(0.09)
+            self.assertFalse(waiter.done())
+
+            # Once Slot 0 completes its cold boot and releases, waiter gets Slot 0
+            svc._browsers[0].has_warm_page = lambda: True
+            await svc._release_slot_reservation(0)
+            self.assertEqual(await asyncio.wait_for(waiter, timeout=0.2), 0)
+            await svc._release_slot_reservation(0)
+
+        # Verify explicit cold-boot grace fallback still fires if cold boot stalls
+        svc._browsers[0].has_warm_page = lambda: False
+        self.assertEqual(await svc._select_browser_id("p1", token_id=1), 0)
+        with patch.dict(
+            os.environ,
+            {
+                "FLOW2API_BROWSER_AFFINITY_WAIT_SECONDS": "0.02",
+                "FLOW2API_BROWSER_COLD_AFFINITY_WAIT_SECONDS": "0.06",
+            },
+        ):
+            fallback_slot = await svc._select_browser_id(
+                "p1", token_id=1, timeout_seconds=1.0
+            )
+            self.assertIn(fallback_slot, {1, 2})
+            await svc._release_slot_reservation(fallback_slot)
+        await svc._release_slot_reservation(0)
+
+    async def test_other_token_claims_idle_foreign_cold_slot_behind_affinity_waiters(self):
+        svc = BrowserCaptchaService(db=None)
+        svc._browser_count = 2
+        # Both slots already exist (e.g. post-prewarm after warm tab idle reaper):
+        # Slot 0 bound to Token 1 (cold tab), Slot 1 bound to cooled-down Token 4 (cold tab).
+        svc._browsers = {
+            0: SimpleNamespace(
+                is_busy=lambda: False,
+                has_shared_browser=lambda: True,
+                _shared_bound_token_id=1,
+                _warm_page=None,
+                _warm_page_last_used_at=0.0,
+                has_warm_page=lambda: False,
+            ),
+            1: SimpleNamespace(
+                is_busy=lambda: False,
+                has_shared_browser=lambda: True,
+                _shared_bound_token_id=4,
+                _warm_page=None,
+                _warm_page_last_used_at=0.0,
+                has_warm_page=lambda: False,
+            ),
+        }
+
+        self.assertEqual(await svc._select_browser_id("p1", token_id=1), 0)
+        with patch.dict(
+            os.environ,
+            {
+                "FLOW2API_BROWSER_AFFINITY_WAIT_SECONDS": "0.5",
+                "FLOW2API_BROWSER_COLD_AFFINITY_WAIT_SECONDS": "1.0",
+            },
+        ):
+            t1_waiter = asyncio.create_task(
+                svc._select_browser_id("p1", token_id=1, timeout_seconds=2.0)
+            )
+            await asyncio.sleep(0.03)
+            self.assertFalse(t1_waiter.done())
+
+            # Token 2 (no bound slot) arrives behind Token 1's affinity waiter and
+            # immediately claims idle cold foreign Slot 1 without waiting on Slot 0.
+            s2 = await asyncio.wait_for(
+                svc._select_browser_id("p2", token_id=2, timeout_seconds=1.0),
+                timeout=0.2,
+            )
+            self.assertEqual(s2, 1)
+
+            await svc._release_slot_reservation(0)
+            self.assertEqual(await asyncio.wait_for(t1_waiter, timeout=0.2), 0)
+            await svc._release_slot_reservation(0)
+            await svc._release_slot_reservation(1)
+
     async def test_flow_current_upload_image_releases_browser_slot_before_http_upload(self):
         from src.services.flow_client import FlowClient
 
