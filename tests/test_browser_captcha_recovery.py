@@ -1057,7 +1057,7 @@ class CaptchaRequestContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[0], "recaptcha")
         self.assertEqual(events[1], ("release_http", ref))
         self.assertEqual(events[2][0], "rpc")
-        self.assertEqual(events[3], ("finished", ref, None))
+        self.assertEqual(events[3], ("finished", ref, True))
 
     async def test_personal_late_error_does_not_recover_rebound_or_rebuilt_tab(self):
         from src.services.browser_captcha_personal import (

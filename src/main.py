@@ -410,6 +410,12 @@ async def lifespan(app: FastAPI):
             )
     except Exception:
         pass
+    # Cancel and await active /v1/videos background jobs BEFORE closing HTTP/DB/browser clients.
+    await _shutdown_step(
+        "routes.shutdown_active_video_jobs",
+        routes.shutdown_active_video_jobs(),
+        timeout=15.0,
+    )
     # Stop file cache cleanup task & close pooled sessions/connections (bounded timeouts)
     await _shutdown_step(
         "file_cache.stop_cleanup_task",
@@ -515,6 +521,7 @@ model_catalog_sync_manager = ModelCatalogSyncManager(
 )
 generation_handler.egress_failover_manager = egress_failover_manager
 generation_handler.model_catalog_sync = model_catalog_sync_manager
+generation_handler.alert_notifier = alert_notifier
 admin.set_dependencies(token_manager, proxy_manager, db, concurrency_manager)
 admin.set_load_balancer(load_balancer)
 admin.set_generation_handler(generation_handler)

@@ -736,17 +736,31 @@ class CurrentFlowClientMixin:
             record_recaptcha_duration("UPLOAD_IMAGE", time.time() - upload_captcha_started_at)
         except Exception:
             pass
+        is_lease_ref = isinstance(browser_id, str) and ":lease-" in browser_id
         if not recaptcha_token:
             try:
-                await self._notify_browser_captcha_request_finished(browser_id)
+                if is_lease_ref:
+                    await self._notify_browser_captcha_request_finished(
+                        browser_id, success=False
+                    )
+                else:
+                    await self._notify_browser_captcha_request_finished(browser_id)
             except Exception:
                 pass
             raise RuntimeError("Failed to obtain reCAPTCHA token for image upload")
-        # Release the browser captcha slot immediately BEFORE the 10-15s curl_cffi HTTP upload
-        # so parallel image uploads for the same token can pipeline their ~0.8s warm-tab solves
-        # on that token's single browser slot while HTTP bodies upload concurrently over the proxy.
+        # Release browser-slot exclusivity BEFORE the 10-15s curl_cffi HTTP upload
+        # while keeping the full lease alive (for `:lease-` refs) so post-RPC WAF
+        # reporting retains generation/token guards and `finally:` exits probe mode.
         upload_slot_id: Optional[int] = None
-        if browser_id is not None:
+        orig_browser_id = browser_id
+        upload_succeeded = False
+        if is_lease_ref:
+            release_for_http = getattr(
+                self, "_release_browser_captcha_slot_for_http", None
+            )
+            if release_for_http is not None:
+                await release_for_http(browser_id)
+        elif browser_id is not None:
             try:
                 from .browser_captcha import BrowserCaptchaService
 
@@ -781,6 +795,7 @@ class CurrentFlowClientMixin:
                 project_id=normalized_project_id,
                 timeout=max(self._get_control_plane_timeout(), 90),
             )
+            upload_succeeded = True
             media_url = self._find_flow_content_url(payload, "image")
             media_id = ""
             if media_url:
@@ -794,21 +809,27 @@ class CurrentFlowClientMixin:
                 raise RuntimeError("Flow frontend upload response missing mediaId")
             return media_id
         except Exception as upload_err:
-            if upload_slot_id is not None and config.captcha_method == "browser":
+            report_target = orig_browser_id if is_lease_ref else upload_slot_id
+            if report_target is not None and config.captcha_method == "browser":
                 try:
                     from .browser_captcha import BrowserCaptchaService
 
                     if BrowserCaptchaService._is_recaptcha_rejection(str(upload_err)):
                         service = await BrowserCaptchaService.get_instance(self.db)
                         await service.report_error(
-                            upload_slot_id, error_reason=str(upload_err)
+                            report_target, error_reason=str(upload_err)
                         )
                 except Exception:
                     pass
             raise
         finally:
             if browser_id is not None:
-                await self._notify_browser_captcha_request_finished(browser_id)
+                if is_lease_ref:
+                    await self._notify_browser_captcha_request_finished(
+                        browser_id, success=upload_succeeded
+                    )
+                else:
+                    await self._notify_browser_captcha_request_finished(browser_id)
 
     async def generate_image(
         self,
@@ -1223,19 +1244,31 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             website_url=self._build_flow_frontend_project_page_url(project_id),
         )
+        is_lease_ref = isinstance(browser_id, str) and ":lease-" in browser_id
         if not token:
             try:
-                await self._notify_browser_captcha_request_finished(browser_id)
+                if is_lease_ref:
+                    await self._notify_browser_captcha_request_finished(
+                        browser_id, success=False
+                    )
+                else:
+                    await self._notify_browser_captcha_request_finished(browser_id)
             except Exception:
                 pass
             raise RuntimeError("Failed to obtain reCAPTCHA token for image upsample")
 
-        # Release the browser slot before the 10-60s upsample HTTP call/polling so
-        # concurrent requests can reuse the slot, while retaining the slot id to
-        # close/isolate the warm tab if SPrCad/LcEY2c rejects with WAF/reCAPTCHA error.
+        # Release browser-slot exclusivity before the 10-60s upsample HTTP call/polling
+        # while keeping the full lease registered for generation-safe WAF attribution.
         upsample_slot_id: Optional[int] = None
         orig_browser_id = browser_id
-        if browser_id is not None:
+        upsample_succeeded = False
+        if is_lease_ref:
+            release_for_http = getattr(
+                self, "_release_browser_captcha_slot_for_http", None
+            )
+            if release_for_http is not None:
+                await release_for_http(browser_id)
+        elif browser_id is not None:
             try:
                 from .browser_captcha import BrowserCaptchaService
 
@@ -1275,6 +1308,7 @@ class CurrentFlowClientMixin:
                     project_id=project_id,
                     timeout=timeout,
                 )
+                upsample_succeeded = True
                 direct = self._find_media_url(payload) or self._find_encoded_media(payload)
                 if direct:
                     return direct
@@ -1298,6 +1332,7 @@ class CurrentFlowClientMixin:
                 project_id=project_id,
                 timeout=timeout,
             )
+            upsample_succeeded = True
             result = self._find_media_url(payload) or self._find_encoded_media(payload)
             if not result:
                 raise RuntimeError(
@@ -1306,14 +1341,15 @@ class CurrentFlowClientMixin:
             return result
         except Exception as upsample_err:
             err_text = str(upsample_err)
-            if upsample_slot_id is not None and config.captcha_method == "browser":
+            report_target = orig_browser_id if is_lease_ref else upsample_slot_id
+            if report_target is not None and config.captcha_method == "browser":
                 try:
                     from .browser_captcha import BrowserCaptchaService
 
                     if BrowserCaptchaService._is_recaptcha_rejection(err_text):
                         service = await BrowserCaptchaService.get_instance(self.db)
                         await service.report_error(
-                            upsample_slot_id, error_reason=err_text
+                            report_target, error_reason=err_text
                         )
                 except Exception:
                     pass
@@ -1332,7 +1368,12 @@ class CurrentFlowClientMixin:
             raise
         finally:
             if browser_id is not None:
-                await self._notify_browser_captcha_request_finished(browser_id)
+                if is_lease_ref:
+                    await self._notify_browser_captcha_request_finished(
+                        browser_id, success=upsample_succeeded
+                    )
+                else:
+                    await self._notify_browser_captcha_request_finished(browser_id)
 
     async def segment_image(
         self,
@@ -1365,15 +1406,17 @@ class CurrentFlowClientMixin:
         project_id: str,
         error: Exception,
     ) -> None:
-        """Report WAF/reCAPTCHA rejection on a previously released browser slot."""
+        """Report WAF/reCAPTCHA rejection on a browser slot (preserving full lease ref when available)."""
         err_text = str(error)
-        if slot_id is not None and config.captcha_method == "browser":
+        is_lease_ref = isinstance(orig_browser_id, str) and ":lease-" in orig_browser_id
+        report_target = orig_browser_id if is_lease_ref else slot_id
+        if report_target is not None and config.captcha_method == "browser":
             try:
                 from .browser_captcha import BrowserCaptchaService
 
                 if BrowserCaptchaService._is_recaptcha_rejection(err_text):
                     service = await BrowserCaptchaService.get_instance(self.db)
-                    await service.report_error(slot_id, error_reason=err_text)
+                    await service.report_error(report_target, error_reason=err_text)
             except Exception:
                 pass
         elif orig_browser_id is not None:
@@ -1406,15 +1449,28 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             website_url=self._build_flow_frontend_project_page_url(project_id),
         )
+        is_lease_ref = isinstance(browser_id, str) and ":lease-" in browser_id
         if not token:
             try:
-                await self._notify_browser_captcha_request_finished(browser_id)
+                if is_lease_ref:
+                    await self._notify_browser_captcha_request_finished(
+                        browser_id, success=False
+                    )
+                else:
+                    await self._notify_browser_captcha_request_finished(browser_id)
             except Exception:
                 pass
             raise RuntimeError("Failed to obtain reCAPTCHA token for decompose layers")
         slot_id: Optional[int] = None
         orig_browser_id = browser_id
-        if browser_id is not None:
+        succeeded = False
+        if is_lease_ref:
+            release_for_http = getattr(
+                self, "_release_browser_captcha_slot_for_http", None
+            )
+            if release_for_http is not None:
+                await release_for_http(browser_id)
+        elif browser_id is not None:
             try:
                 from .browser_captcha import BrowserCaptchaService
 
@@ -1439,6 +1495,7 @@ class CurrentFlowClientMixin:
                     90,
                 ),
             )
+            succeeded = True
             return self._normalize_frontend_layers_response(payload)
         except Exception as err:
             await self._release_slot_and_report_waf_if_needed(
@@ -1450,7 +1507,12 @@ class CurrentFlowClientMixin:
             raise
         finally:
             if browser_id is not None:
-                await self._notify_browser_captcha_request_finished(browser_id)
+                if is_lease_ref:
+                    await self._notify_browser_captcha_request_finished(
+                        browser_id, success=succeeded
+                    )
+                else:
+                    await self._notify_browser_captcha_request_finished(browser_id)
 
     async def generate_svg_layers(
         self,
@@ -1471,15 +1533,28 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             website_url=self._build_flow_frontend_project_page_url(project_id),
         )
+        is_lease_ref = isinstance(browser_id, str) and ":lease-" in browser_id
         if not token:
             try:
-                await self._notify_browser_captcha_request_finished(browser_id)
+                if is_lease_ref:
+                    await self._notify_browser_captcha_request_finished(
+                        browser_id, success=False
+                    )
+                else:
+                    await self._notify_browser_captcha_request_finished(browser_id)
             except Exception:
                 pass
             raise RuntimeError("Failed to obtain reCAPTCHA token for SVG generation")
         slot_id: Optional[int] = None
         orig_browser_id = browser_id
-        if browser_id is not None:
+        succeeded = False
+        if is_lease_ref:
+            release_for_http = getattr(
+                self, "_release_browser_captcha_slot_for_http", None
+            )
+            if release_for_http is not None:
+                await release_for_http(browser_id)
+        elif browser_id is not None:
             try:
                 from .browser_captcha import BrowserCaptchaService
 
@@ -1507,6 +1582,7 @@ class CurrentFlowClientMixin:
                     90,
                 ),
             )
+            succeeded = True
             return self._normalize_frontend_svg_response(payload, fetch_mode=False)
         except Exception as err:
             await self._release_slot_and_report_waf_if_needed(
@@ -1518,7 +1594,12 @@ class CurrentFlowClientMixin:
             raise
         finally:
             if browser_id is not None:
-                await self._notify_browser_captcha_request_finished(browser_id)
+                if is_lease_ref:
+                    await self._notify_browser_captcha_request_finished(
+                        browser_id, success=succeeded
+                    )
+                else:
+                    await self._notify_browser_captcha_request_finished(browser_id)
 
     async def get_svg_layers(
         self,
@@ -1580,6 +1661,7 @@ class CurrentFlowClientMixin:
         last_error: Optional[Exception] = None
         for retry_attempt in range(attempt_budget):
             browser_id = None
+            submission_succeeded = False
             request_model_key = fallback_model_key or model_keys[0]
             try:
                 token, browser_id = await self._get_recaptcha_token(
@@ -1624,6 +1706,7 @@ class CurrentFlowClientMixin:
                     project_id=project_id,
                     timeout=max(self._get_video_submit_timeout(), 90),
                 )
+                submission_succeeded = True
                 return self._normalize_frontend_video_submission(
                     payload,
                     project_id=project_id,
@@ -1683,7 +1766,12 @@ class CurrentFlowClientMixin:
                 if not should_retry:
                     raise
             finally:
-                await self._notify_browser_captcha_request_finished(browser_id)
+                if isinstance(browser_id, str) and ":lease-" in browser_id:
+                    await self._notify_browser_captcha_request_finished(
+                        browser_id, success=submission_succeeded,
+                    )
+                else:
+                    await self._notify_browser_captcha_request_finished(browser_id)
         raise last_error or RuntimeError("Flow frontend video generation failed")
 
     async def generate_video_text(

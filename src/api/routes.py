@@ -1,7 +1,7 @@
 """API routes for OpenAI-compatible and Gemini generateContent endpoints."""
 
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 import contextvars
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -20,7 +20,7 @@ import re
 import shutil
 import socket
 import time
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 import uuid
 
 from curl_cffi.requests import AsyncSession
@@ -132,6 +132,46 @@ _GENERATION_RESULTS_CACHE: "OrderedDict[str, tuple[float, Dict[str, Any]]]" = Or
 _ACTIVE_VIDEO_JOBS: Dict[str, asyncio.Task] = {}
 _ACTIVE_VIDEO_JOB_META: Dict[str, Dict[str, Any]] = {}
 _SHARED_MEDIA_SESSION_LOOP: Optional[asyncio.AbstractEventLoop] = None
+
+
+def get_active_video_job_count() -> int:
+    """Return the number of currently running (not-yet-done) async /v1/videos jobs."""
+    return sum(
+        1
+        for task in _ACTIVE_VIDEO_JOBS.values()
+        if task is not None and not task.done()
+    )
+
+
+async def shutdown_active_video_jobs(timeout: float = 10.0) -> int:
+    """Cancel and await all active /v1/videos background tasks during shutdown."""
+    active_items = list(_ACTIVE_VIDEO_JOBS.items())
+    if not active_items:
+        return 0
+    tasks_to_await: List[asyncio.Task] = []
+    for video_id, task in active_items:
+        if task is None:
+            _ACTIVE_VIDEO_JOBS.pop(video_id, None)
+            _ACTIVE_VIDEO_JOB_META.pop(video_id, None)
+            continue
+        if not task.done():
+            task.cancel()
+        tasks_to_await.append(task)
+    if tasks_to_await:
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks_to_await, return_exceptions=True),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            debug_logger.log_warning(
+                f"[VIDEO SHUTDOWN] Timed out waiting for {len(tasks_to_await)} active video job(s) to cancel"
+            )
+    for video_id, task in active_items:
+        if _ACTIVE_VIDEO_JOBS.get(video_id) is task:
+            _ACTIVE_VIDEO_JOBS.pop(video_id, None)
+        _ACTIVE_VIDEO_JOB_META.pop(video_id, None)
+    return len(tasks_to_await)
 
 
 def _get_shared_media_session() -> AsyncSession:
@@ -509,6 +549,119 @@ def _guess_mime_type(uri: str, fallback: str) -> str:
     return guessed or fallback
 
 
+_MAX_REMOTE_MEDIA_REDIRECTS = 5
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+
+
+def _get_header_case_insensitive(headers: Any, name: str) -> Optional[str]:
+    if not headers:
+        return None
+    target = name.lower()
+    val = None
+    if hasattr(headers, "get"):
+        val = headers.get(name) or headers.get(target) or headers.get(name.title())
+    if val is None and hasattr(headers, "items"):
+        for hk, hv in headers.items():
+            if str(hk or "").strip().lower() == target:
+                val = hv
+                break
+    if val is None:
+        return None
+    cleaned = str(val).strip()
+    return cleaned or None
+
+
+async def _close_http_response_quietly(resp: Any) -> None:
+    aclose = getattr(resp, "aclose", None)
+    if callable(aclose):
+        try:
+            res = aclose()
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            pass
+        return
+    close = getattr(resp, "close", None)
+    if callable(close):
+        try:
+            res = close()
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            pass
+
+
+def _parse_total_size_from_content_range(header_value: Optional[str]) -> Optional[int]:
+    """Extract total byte size from an HTTP Content-Range header (e.g. 'bytes 0-0/12345')."""
+    if not header_value:
+        return None
+    text = str(header_value).strip()
+    if "/" not in text:
+        return None
+    total_part = text.rsplit("/", 1)[-1].strip()
+    if not total_part or total_part == "*":
+        return None
+    try:
+        total = int(total_part)
+        return total if total >= 0 else None
+    except ValueError:
+        return None
+
+
+async def _request_validated_remote_media(
+    session: Any,
+    url: str,
+    *,
+    method: str = "GET",
+    max_redirects: int = _MAX_REMOTE_MEDIA_REDIRECTS,
+    **request_kwargs: Any,
+) -> Any:
+    """Fetch a remote media URL with redirects disabled and SSRF validation on every hop."""
+    current_url = str(url or "").strip()
+    req_kwargs = dict(request_kwargs)
+    req_kwargs["allow_redirects"] = False
+    req_method = str(method or "GET").upper()
+    hop_limit = max(0, int(max_redirects))
+
+    for hop in range(hop_limit + 1):
+        await _validate_remote_media_url(current_url)
+        if req_method == "HEAD":
+            head_fn = getattr(session, "head", None)
+            if callable(head_fn):
+                resp = await head_fn(current_url, **req_kwargs)
+            else:
+                resp = await session.request("HEAD", current_url, **req_kwargs)
+        elif req_method == "GET":
+            resp = await session.get(current_url, **req_kwargs)
+        else:
+            resp = await session.request(req_method, current_url, **req_kwargs)
+
+        status_code = int(getattr(resp, "status_code", 0) or 0)
+        if status_code not in _REDIRECT_STATUS_CODES:
+            return resp
+
+        location = _get_header_case_insensitive(
+            getattr(resp, "headers", None), "location"
+        )
+        await _close_http_response_quietly(resp)
+        if not location:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Remote media redirect (HTTP {status_code}) missing Location header",
+            )
+        if hop >= hop_limit:
+            raise HTTPException(
+                status_code=502,
+                detail="Too many redirects while fetching remote media",
+            )
+        current_url = urljoin(current_url, location)
+
+    raise HTTPException(
+        status_code=502,
+        detail="Too many redirects while fetching remote media",
+    )
+
+
 async def retrieve_image_data(
     url: str,
     *,
@@ -535,8 +688,10 @@ async def retrieve_image_data(
 
     try:
         session = _get_shared_media_session()
-        response = await session.get(
+        response = await _request_validated_remote_media(
+            session,
             cleaned,
+            method="GET",
             timeout=60,
             proxies={"http": proxy_url, "https": proxy_url} if proxy_url else None,
             headers={
@@ -1392,8 +1547,13 @@ async def _collect_non_stream_result(
     )
 
     if not watch_disconnect:
-        async for chunk in gen:
-            result = chunk
+        if hasattr(gen, "aclose"):
+            async with aclosing(gen):
+                async for chunk in gen:
+                    result = chunk
+        else:
+            async for chunk in gen:
+                result = chunk
     else:
         poll_interval = float(NON_STREAM_DISCONNECT_CHECK_INTERVAL_SECONDS)
         if poll_interval <= 0:
@@ -1817,8 +1977,9 @@ async def _iter_with_keepalive(
             pending = None
             yield (False, item)
     finally:
-        if pending is not None and not pending.done():
-            pending.cancel()
+        if pending is not None:
+            if not pending.done():
+                pending.cancel()
             try:
                 await pending
             except (asyncio.CancelledError, StopAsyncIteration, Exception):
@@ -1880,22 +2041,23 @@ async def _iterate_openai_stream(
     )
 
     disconnected = False
-    async for is_keepalive, chunk in _iter_with_keepalive(gen, raw_request=raw_request):
-        if is_keepalive:
-            yield chunk
-            continue
-        if chunk.startswith("data: "):
-            yield chunk
-            continue
+    async with aclosing(_iter_with_keepalive(gen, raw_request=raw_request)) as keepalive_stream:
+        async for is_keepalive, chunk in keepalive_stream:
+            if is_keepalive:
+                yield chunk
+                continue
+            if chunk.startswith("data: "):
+                yield chunk
+                continue
 
-        payload = _parse_handler_result(chunk)
-        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-    else:
-        if raw_request is not None:
-            try:
-                disconnected = bool(await raw_request.is_disconnected())
-            except Exception:
-                disconnected = False
+            payload = _parse_handler_result(chunk)
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        else:
+            if raw_request is not None:
+                try:
+                    disconnected = bool(await raw_request.is_disconnected())
+                except Exception:
+                    disconnected = False
 
     if not disconnected:
         yield "data: [DONE]\n\n"
@@ -1919,15 +2081,31 @@ async def _iterate_gemini_stream(
         **extra_kwargs,
     )
 
-    async for is_keepalive, chunk in _iter_with_keepalive(gen, raw_request=raw_request):
-        if is_keepalive:
-            yield chunk
-            continue
-        if chunk.startswith("data: "):
-            payload_text = chunk[6:].strip()
-            if payload_text == "[DONE]":
+    async with aclosing(_iter_with_keepalive(gen, raw_request=raw_request)) as keepalive_stream:
+        async for is_keepalive, chunk in keepalive_stream:
+            if is_keepalive:
+                yield chunk
                 continue
-            payload = _parse_handler_result(payload_text)
+            if chunk.startswith("data: "):
+                payload_text = chunk[6:].strip()
+                if payload_text == "[DONE]":
+                    continue
+                payload = _parse_handler_result(payload_text)
+                if "error" in payload:
+                    yield (
+                        f"data: {json.dumps(_build_gemini_error_payload(_get_error_status_code(payload), payload['error'].get('message', 'Generation failed')), ensure_ascii=False)}\n\n"
+                    )
+                    return
+
+                event = await _convert_openai_stream_chunk_to_gemini_event(
+                    payload,
+                    response_model,
+                )
+                if event:
+                    yield event
+                continue
+
+            payload = _parse_handler_result(chunk)
             if "error" in payload:
                 yield (
                     f"data: {json.dumps(_build_gemini_error_payload(_get_error_status_code(payload), payload['error'].get('message', 'Generation failed')), ensure_ascii=False)}\n\n"
@@ -1940,21 +2118,6 @@ async def _iterate_gemini_stream(
             )
             if event:
                 yield event
-            continue
-
-        payload = _parse_handler_result(chunk)
-        if "error" in payload:
-            yield (
-                f"data: {json.dumps(_build_gemini_error_payload(_get_error_status_code(payload), payload['error'].get('message', 'Generation failed')), ensure_ascii=False)}\n\n"
-            )
-            return
-
-        event = await _convert_openai_stream_chunk_to_gemini_event(
-            payload,
-            response_model,
-        )
-        if event:
-            yield event
 
 
 @router.get("/v1/models")
@@ -2173,11 +2336,29 @@ def _build_idempotency_conflict_response(idem_key: str) -> JSONResponse:
     )
 
 
+def _is_idempotency_entry_expired(entry: tuple, ts: float) -> bool:
+    if len(entry) >= 5 and entry[4] is not None:
+        return ts >= float(entry[4])
+    return ts - float(entry[0]) > _IDEMPOTENCY_TTL_SECONDS
+
+
+def _extract_idempotency_propagated_headers(resp: Any) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    raw_headers = getattr(resp, "headers", None)
+    if raw_headers is not None and hasattr(raw_headers, "items"):
+        for hk, hv in raw_headers.items():
+            lower_hk = str(hk or "").strip().lower()
+            if lower_hk in {"content-length", "content-type"}:
+                continue
+            out[str(hk)] = str(hv)
+    return out
+
+
 def _prune_idempotency_caches(now: Optional[float] = None) -> None:
     ts = now if now is not None else time.monotonic()
     expired_idem = [
         k for k, entry in _IDEMPOTENCY_CACHE.items()
-        if ts - entry[0] > _IDEMPOTENCY_TTL_SECONDS
+        if _is_idempotency_entry_expired(entry, ts)
     ]
     for k in expired_idem:
         _IDEMPOTENCY_CACHE.pop(k, None)
@@ -2231,58 +2412,112 @@ async def _run_with_idempotency(
     # L1 in-memory cache check
     cached = _IDEMPOTENCY_CACHE.get(cache_key)
     if cached is not None:
-        _, status_code, body, stored_hash = (
-            cached if len(cached) == 4 else (cached[0], cached[1], cached[2], "")
-        )
+        status_code = int(cached[1])
+        body = cached[2]
+        stored_hash = str(cached[3] or "") if len(cached) >= 4 else ""
         if stored_hash and request_hash and stored_hash != request_hash:
             return _build_idempotency_conflict_response(idem_key)
+        replay_headers = (
+            {"X-Idempotent-Replay": "true"} if 200 <= status_code < 300 else None
+        )
         return JSONResponse(
             status_code=status_code,
             content=body,
-            headers={"X-Idempotent-Replay": "true"},
+            headers=replay_headers,
         )
 
-    # L2 SQLite persistence check (survives restarts)
-    db = _get_idempotency_db()
-    if db is not None:
-        try:
-            persisted = await db.get_idempotency_record(cache_key)
-        except Exception as exc:
-            debug_logger.log_warning(f"[IDEMPOTENCY] DB lookup failed: {exc}")
-            persisted = None
-        if isinstance(persisted, dict):
-            stored_hash = str(persisted.get("request_hash") or "")
-            if stored_hash and request_hash and stored_hash != request_hash:
-                return _build_idempotency_conflict_response(idem_key)
-            status_code = int(persisted.get("status_code") or 200)
-            body = persisted.get("response_body") or {}
-            _IDEMPOTENCY_CACHE[cache_key] = (now, status_code, body, stored_hash)
-            _record_generation_result_cache(idem_key, body)
-            if isinstance(body, dict) and body.get("id"):
-                _record_generation_result_cache(str(body["id"]), body)
-            return JSONResponse(
-                status_code=status_code,
-                content=body,
-                headers={"X-Idempotent-Replay": "true"},
-            )
-
-    # In-flight coalescing check
+    # In-flight coalescing check BEFORE awaiting L2 SQLite so concurrent requests
+    # with the same Idempotency-Key cannot race past the DB lookup and double-execute.
     inflight_entry = _IDEMPOTENCY_INFLIGHT.get(cache_key)
     if inflight_entry is not None:
         inflight_hash, inflight_fut = inflight_entry
         if inflight_hash and request_hash and inflight_hash != request_hash:
             return _build_idempotency_conflict_response(idem_key)
-        status_code, body = await asyncio.shield(inflight_fut)
+        resolved = await asyncio.shield(inflight_fut)
+        if len(resolved) >= 4:
+            status_code, body, resp_headers, mark_replay = (
+                resolved[0],
+                resolved[1],
+                resolved[2],
+                bool(resolved[3]),
+            )
+        elif len(resolved) >= 3:
+            status_code, body, resp_headers = resolved[0], resolved[1], resolved[2]
+            mark_replay = 200 <= int(status_code) < 300
+        else:
+            status_code, body, resp_headers = resolved[0], resolved[1], {}
+            mark_replay = 200 <= int(status_code) < 300
+        waiter_headers = dict(resp_headers or {})
+        if mark_replay and 200 <= int(status_code) < 300:
+            waiter_headers["X-Idempotent-Replay"] = "true"
         return JSONResponse(
             status_code=status_code,
             content=body,
-            headers={"X-Idempotent-Replay": "true"},
+            headers=waiter_headers or None,
         )
 
     loop = asyncio.get_running_loop()
     fut: asyncio.Future = loop.create_future()
     _IDEMPOTENCY_INFLIGHT[cache_key] = (request_hash, fut)
     try:
+        # L2 SQLite persistence check (survives restarts), protected by in-flight coalescing
+        db = _get_idempotency_db()
+        if db is not None:
+            try:
+                persisted = await db.get_idempotency_record(cache_key)
+            except Exception as exc:
+                debug_logger.log_warning(f"[IDEMPOTENCY] DB lookup failed: {exc}")
+                persisted = None
+            if isinstance(persisted, dict):
+                stored_hash = str(persisted.get("request_hash") or "")
+                if stored_hash and request_hash and stored_hash != request_hash:
+                    conflict_resp = _build_idempotency_conflict_response(idem_key)
+                    try:
+                        conflict_body = json.loads(conflict_resp.body.decode("utf-8"))
+                    except Exception:
+                        conflict_body = {}
+                    if not fut.done():
+                        fut.set_result((409, conflict_body, {}))
+                    return conflict_resp
+
+                expires_at_wall = persisted.get("expires_at")
+                remaining_ttl: float = _IDEMPOTENCY_TTL_SECONDS
+                l2_expired = False
+                if expires_at_wall is not None:
+                    try:
+                        remaining_ttl = float(expires_at_wall) - time.time()
+                        if remaining_ttl <= 0:
+                            l2_expired = True
+                    except (TypeError, ValueError):
+                        remaining_ttl = _IDEMPOTENCY_TTL_SECONDS
+
+                if not l2_expired:
+                    status_code = int(persisted.get("status_code") or 200)
+                    body = persisted.get("response_body") or {}
+                    now_mono = time.monotonic()
+                    expires_at_mono = now_mono + min(_IDEMPOTENCY_TTL_SECONDS, remaining_ttl)
+                    _IDEMPOTENCY_CACHE[cache_key] = (
+                        now_mono,
+                        status_code,
+                        body,
+                        stored_hash,
+                        expires_at_mono,
+                    )
+                    _record_generation_result_cache(idem_key, body)
+                    if isinstance(body, dict) and body.get("id"):
+                        _record_generation_result_cache(str(body["id"]), body)
+                    is_replayable = 200 <= status_code < 300
+                    if not fut.done():
+                        fut.set_result((status_code, body, {}, is_replayable))
+                    replay_headers = (
+                        {"X-Idempotent-Replay": "true"} if is_replayable else None
+                    )
+                    return JSONResponse(
+                        status_code=status_code,
+                        content=body,
+                        headers=replay_headers,
+                    )
+
         resp = await executor()
         if isinstance(resp, JSONResponse):
             try:
@@ -2290,21 +2525,34 @@ async def _run_with_idempotency(
             except Exception:
                 body = {}
             status_code = resp.status_code
+            propagated_headers = _extract_idempotency_propagated_headers(resp)
+            skip_cache = bool(getattr(resp, "_skip_idempotency_cache", False))
         elif isinstance(resp, dict):
             body = resp
             status_code = 200
+            propagated_headers = {}
+            skip_cache = False
             resp = JSONResponse(status_code=200, content=body)
         else:
             if not fut.done():
-                fut.set_result((200, {}))
+                fut.set_result(
+                    (
+                        int(getattr(resp, "status_code", 200) or 200),
+                        {},
+                        _extract_idempotency_propagated_headers(resp),
+                    )
+                )
             return resp
 
-        if 200 <= status_code < 300:
+        should_cache = (200 <= status_code < 300) and not skip_cache
+        if should_cache:
+            now_mono = time.monotonic()
             _IDEMPOTENCY_CACHE[cache_key] = (
-                time.monotonic(),
+                now_mono,
                 status_code,
                 body,
                 request_hash,
+                now_mono + _IDEMPOTENCY_TTL_SECONDS,
             )
             _record_generation_result_cache(idem_key, body)
             if isinstance(body, dict) and body.get("id"):
@@ -2323,13 +2571,25 @@ async def _run_with_idempotency(
                 except Exception as exc:
                     debug_logger.log_warning(f"[IDEMPOTENCY] DB persist failed: {exc}")
         if not fut.done():
-            fut.set_result((status_code, body))
+            fut.set_result((status_code, body, propagated_headers, should_cache))
         return resp
-    except Exception as exc:
+    except BaseException as exc:
         if not fut.done():
             fut.set_exception(exc)
+            try:
+                fut.exception()
+            except BaseException:
+                pass
         raise
     finally:
+        if not fut.done():
+            fut.set_exception(
+                RuntimeError("Idempotency leader exited without resolving future")
+            )
+            try:
+                fut.exception()
+            except BaseException:
+                pass
         current = _IDEMPOTENCY_INFLIGHT.get(cache_key)
         if current is not None and current[1] is fut:
             _IDEMPOTENCY_INFLIGHT.pop(cache_key, None)
@@ -2829,7 +3089,10 @@ async def _execute_openai_images_request(
     }
     if output_format:
         body["output_format"] = output_format
-    return JSONResponse(content=body)
+    resp = JSONResponse(content=body)
+    if len(items) < total_count:
+        setattr(resp, "_skip_idempotency_cache", True)
+    return resp
 
 
 @router.post("/v1/images/generations")
@@ -3458,11 +3721,14 @@ async def _finalize_direct_flow_call(
     if token is None:
         return
     token_id = getattr(token, "id", None)
+    scope = "video" if is_video else "image"
     if hasattr(handler.token_manager, "persist_rotated_cookies"):
         try:
             await handler.token_manager.persist_rotated_cookies(token)
-        except Exception:
-            pass
+        except Exception as persist_exc:
+            debug_logger.log_warning(
+                f"[DIRECT_FLOW] persist_rotated_cookies failed for token {token_id}: {persist_exc}"
+            )
     if exc is None:
         if record_usage and token_id is not None:
             if hasattr(handler.token_manager, "record_usage"):
@@ -3470,26 +3736,30 @@ async def _finalize_direct_flow_call(
                     await handler.token_manager.record_usage(
                         token_id, is_video=is_video
                     )
-                except Exception:
-                    pass
+                except Exception as usage_exc:
+                    debug_logger.log_warning(
+                        f"[DIRECT_FLOW] record_usage failed for token {token_id}: {usage_exc}"
+                    )
             if hasattr(handler.token_manager, "record_success"):
                 try:
-                    await handler.token_manager.record_success(
-                        token_id, is_video=is_video
+                    await handler.token_manager.record_success(token_id)
+                except Exception as success_exc:
+                    debug_logger.log_warning(
+                        f"[DIRECT_FLOW] record_success failed for token {token_id}: {success_exc}"
                     )
-                except Exception:
-                    pass
             if handler.load_balancer is not None and hasattr(
                 handler.load_balancer, "record_generation_success"
             ):
                 try:
                     handler.load_balancer.record_generation_success(
                         token_id,
-                        scope="video" if is_video else "image",
+                        scope=scope,
                         model=model,
                     )
-                except Exception:
-                    pass
+                except Exception as lb_exc:
+                    debug_logger.log_warning(
+                        f"[DIRECT_FLOW] record_generation_success failed for token {token_id}: {lb_exc}"
+                    )
         return
 
     if is_fatal_session_auth_error(exc) and hasattr(
@@ -3497,20 +3767,24 @@ async def _finalize_direct_flow_call(
     ):
         try:
             await handler._maybe_quarantine_expired_token(token, exc)
-        except Exception:
-            pass
+        except Exception as quarantine_exc:
+            debug_logger.log_warning(
+                f"[DIRECT_FLOW] _maybe_quarantine_expired_token failed for token {token_id}: {quarantine_exc}"
+            )
     if token_id is not None and handler.load_balancer is not None:
         try:
             if GenerationHandler._is_quota_exhausted_error(exc):
                 handler.load_balancer.mark_quota_cooldown(
                     token_id,
-                    "video" if is_video else "image",
+                    scope,
                     model=model,
                 )
             elif GenerationHandler._is_unusual_activity_error(exc):
-                handler.load_balancer.mark_risk_cooldown(token_id)
-        except Exception:
-            pass
+                handler.load_balancer.mark_risk_cooldown(token_id, scope)
+        except Exception as cd_exc:
+            debug_logger.log_warning(
+                f"[DIRECT_FLOW] cooldown update failed for token {token_id}: {cd_exc}"
+            )
 
 
 async def _select_flow_video_tool_context(
@@ -4082,7 +4356,13 @@ async def flow_upsample_video(
             )
             egress_mgr = getattr(handler, "egress_failover_manager", None)
             if egress_mgr is not None and hasattr(egress_mgr, "record_generation_success"):
-                egress_mgr.record_generation_success(token.id)
+                token_proxy_url = getattr(token, "proxy_url", None)
+                if token_proxy_url:
+                    egress_mgr.record_generation_success(
+                        token.id, proxy_url=token_proxy_url
+                    )
+                else:
+                    egress_mgr.record_generation_success(token.id)
         except HTTPException:
             raise
         except Exception as exc:
@@ -4300,7 +4580,13 @@ async def flow_edit_video(
                 effective_source_media_id = attempt_source_media_id
                 egress_mgr = getattr(handler, "egress_failover_manager", None)
                 if egress_mgr is not None and hasattr(egress_mgr, "record_generation_success"):
-                    egress_mgr.record_generation_success(token.id)
+                    token_proxy_url = getattr(token, "proxy_url", None)
+                    if token_proxy_url:
+                        egress_mgr.record_generation_success(
+                            token.id, proxy_url=token_proxy_url
+                        )
+                    else:
+                        egress_mgr.record_generation_success(token.id)
                 break
             except HTTPException:
                 raise
@@ -5496,15 +5782,30 @@ async def _run_openai_video_job(
             )
     except asyncio.CancelledError:
         if db is not None:
+            now_ts = time.time()
             try:
                 await db.update_task(
                     video_id,
                     status="failed",
                     error_message="Video job cancelled",
-                    completed_at=time.time(),
+                    completed_at=now_ts,
                 )
             except Exception:
                 pass
+            meta_snapshot = _ACTIVE_VIDEO_JOB_META.get(video_id)
+            if isinstance(meta_snapshot, dict):
+                for op_id in meta_snapshot.get("operation_ids") or []:
+                    cleaned_op = str(op_id or "").strip()
+                    if cleaned_op and cleaned_op != video_id:
+                        try:
+                            await db.update_task(
+                                cleaned_op,
+                                status="failed",
+                                error_message="Video job cancelled",
+                                completed_at=now_ts,
+                            )
+                        except Exception:
+                            pass
         raise
     except Exception as exc:
         if db is not None:
@@ -5781,9 +6082,54 @@ async def list_openai_videos(
     db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
     if db is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
-    tasks = await db.list_tasks(limit=limit + 1, after=after, order=order)
-    has_more = len(tasks) > limit
-    page = tasks[:limit]
+
+    target = limit + 1
+    matched: List[Task] = []
+    cursor = after
+    seen_cursors: set[str] = set()
+    list_fn = db.list_tasks
+    supports_prefix = False
+    try:
+        supports_prefix = "task_id_prefix" in inspect.signature(list_fn).parameters
+    except (TypeError, ValueError):
+        supports_prefix = False
+
+    # Page through db.list_tasks (which may clamp single-call limits to <=100) so
+    # limit=100 accurately detects the 101st video_* row for has_more while filtering
+    # out non-video_* internal operation rows.
+    for _ in range(25):
+        remaining = target - len(matched)
+        if remaining <= 0:
+            break
+        fetch_limit = min(100, remaining if supports_prefix else max(remaining, 20))
+        list_kwargs: Dict[str, Any] = {
+            "limit": fetch_limit,
+            "after": cursor,
+            "order": order,
+        }
+        if supports_prefix:
+            list_kwargs["task_id_prefix"] = "video_"
+        batch = await list_fn(**list_kwargs)
+        if not batch:
+            break
+        for task in batch:
+            tid = str(getattr(task, "task_id", "") or "")
+            if tid.startswith("video_"):
+                matched.append(task)
+                if len(matched) >= target:
+                    break
+        if len(matched) >= target:
+            break
+        if len(batch) < fetch_limit:
+            break
+        next_cursor = str(getattr(batch[-1], "task_id", "") or "")
+        if not next_cursor or next_cursor == cursor or next_cursor in seen_cursors:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    has_more = len(matched) > limit
+    page = matched[:limit]
     data = [_serialize_openai_video_job(t) for t in page]
     return {
         "object": "list",
@@ -5830,11 +6176,170 @@ async def get_openai_video_content(
             detail=f"Video job '{video_id}' is not completed (status={task.status})",
         )
     source_url = task.result_urls[0]
+    is_head = (
+        raw_request is not None
+        and str(getattr(raw_request, "method", "GET") or "GET").upper() == "HEAD"
+    )
+    range_header = ""
+    if raw_request is not None:
+        req_headers = getattr(raw_request, "headers", None)
+        if req_headers:
+            range_header = str(
+                req_headers.get("range") or req_headers.get("Range") or ""
+            ).strip()
+
+    base_headers = {
+        "Content-Disposition": f'inline; filename="{video_id}.mp4"',
+        "Accept-Ranges": "bytes",
+    }
+
     video_bytes = (
         await _read_local_tmp_cache_bytes(source_url)
         if "/tmp/" in source_url
         else None
     )
+
+    if not video_bytes and is_head:
+        # For HEAD on a remote URL, probe metadata via upstream HEAD (or Range: bytes=0-0
+        # fallback) with manual SSRF-validated redirects instead of downloading the full MP4.
+        await _validate_remote_media_url(source_url)
+
+        async def _probe_remote_head(
+            method: str,
+            *,
+            headers: Optional[Dict[str, str]] = None,
+            stream: bool = False,
+        ) -> Any:
+            last_exc: Optional[Exception] = None
+            resp = None
+            for attempt in range(3):
+                fresh_session: Optional[AsyncSession] = None
+                try:
+                    if attempt == 0:
+                        session = _get_shared_media_session()
+                    else:
+                        fresh_session = AsyncSession()
+                        session = fresh_session
+                    req_kwargs: Dict[str, Any] = {"timeout": 60}
+                    if headers:
+                        req_kwargs["headers"] = headers
+                    if stream:
+                        req_kwargs["stream"] = True
+                    resp = await _request_validated_remote_media(
+                        session,
+                        source_url,
+                        method=method,
+                        **req_kwargs,
+                    )
+                    last_exc = None
+                    break
+                except HTTPException:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        await close_http_sessions()
+                    if attempt < 2:
+                        await asyncio.sleep(0.2 * (attempt + 1))
+                finally:
+                    if fresh_session is not None:
+                        try:
+                            await fresh_session.close()
+                        except Exception:
+                            pass
+            if last_exc is not None or resp is None:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Failed to fetch video content: {last_exc}",
+                )
+            return resp
+
+        head_resp = await _probe_remote_head("HEAD")
+        head_status = int(getattr(head_resp, "status_code", 0) or 0)
+        head_headers = getattr(head_resp, "headers", None)
+        total_size: Optional[int] = None
+        if head_status in {200, 206}:
+            total_size = _parse_total_size_from_content_range(
+                _get_header_case_insensitive(head_headers, "content-range")
+            )
+            if total_size is None:
+                cl_raw = _get_header_case_insensitive(head_headers, "content-length")
+                if cl_raw is not None:
+                    try:
+                        parsed_cl = int(cl_raw)
+                        if parsed_cl >= 0:
+                            total_size = parsed_cl
+                    except ValueError:
+                        pass
+        await _close_http_response_quietly(head_resp)
+
+        if head_status not in {200, 206, 403, 405, 501}:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to fetch video content (HTTP {head_status})",
+            )
+
+        if head_status in {403, 405, 501} or total_size is None:
+            range_resp = await _probe_remote_head(
+                "GET", headers={"Range": "bytes=0-0"}, stream=True
+            )
+            range_status = int(getattr(range_resp, "status_code", 0) or 0)
+            range_headers = getattr(range_resp, "headers", None)
+            if range_status == 206:
+                total_size = _parse_total_size_from_content_range(
+                    _get_header_case_insensitive(range_headers, "content-range")
+                )
+            elif range_status == 200:
+                cl_raw = _get_header_case_insensitive(range_headers, "content-length")
+                if cl_raw is not None:
+                    try:
+                        parsed_cl = int(cl_raw)
+                        if parsed_cl >= 0:
+                            total_size = parsed_cl
+                    except ValueError:
+                        pass
+            await _close_http_response_quietly(range_resp)
+            if head_status not in {200, 206} and range_status not in {200, 206}:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Failed to fetch video content (HTTP {range_status})",
+                )
+
+        if range_header and total_size is not None:
+            parsed_range, is_valid = _parse_http_byte_range(range_header, total_size)
+            if not is_valid or parsed_range is None:
+                return Response(
+                    content=b"",
+                    status_code=416,
+                    media_type="video/mp4",
+                    headers={
+                        **base_headers,
+                        "Content-Range": f"bytes */{total_size}",
+                        "Content-Length": "0",
+                    },
+                )
+            start, end = parsed_range
+            return Response(
+                content=b"",
+                status_code=206,
+                media_type="video/mp4",
+                headers={
+                    **base_headers,
+                    "Content-Range": f"bytes {start}-{end}/{total_size}",
+                    "Content-Length": str(end - start + 1),
+                },
+            )
+
+        out_headers = dict(base_headers)
+        if total_size is not None:
+            out_headers["Content-Length"] = str(total_size)
+        return Response(
+            content=b"",
+            status_code=200,
+            media_type="video/mp4",
+            headers=out_headers,
+        )
+
     if not video_bytes:
         await _validate_remote_media_url(source_url)
         last_exc: Optional[Exception] = None
@@ -5847,9 +6352,13 @@ async def get_openai_video_content(
                 else:
                     fresh_session = AsyncSession()
                     session = fresh_session
-                resp = await session.get(source_url, timeout=60, allow_redirects=True)
+                resp = await _request_validated_remote_media(
+                    session, source_url, method="GET", timeout=60
+                )
                 last_exc = None
                 break
+            except HTTPException:
+                raise
             except Exception as exc:
                 last_exc = exc
                 if attempt == 0:
@@ -5876,22 +6385,6 @@ async def get_openai_video_content(
         video_bytes = bytes(resp.content)
 
     total_size = len(video_bytes)
-    is_head = (
-        raw_request is not None
-        and str(getattr(raw_request, "method", "GET") or "GET").upper() == "HEAD"
-    )
-    range_header = ""
-    if raw_request is not None:
-        req_headers = getattr(raw_request, "headers", None)
-        if req_headers:
-            range_header = str(
-                req_headers.get("range") or req_headers.get("Range") or ""
-            ).strip()
-
-    base_headers = {
-        "Content-Disposition": f'inline; filename="{video_id}.mp4"',
-        "Accept-Ranges": "bytes",
-    }
 
     if range_header:
         parsed_range, is_valid = _parse_http_byte_range(range_header, total_size)
@@ -5937,21 +6430,48 @@ async def delete_openai_video(
 ):
     """Cancel (locally and best-effort upstream via CK0Pk) and delete a video job."""
     bg = _ACTIVE_VIDEO_JOBS.pop(video_id, None)
-    job_meta = _ACTIVE_VIDEO_JOB_META.pop(video_id, None)
+    initial_meta = _ACTIVE_VIDEO_JOB_META.get(video_id)
+    job_meta: Dict[str, Any] = dict(initial_meta) if isinstance(initial_meta, dict) else {}
     handler = _ensure_generation_handler()
     db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
     if db is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
     task = await db.get_task(video_id) if hasattr(db, "get_task") else None
     if task is None and bg is None:
+        _ACTIVE_VIDEO_JOB_META.pop(video_id, None)
         raise HTTPException(status_code=404, detail=f"Video job '{video_id}' not found")
 
-    # Best-effort upstream Flow cancellation via CK0Pk when job is still active
+    # Cancel and await the local background task FIRST so a racing completion
+    # cannot submit new operations or overwrite the cancelled/deleted DB state.
+    if bg is not None:
+        if not bg.done():
+            bg.cancel()
+        try:
+            await asyncio.wait_for(bg, timeout=10.0)
+        except asyncio.CancelledError:
+            current_task = asyncio.current_task()
+            if current_task is not None and current_task.cancelling() > 0:
+                raise
+        except (asyncio.TimeoutError, Exception):
+            pass
+
+    final_meta = _ACTIVE_VIDEO_JOB_META.pop(video_id, None)
+    if isinstance(final_meta, dict):
+        for k, v in final_meta.items():
+            if v is not None:
+                job_meta[k] = v
+
+    # Re-read task after bg stops in case _on_submitted recorded scene_id just before cancel
+    refreshed_task = await db.get_task(video_id) if hasattr(db, "get_task") else None
+    if refreshed_task is not None:
+        task = refreshed_task
+
+    # Best-effort upstream Flow cancellation via CK0Pk when job had active operation IDs
     upstream_cancelled = False
     op_ids: List[str] = []
     meta_token_id: Optional[int] = None
     meta_project_id: Optional[str] = None
-    if isinstance(job_meta, dict):
+    if job_meta:
         op_ids = [
             str(oid).strip()
             for oid in (job_meta.get("operation_ids") or [])
@@ -5960,13 +6480,19 @@ async def delete_openai_video(
         meta_token_id = job_meta.get("token_id")
         meta_project_id = job_meta.get("project_id")
     if (
-        not op_ids
-        and task is not None
-        and str(getattr(task, "status", "") or "").lower()
-        in {"queued", "in_progress", "processing"}
+        task is not None
         and str(getattr(task, "scene_id", "") or "").strip()
     ):
-        op_ids = [str(task.scene_id).strip()]
+        scene_op = str(task.scene_id).strip()
+        if scene_op and scene_op not in op_ids:
+            # Include scene_id if job was cancelled/in-progress/queued/processing
+            if bg is not None or str(getattr(task, "status", "") or "").lower() in {
+                "queued",
+                "in_progress",
+                "processing",
+                "failed",
+            }:
+                op_ids.append(scene_op)
     if meta_token_id is None and task is not None:
         meta_token_id = getattr(task, "token_id", None)
 
@@ -5998,8 +6524,13 @@ async def delete_openai_video(
                     f"[VIDEO DELETE] Upstream CK0Pk cancel failed for {video_id} (op={op_id}), continuing local cancel: {cancel_err}"
                 )
 
-    if bg is not None and not bg.done():
-        bg.cancel()
+    # Clean up any duplicate/orphaned internal operation rows in tasks
+    for op_id in op_ids:
+        if op_id and op_id != video_id and hasattr(db, "delete_task"):
+            try:
+                await db.delete_task(op_id)
+            except Exception:
+                pass
 
     deleted = await db.delete_task(video_id)
     if not deleted:
@@ -6347,16 +6878,40 @@ async def _build_flow_capabilities_snapshot() -> Dict[str, Any]:
                 }
             except Exception:
                 pass
-        cm = getattr(generation_handler, "concurrency_manager", None)
-        if cm is not None and hasattr(cm, "get_status"):
+        gq = _get_generation_queue()
+        if gq is not None:
+            if hasattr(gq, "get_status"):
+                try:
+                    status_obj = gq.get_status()
+                    if isinstance(status_obj, dict):
+                        queue_summary = dict(status_obj)
+                except Exception:
+                    pass
             try:
-                status_obj = cm.get_status()
-                if isinstance(status_obj, dict):
-                    queue_summary = status_obj
+                queue_summary["draining"] = (
+                    bool(gq.is_draining()) if hasattr(gq, "is_draining") else False
+                )
+            except Exception:
+                queue_summary.setdefault("draining", False)
+            try:
+                if hasattr(gq, "in_flight_total"):
+                    base_in_flight = int(gq.in_flight_total())
+                    video_lane = queue_summary.get("video")
+                    video_lane_in_flight = (
+                        int(video_lane.get("active") or 0)
+                        + int(video_lane.get("queued") or 0)
+                        if isinstance(video_lane, dict)
+                        else 0
+                    )
+                    active_vid_jobs = get_active_video_job_count()
+                    total_in_flight = base_in_flight + max(
+                        0, active_vid_jobs - video_lane_in_flight
+                    )
+                    queue_summary["in_flight_total"] = total_in_flight
+                    queue_summary["ready_for_restart"] = total_in_flight == 0
             except Exception:
                 pass
-        elif _check_generation_drain() is not None:
-            queue_summary["draining"] = True
+        queue_summary["active_video_jobs"] = get_active_video_job_count()
 
     catalog_sync_summary: Optional[Dict[str, Any]] = None
     try:
@@ -6520,9 +7075,47 @@ async def _dispatch_mcp_tool(
         return _mcp_tool_content(body, is_error=(resp.status_code != 200))
 
     if name == "generate_video":
+        drain_err = _check_generation_drain()
+        if drain_err is not None:
+            return _mcp_tool_content(
+                {
+                    "error": {
+                        "message": str(drain_err),
+                        "type": "service_unavailable",
+                        "code": "server_draining",
+                        "retry_after_seconds": drain_err.retry_after_seconds,
+                    }
+                },
+                is_error=True,
+            )
         prompt = str(arguments.get("prompt") or "").strip()
         if not prompt:
             return _mcp_tool_content("prompt is required", is_error=True)
+        raw_model = str(arguments.get("model") or "omni-1.2-flash").strip()
+        resolved_model = _resolve_openai_video_job_model(
+            raw_model,
+            size=arguments.get("size"),
+            seconds=arguments.get("seconds"),
+        )
+        deprecated_msg = _get_deprecated_model_error(
+            resolved_model
+        ) or _get_deprecated_model_error(raw_model)
+        if deprecated_msg:
+            return _mcp_tool_content(
+                {
+                    "error": {
+                        "message": deprecated_msg,
+                        "type": "invalid_request_error",
+                        "code": "model_deprecated",
+                    }
+                },
+                is_error=True,
+            )
+        model_cfg = MODEL_CONFIG.get(resolved_model)
+        if not model_cfg or model_cfg.get("type") != "video":
+            return _mcp_tool_content(
+                f"Unsupported video model: {raw_model}", is_error=True
+            )
         handler = _ensure_generation_handler()
         db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
         if db is None:
@@ -6537,12 +7130,6 @@ async def _dispatch_mcp_tool(
         )
         if owner_token_id is None:
             return _mcp_tool_content("No active Flow token available", is_error=True)
-        raw_model = str(arguments.get("model") or "omni-1.2-flash")
-        resolved_model = _resolve_openai_video_job_model(
-            raw_model,
-            size=arguments.get("size"),
-            seconds=arguments.get("seconds"),
-        )
         video_id = f"video_{uuid.uuid4().hex[:24]}"
         task = Task(
             task_id=video_id,

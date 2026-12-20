@@ -634,9 +634,10 @@ class _FlowClientBase(FlowFrontendMixin):
                 )
 
         request_body_for_log = raw_body if raw_body is not None else json_data
+        redacted_proxy_url = self._redact_proxy_url(proxy_url)
         if config.debug_enabled:
             if isinstance(fingerprint, dict):
-                proxy_for_log = proxy_url if proxy_url else "direct"
+                proxy_for_log = redacted_proxy_url if redacted_proxy_url else "direct"
                 debug_logger.log_info(
                     f"[FINGERPRINT] 使用打码浏览器指纹提交请求: UA={headers.get('User-Agent', '')[:120]}, proxy={proxy_for_log}"
                 )
@@ -645,7 +646,7 @@ class _FlowClientBase(FlowFrontendMixin):
                 url=url,
                 headers=headers,
                 body=request_body_for_log,
-                proxy=proxy_url,
+                proxy=redacted_proxy_url,
             )
 
         start_time = time.time()
@@ -725,7 +726,7 @@ class _FlowClientBase(FlowFrontendMixin):
                 return response.json()
 
         except Exception as e:
-            error_msg = str(e)
+            error_msg = self._redact_proxy_credentials_in_text(str(e))
             if "HTTP Error" not in error_msg and not any(
                 x in error_msg for x in ["PUBLIC_ERROR", "INVALID_ARGUMENT"]
             ):
@@ -750,11 +751,14 @@ class _FlowClientBase(FlowFrontendMixin):
                         request_timeout,
                     )
                 except Exception as fallback_error:
+                    safe_fallback_error = self._redact_proxy_credentials_in_text(
+                        str(fallback_error)
+                    )
                     debug_logger.log_error(
-                        f"[HTTP FALLBACK] urllib 回退也失败: {fallback_error}"
+                        f"[HTTP FALLBACK] urllib 回退也失败: {safe_fallback_error}"
                     )
                     raise Exception(
-                        f"Flow API request failed: curl={error_msg}; urllib={fallback_error}"
+                        f"Flow API request failed: curl={error_msg}; urllib={safe_fallback_error}"
                     )
 
             raise Exception(f"Flow API request failed: {error_msg}")
@@ -917,9 +921,10 @@ class _FlowClientBase(FlowFrontendMixin):
             if redact_sensitive_logs
             else (raw_body if raw_body is not None else json_data)
         )
+        redacted_proxy_url = self._redact_proxy_url(proxy_url)
         if config.debug_enabled:
             if isinstance(fingerprint, dict):
-                proxy_for_log = proxy_url if proxy_url else "direct"
+                proxy_for_log = redacted_proxy_url if redacted_proxy_url else "direct"
                 debug_logger.log_info(
                     f"[FINGERPRINT] 使用打码浏览器指纹提交文本请求: UA={headers.get('User-Agent', '')[:120]}, proxy={proxy_for_log}"
                 )
@@ -928,7 +933,7 @@ class _FlowClientBase(FlowFrontendMixin):
                 url=url,
                 headers={} if redact_sensitive_logs else headers,
                 body=request_body_for_log,
-                proxy=proxy_url,
+                proxy=redacted_proxy_url,
             )
 
         start_time = time.time()
@@ -1019,7 +1024,7 @@ class _FlowClientBase(FlowFrontendMixin):
                 return response_text
 
         except Exception as e:
-            error_msg = str(e)
+            error_msg = self._redact_proxy_credentials_in_text(str(e))
             if "HTTP Error" not in error_msg and not any(
                 x in error_msg for x in ["PUBLIC_ERROR", "INVALID_ARGUMENT"]
             ):
@@ -4612,6 +4617,108 @@ class _FlowClientBase(FlowFrontendMixin):
 
     # ========== 辅助方法 ==========
 
+    @staticmethod
+    def _redact_proxy_url(proxy_url: Optional[str]) -> Optional[str]:
+        """Redact embedded user:pass credentials from a proxy URL before logging."""
+        if not proxy_url:
+            return proxy_url
+        raw = str(proxy_url).strip()
+        if not raw:
+            return raw
+        try:
+            parsed = urlparse(raw)
+            if parsed.username is not None or parsed.password is not None:
+                host = parsed.hostname or ""
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                port = f":{parsed.port}" if parsed.port is not None else ""
+                netloc = f"***:***@{host}{port}"
+                return parsed._replace(netloc=netloc).geturl()
+        except Exception:
+            pass
+        return re.sub(
+            r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s]+)@",
+            r"\1***:***@",
+            raw,
+        )
+
+    @staticmethod
+    def _redact_proxy_credentials_in_text(text: str) -> str:
+        """Redact any embedded scheme://user:pass@host credentials in free-form error text."""
+        if not text or "://" not in text or "@" not in text:
+            return text
+        return re.sub(
+            r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s]+)@",
+            r"\1***:***@",
+            text,
+        )
+
+    @staticmethod
+    def _is_non_retryable_generation_error(error_lower: str) -> bool:
+        """Return True for terminal quota, throttle, policy, or bare 403/429 errors."""
+        if not error_lower:
+            return False
+        non_retryable_markers = (
+            "model_access_denied",
+            "public_error_user_quota_reached",
+            "public_error_per_model_daily_quota_reached",
+            "public_error_per_model_daily_quota_reached_upgradeable",
+            "public_error_daily_quota_reached",
+            "per_model_daily_quota",
+            "daily_quota_reached",
+            "public_error_user_requests_throttled",
+            "user_requests_throttled",
+            "public_error_concurrent_limit_reached",
+            "concurrent_limit_reached",
+            "public_error_unsafe_generation",
+            "unsafe_generation",
+            "public_error_prominent_people",
+            "prominent_people",
+            "public_error_minor",
+            "minor_filter",
+            "public_error_audio_filtered",
+            "public_error_media_filtered",
+            "rai_media_filtered",
+            "public_error_sexual",
+            "public_error_violence",
+            "public_error_hate",
+            "public_error_harassment",
+            "public_error_dangerous",
+            "invalid_argument",
+            "too many requests",
+            "too_many_requests",
+        )
+        if any(marker in error_lower for marker in non_retryable_markers):
+            return True
+        if re.search(r"(?:^|[^a-z])minor(?:$|[^a-z])", error_lower):
+            return True
+        if re.search(r"\b429\b", error_lower):
+            return True
+        if (
+            re.search(r"\b403\b", error_lower)
+            and "recaptcha" not in error_lower
+            and "public_error_unusual_activity" not in error_lower
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _is_captcha_or_waf_error(error_lower: str) -> bool:
+        """Return True if the error indicates a captcha solve or WAF/risk challenge."""
+        if not error_lower or "browser captcha queue wait timeout" in error_lower:
+            return False
+        return any(
+            marker in error_lower
+            for marker in (
+                "recaptcha",
+                "captcha",
+                "public_error_unusual_activity",
+                "unusual_activity",
+                "too_much_traffic",
+                "error_no_slot_available",
+            )
+        )
+
     async def _handle_retryable_generation_error(
         self,
         error: Exception,
@@ -4624,6 +4731,7 @@ class _FlowClientBase(FlowFrontendMixin):
     ) -> bool:
         """统一处理生成链路的重试判定与打码自愈通知。"""
         error_str = str(error)
+        error_lower = error_str.lower()
         retry_reason = self._get_retry_reason(error_str)
         retry_delay = self._get_retry_delay_seconds(error_str, retry_attempt)
 
@@ -4631,11 +4739,15 @@ class _FlowClientBase(FlowFrontendMixin):
             max_retries, error_str
         )
         is_terminal_attempt = retry_attempt >= effective_max_retries - 1
-        should_notify_browser = (
+        is_captcha_or_waf = self._is_captcha_or_waf_error(error_lower)
+        is_non_captcha_terminal = not is_captcha_or_waf and (
+            self._is_non_retryable_generation_error(error_lower) or not retry_reason
+        )
+        should_notify_browser = not is_non_captcha_terminal and (
             not defer_browser_error_notification
             or not retry_reason
             or is_terminal_attempt
-            or (config.captcha_method == "browser" and "recaptcha" in error_str.lower())
+            or (config.captcha_method == "browser" and "recaptcha" in error_lower)
         )
 
         if should_notify_browser:
@@ -4765,34 +4877,35 @@ class _FlowClientBase(FlowFrontendMixin):
             return "打码服务资源阻塞"
         if "error_no_slot_available" in error_lower:
             return "打码服务资源不足"
-        if "model_access_denied" in error_lower:
-            # 账号无对应模型权限，重试不会改变结果
+        if self._is_non_retryable_generation_error(error_lower):
+            # 额度耗尽/软限流/内容政策拒绝/裸 403/429 不应在同号重试，交给上层处理或换号
             return None
-        if "public_error_user_quota_reached" in error_lower:
-            # 账号额度不足，同号重试只会白白消耗打码；交给上层换号
-            return None
-        if "403" in error_lower:
-            return "403错误"
-        if "429" in error_lower or "too many requests" in error_lower:
-            return "429限流"
         if self._is_retryable_network_error(error_str):
             return "网络/TLS错误"
         if "recaptcha evaluation failed" in error_lower:
             return "reCAPTCHA 验证失败"
         if "recaptcha" in error_lower:
             return "reCAPTCHA 错误"
+        if "public_error_unusual_activity" in error_lower:
+            return "风控/异常活动"
         if any(
             keyword in error_lower
-            for keyword in [
-            "http error 500",
-            "public_error",
-            "internal error",
-            "reason=internal",
-            "reason: internal",
+            for keyword in (
+                "http error 500",
+                "http error 502",
+                "http error 503",
+                "http error 504",
+                "public_error_internal",
+                "public_error_unknown",
+                "public_error_service_unavailable",
+                "public_error_backend_error",
+                "internal error",
+                "reason=internal",
+                "reason: internal",
                 '"reason":"internal"',
-            "server error",
-            "upstream error",
-            ]
+                "server error",
+                "upstream error",
+            )
         ):
             return "500/内部错误"
         return None

@@ -82,6 +82,7 @@ class _QueueWaiter:
     future: asyncio.Future
     request_id: Optional[str]
     enqueued_at: float
+    model: Optional[str] = None
     granted: bool = False
 
 
@@ -93,6 +94,8 @@ class _LaneState:
     wait_timeout_seconds: float
     effective_concurrency: Optional[int] = None
     active: int = 0
+    active_by_model: Dict[str, int] = field(default_factory=dict)
+    model_caps: Dict[str, int] = field(default_factory=dict)
     waiters: Deque[_QueueWaiter] = field(default_factory=deque)
     total_admitted: int = 0
     total_completed: int = 0
@@ -108,6 +111,41 @@ class _LaneState:
         if self.effective_concurrency is None:
             return self.max_concurrency
         return max(1, min(self.max_concurrency, int(self.effective_concurrency)))
+
+    def model_limit(self, model: Optional[str]) -> int:
+        lane_lim = self.current_limit()
+        if lane_lim <= 0:
+            return 0
+        if not model:
+            return lane_lim
+        cap = self.model_caps.get(model)
+        if cap is None:
+            return lane_lim
+        return max(1, min(lane_lim, int(cap)))
+
+    def can_admit_model(self, model: Optional[str]) -> bool:
+        lane_lim = self.current_limit()
+        if lane_lim <= 0 or self.active >= lane_lim:
+            return False
+        if model:
+            m_lim = self.model_limit(model)
+            if self.active_by_model.get(model, 0) >= m_lim:
+                return False
+        return True
+
+    def increment_active(self, model: Optional[str]) -> None:
+        self.active += 1
+        if model:
+            self.active_by_model[model] = self.active_by_model.get(model, 0) + 1
+
+    def decrement_active(self, model: Optional[str]) -> None:
+        self.active = max(0, self.active - 1)
+        if model:
+            remaining = self.active_by_model.get(model, 0) - 1
+            if remaining > 0:
+                self.active_by_model[model] = remaining
+            else:
+                self.active_by_model.pop(model, None)
 
     def to_status(self) -> Dict[str, Any]:
         avg_wait = (
@@ -150,6 +188,7 @@ class GenerationQueueTicket:
         waiter: Optional[_QueueWaiter],
         admitted_immediately: bool,
         passthrough: bool = False,
+        model: Optional[str] = None,
     ):
         self._manager = manager
         self._state = state
@@ -158,6 +197,7 @@ class GenerationQueueTicket:
         self.active_at_enqueue = active_at_enqueue
         self.max_concurrency = state.max_concurrency
         self._waiter = waiter
+        self._model = model
         self._admitted = admitted_immediately
         self._passthrough = passthrough
         self._released = False
@@ -236,7 +276,7 @@ class GenerationQueueTicket:
             if waiter.granted:
                 # Slot was already transferred to us right as timeout/cancel fired;
                 # hand it immediately to the next waiter or release active count.
-                self._manager._handoff_or_decrement(state)
+                self._manager._handoff_or_decrement(state, model=self._model)
             elif not waiter.future.done():
                 waiter.future.cancel()
         if is_timeout:
@@ -259,9 +299,9 @@ class GenerationQueueTicket:
         state = self._state
         state.total_completed += 1
         if self._passthrough:
-            state.active = max(0, state.active - 1)
+            state.decrement_active(self._model)
         else:
-            self._manager._handoff_or_decrement(state)
+            self._manager._handoff_or_decrement(state, model=self._model)
 
 
 class GenerationQueueManager:
@@ -467,20 +507,30 @@ class GenerationQueueManager:
         return self._lanes[self._normalize_lane(lane)]
 
     def _wake_waiters(self, state: _LaneState) -> int:
-        """Promote queued FIFO waiters while active count is below the current limit."""
+        """Promote queued FIFO waiters while active count and per-model caps allow."""
         limit = state.current_limit()
+        if limit <= 0 or not state.waiters:
+            return 0
         woken = 0
-        while limit > 0 and state.active < limit and state.waiters:
+        remaining: Deque[_QueueWaiter] = deque()
+        while state.waiters:
             next_waiter = state.waiters.popleft()
-            if not next_waiter.future.done():
-                state.active += 1
+            if next_waiter.future.done():
+                continue
+            if state.can_admit_model(next_waiter.model):
+                state.increment_active(next_waiter.model)
                 next_waiter.granted = True
                 next_waiter.future.set_result(None)
                 woken += 1
+            else:
+                remaining.append(next_waiter)
+        state.waiters = remaining
         return woken
 
-    def _handoff_or_decrement(self, state: _LaneState) -> None:
-        state.active = max(0, state.active - 1)
+    def _handoff_or_decrement(
+        self, state: _LaneState, model: Optional[str] = None
+    ) -> None:
+        state.decrement_active(model)
         # If effective concurrency shrank below active count, active >= limit so
         # _wake_waiters() naturally drains down; if it grew, all newly available
         # slots are filled immediately in FIFO order.
@@ -502,10 +552,24 @@ class GenerationQueueManager:
         return cancelled
 
     def set_effective_concurrency(
-        self, lane: str, effective_concurrency: Optional[int]
+        self,
+        lane: str,
+        effective_concurrency: Optional[int],
+        *,
+        model: Optional[str] = None,
     ) -> int:
-        """Update dynamic effective concurrency cap for a lane and wake waiters if raised."""
+        """Update dynamic effective concurrency cap for a lane (or model) and wake waiters if raised."""
         state = self._get_lane(lane)
+        normalized_model = str(model or "").strip() or None
+        if normalized_model is not None:
+            if effective_concurrency is None or state.max_concurrency <= 0:
+                state.model_caps.pop(normalized_model, None)
+            else:
+                state.model_caps[normalized_model] = max(
+                    1, min(state.max_concurrency, int(effective_concurrency))
+                )
+            self._wake_waiters(state)
+            return state.model_limit(normalized_model)
         if effective_concurrency is None or state.max_concurrency <= 0:
             state.effective_concurrency = None
         else:
@@ -521,9 +585,12 @@ class GenerationQueueManager:
         *,
         request_id: Optional[str] = None,
         effective_concurrency: Optional[int] = None,
+        model: Optional[str] = None,
+        model_concurrency: Optional[int] = None,
     ) -> GenerationQueueTicket:
         """Synchronously admit immediately or enqueue a FIFO waiter ticket."""
         state = self._get_lane(lane)
+        normalized_model = str(model or "").strip() or None
 
         if self.is_draining():
             state.total_rejected += 1
@@ -535,7 +602,7 @@ class GenerationQueueManager:
 
         # Concurrency 0 disables queueing for this lane (unlimited passthrough).
         if state.max_concurrency <= 0:
-            state.active += 1
+            state.increment_active(normalized_model)
             state.total_admitted += 1
             return GenerationQueueTicket(
                 self,
@@ -545,22 +612,55 @@ class GenerationQueueManager:
                 waiter=None,
                 admitted_immediately=True,
                 passthrough=True,
+                model=normalized_model,
             )
 
-        if effective_concurrency is not None:
+        # Never reset an existing cap to unlimited when effective_concurrency is None;
+        # callers must use set_effective_concurrency(lane, None) to explicitly reset.
+        # When a model is provided without model_concurrency, apply effective_concurrency
+        # to that model's cap so narrow/wide models never clobber each other's caps.
+        if normalized_model is not None:
+            if model_concurrency is not None:
+                if effective_concurrency is not None:
+                    state.effective_concurrency = max(
+                        1, min(state.max_concurrency, int(effective_concurrency))
+                    )
+                state.model_caps[normalized_model] = max(
+                    1, min(state.max_concurrency, int(model_concurrency))
+                )
+            elif effective_concurrency is not None:
+                state.model_caps[normalized_model] = max(
+                    1, min(state.max_concurrency, int(effective_concurrency))
+                )
+            if len(state.model_caps) > 256:
+                queued_models = {w.model for w in state.waiters if w.model}
+                for stale_model in list(state.model_caps):
+                    if (
+                        stale_model != normalized_model
+                        and stale_model not in state.active_by_model
+                        and stale_model not in queued_models
+                    ):
+                        state.model_caps.pop(stale_model, None)
+        elif effective_concurrency is not None:
             state.effective_concurrency = max(
                 1, min(state.max_concurrency, int(effective_concurrency))
             )
-        else:
-            state.effective_concurrency = None
-        # Wake already-queued FIFO waiters whenever effective concurrency grows
-        # (or resets back to max_concurrency) before deciding admission for this call.
-        self._wake_waiters(state)
-        limit = state.current_limit()
 
-        # Fast path: capacity available and no waiters ahead of us.
-        if state.active < limit and not state.waiters:
-            state.active += 1
+        # Wake already-queued FIFO waiters whenever capacity grew before deciding
+        # admission for this call.
+        self._wake_waiters(state)
+        limit = state.model_limit(normalized_model)
+
+        # Fast path: capacity available and no waiters of the same model (or untagged) ahead.
+        if normalized_model is None:
+            has_waiter_ahead = bool(state.waiters)
+        else:
+            has_waiter_ahead = any(
+                w.model is None or w.model == normalized_model
+                for w in state.waiters
+            )
+        if state.can_admit_model(normalized_model) and not has_waiter_ahead:
+            state.increment_active(normalized_model)
             state.total_admitted += 1
             return GenerationQueueTicket(
                 self,
@@ -569,6 +669,7 @@ class GenerationQueueManager:
                 active_at_enqueue=state.active,
                 waiter=None,
                 admitted_immediately=True,
+                model=normalized_model,
             )
 
         # Enforce max waiting depth.
@@ -585,6 +686,7 @@ class GenerationQueueManager:
             future=loop.create_future(),
             request_id=request_id,
             enqueued_at=time.monotonic(),
+            model=normalized_model,
         )
         state.waiters.append(waiter)
         position = len(state.waiters)
@@ -595,6 +697,7 @@ class GenerationQueueManager:
             active_at_enqueue=state.active,
             waiter=waiter,
             admitted_immediately=False,
+            model=normalized_model,
         )
 
     @asynccontextmanager
@@ -605,12 +708,16 @@ class GenerationQueueManager:
         request_id: Optional[str] = None,
         on_queued: Optional[Callable[[int, int, int], Any]] = None,
         effective_concurrency: Optional[int] = None,
+        model: Optional[str] = None,
+        model_concurrency: Optional[int] = None,
     ) -> AsyncIterator[GenerationQueueLease]:
         """Acquire a FIFO slot in the requested lane."""
         ticket = self.reserve(
             lane,
             request_id=request_id,
             effective_concurrency=effective_concurrency,
+            model=model,
+            model_concurrency=model_concurrency,
         )
         try:
             if ticket.initial_position > 0 and on_queued is not None:

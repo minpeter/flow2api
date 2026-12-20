@@ -2,11 +2,27 @@
 
 import json
 import logging
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, Optional
 from .config import config
+
+_PROXY_CREDENTIAL_RE = re.compile(
+    r"((?:https?|socks4a?|socks5h?)://)([^/\s]+)@",
+    re.IGNORECASE,
+)
+
+
+def redact_proxy_url(text: Optional[str]) -> str:
+    """Mask embedded user:pass credentials in proxy/HTTP URLs."""
+    if text is None:
+        return ""
+    raw = str(text)
+    if "://" not in raw or "@" not in raw:
+        return raw
+    return _PROXY_CREDENTIAL_RE.sub(r"\1***@", raw)
 
 
 class DebugLogger:
@@ -106,7 +122,7 @@ class DebugLogger:
 
             # Basic info
             self.logger.info(f"Method: {method}")
-            self.logger.info(f"URL: {url}")
+            self.logger.info(f"URL: {redact_proxy_url(url)}")
 
             # Headers
             self.logger.info("\n📋 Headers:")
@@ -161,7 +177,7 @@ class DebugLogger:
 
             # Proxy
             if proxy:
-                self.logger.info(f"\n🌐 Proxy: {proxy}")
+                self.logger.info(f"\n🌐 Proxy: {redact_proxy_url(proxy)}")
 
             self._write_separator()
             self.logger.info("")  # Empty line
@@ -248,7 +264,7 @@ class DebugLogger:
             if status_code:
                 self.logger.info(f"Status Code: {status_code}")
 
-            self.logger.info(f"Error Message: {error_message}")
+            self.logger.info(f"Error Message: {redact_proxy_url(error_message)}")
 
             if response_text:
                 self.logger.info("\n📦 Error Response:")
@@ -275,7 +291,7 @@ class DebugLogger:
         if not config.debug_enabled:
             return
         try:
-            self.logger.info(f"ℹ️  [{self._format_timestamp()}] {message}")
+            self.logger.info(f"ℹ️  [{self._format_timestamp()}] {redact_proxy_url(message)}")
         except Exception as e:
             self.logger.error(f"Error logging info: {e}")
 
@@ -284,27 +300,28 @@ class DebugLogger:
         if not config.debug_enabled:
             return
         try:
-            self.logger.warning(f"⚠️  [{self._format_timestamp()}] {message}")
+            self.logger.warning(f"⚠️  [{self._format_timestamp()}] {redact_proxy_url(message)}")
         except Exception as e:
             self.logger.error(f"Error logging warning: {e}")
 
     def log_ops(self, message: str, *, level: str = "warning"):
         """Always emit critical operational/auth events to stderr (journald) and delegate to debug_logger."""
         normalized_level = str(level or "warning").strip().upper()
+        safe_message = redact_proxy_url(message)
         try:
             print(
-                f"[{normalized_level}] [{self._format_timestamp()}] {message}",
+                f"[{normalized_level}] [{self._format_timestamp()}] {safe_message}",
                 file=sys.stderr,
                 flush=True,
             )
         except Exception:
             pass
         if normalized_level == "ERROR":
-            self.log_error(message)
+            self.log_error(safe_message)
         elif normalized_level == "INFO":
-            self.log_info(message)
+            self.log_info(safe_message)
         else:
-            self.log_warning(message)
+            self.log_warning(safe_message)
 
 
 # Global debug logger instance

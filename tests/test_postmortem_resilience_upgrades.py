@@ -207,9 +207,10 @@ class TestDynamicQueueAndUploadDedupAndLRU(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(qm.get_status()["image"]["active"], 2)
         self.assertEqual(qm.get_status()["image"]["queued"], 2)
 
-        # Resetting effective_concurrency=None wakes both t3 and t4 and admits t5.
+        # Explicitly clearing effective_concurrency wakes both t3 and t4 and admits t5.
         w4 = asyncio.create_task(t4.wait())
-        t5 = qm.reserve("image", request_id="r5", effective_concurrency=None)
+        qm.set_effective_concurrency("image", None)
+        t5 = qm.reserve("image", request_id="r5")
         self.assertEqual(t5.initial_position, 0)
         await asyncio.wait_for(w3, timeout=1.0)
         await asyncio.wait_for(w4, timeout=1.0)

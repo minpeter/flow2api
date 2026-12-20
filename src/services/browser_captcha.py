@@ -1194,6 +1194,84 @@ class TokenBrowser:
         except Exception:
             return False
 
+    def _read_proc_cmdline(self, pid: int) -> str:
+        cmdline_path = f"/proc/{pid}/cmdline"
+        if not os.path.exists(cmdline_path):
+            return ""
+        try:
+            with open(cmdline_path, "rb") as handle:
+                return (
+                    handle.read()
+                    .decode("utf-8", errors="ignore")
+                    .replace("\x00", " ")
+                )
+        except Exception:
+            return ""
+
+    def _list_descendant_pids(self, root_pid: int) -> list[int]:
+        """Return all descendant PIDs of root_pid on Linux in bottom-up order."""
+        if sys.platform.startswith("win") or not root_pid or root_pid <= 0:
+            return []
+        if not os.path.isdir("/proc"):
+            return []
+        children_by_ppid: dict[int, list[int]] = {}
+        try:
+            entries = os.listdir("/proc")
+        except Exception:
+            return []
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            try:
+                with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as handle:
+                    raw = handle.read()
+                rparen = raw.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = raw[rparen + 2 :].split()
+                if len(fields) < 2:
+                    continue
+                ppid = int(fields[1])
+                children_by_ppid.setdefault(ppid, []).append(pid)
+            except Exception:
+                continue
+        own_pid = os.getpid()
+        visited: set[int] = {root_pid}
+        order: list[int] = []
+
+        def _dfs(current: int):
+            for child in children_by_ppid.get(current, ()):
+                if child in visited or child == own_pid:
+                    continue
+                visited.add(child)
+                _dfs(child)
+                order.append(child)
+
+        _dfs(root_pid)
+        return order
+
+    def _find_slot_marker_pids(self) -> list[int]:
+        """Find live Linux PIDs whose /proc/<pid>/cmdline contains this slot's marker."""
+        if sys.platform.startswith("win") or not os.path.isdir("/proc"):
+            return []
+        marker = self._get_slot_marker()
+        own_pid = os.getpid()
+        matched: list[int] = []
+        try:
+            entries = os.listdir("/proc")
+        except Exception:
+            return []
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == own_pid:
+                continue
+            if marker in self._read_proc_cmdline(pid):
+                matched.append(pid)
+        return matched
+
     def _pid_matches_slot(self, pid: Optional[int]) -> bool:
         if not pid:
             return False
@@ -1212,17 +1290,13 @@ class TokenBrowser:
                     timeout=15,
                 )
                 command_line = (result.stdout or "").strip()
-            else:
-                cmdline_path = f"/proc/{pid}/cmdline"
-                if not os.path.exists(cmdline_path):
-                    return False
-                with open(cmdline_path, "rb") as handle:
-                    command_line = (
-                        handle.read()
-                        .decode("utf-8", errors="ignore")
-                        .replace("\x00", " ")
-                    )
-            return marker in command_line
+                return marker in command_line
+            if marker in self._read_proc_cmdline(pid):
+                return True
+            for child_pid in self._list_descendant_pids(pid):
+                if marker in self._read_proc_cmdline(child_pid):
+                    return True
+            return False
         except Exception:
             return False
 
@@ -1253,7 +1327,33 @@ class TokenBrowser:
                     timeout=15,
                 )
             else:
-                os.kill(pid, signal.SIGKILL)
+                own_pid = os.getpid()
+                own_pgrp = os.getpgrp()
+                descendants = self._list_descendant_pids(pid)
+                # Kill children/renderers bottom-up before killing the driver/parent
+                for child_pid in descendants:
+                    if child_pid == own_pid:
+                        continue
+                    try:
+                        os.kill(child_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except Exception:
+                        pass
+                # Also kill the process group if pid is its own group leader (never our own pgrp)
+                try:
+                    pgid = os.getpgid(pid)
+                    if pgid == pid and pgid != own_pgrp:
+                        os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    pass
+                if pid != own_pid:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
         except Exception as e:
             debug_logger.log_warning(
                 f"[BrowserCaptcha] Token-{self.token_id} failed to kill PID={pid}: {e}"
@@ -1261,20 +1361,26 @@ class TokenBrowser:
 
     async def _cleanup_stale_slot_process(self):
         stale_pid = self._read_pid_file()
-        if not stale_pid:
-            return
-        if not self._is_pid_running(stale_pid):
-            self._write_pid_file(None)
-            return
-        if not self._pid_matches_slot(stale_pid):
-            debug_logger.log_warning(
-                f"[BrowserCaptcha] Token-{self.token_id} PID file points to a process that does not belong to this slot; ignoring PID={stale_pid}"
-            )
-            self._write_pid_file(None)
-            return
-        self._kill_pid(stale_pid, reason="stale_slot_process")
-        await self._wait_pid_exit(stale_pid, timeout_seconds=3)
-        self._write_pid_file(None)
+        killed_pids: set[int] = set()
+        if stale_pid:
+            if not self._is_pid_running(stale_pid):
+                self._write_pid_file(None)
+            elif not self._pid_matches_slot(stale_pid):
+                debug_logger.log_warning(
+                    f"[BrowserCaptcha] Token-{self.token_id} PID file points to a process that does not belong to this slot; ignoring PID={stale_pid}"
+                )
+                self._write_pid_file(None)
+            else:
+                self._kill_pid(stale_pid, reason="stale_slot_process")
+                killed_pids.add(stale_pid)
+                await self._wait_pid_exit(stale_pid, timeout_seconds=3)
+                self._write_pid_file(None)
+        if not sys.platform.startswith("win"):
+            for orphan_pid in self._find_slot_marker_pids():
+                if orphan_pid in killed_pids or not self._is_pid_running(orphan_pid):
+                    continue
+                self._kill_pid(orphan_pid, reason="stale_slot_orphan_chromium")
+                await self._wait_pid_exit(orphan_pid, timeout_seconds=2)
 
     def _extract_browser_pid(self, browser) -> Optional[int]:
         candidates = [
@@ -1708,20 +1814,23 @@ class TokenBrowser:
 
         if manage_slot_pid:
             await self._cleanup_stale_slot_process()
-        playwright = await async_playwright().start()
-        browser_executable_path = (
-            os.environ.get("BROWSER_EXECUTABLE_PATH", "").strip() or None
-        )
-        proxy_option, raw_proxy_url, _ = await self._resolve_proxy_runtime_config(
-            token_proxy_url=token_proxy_url
-        )
-
-        # 先只记录代理，真实 UA/UA-CH 交给浏览器自己暴露，避免 user-agent 与 sec-ch-ua 版本错位。
-        self._last_fingerprint = {
-            "proxy_url": raw_proxy_url if raw_proxy_url else None,
-        }
-
+        playwright = None
+        browser = None
+        context = None
         try:
+            playwright = await async_playwright().start()
+            browser_executable_path = (
+                os.environ.get("BROWSER_EXECUTABLE_PATH", "").strip() or None
+            )
+            proxy_option, raw_proxy_url, _ = await self._resolve_proxy_runtime_config(
+                token_proxy_url=token_proxy_url
+            )
+
+            # 先只记录代理，真实 UA/UA-CH 交给浏览器自己暴露，避免 user-agent 与 sec-ch-ua 版本错位。
+            self._last_fingerprint = {
+                "proxy_url": raw_proxy_url if raw_proxy_url else None,
+            }
+
             browser_args = [
                 "--disable-blink-features=AutomationControlled",
                 "--disable-quic",
@@ -1743,6 +1852,7 @@ class TokenBrowser:
                 "--disable-translate",
                 "--disable-default-apps",
                 "--no-default-browser-check",
+                self._get_slot_marker(),
             ]
 
             if launch_in_background:
@@ -1752,7 +1862,6 @@ class TokenBrowser:
                         "--disable-background-timer-throttling",
                         "--disable-renderer-backgrounding",
                         "--disable-backgrounding-occluded-windows",
-                        f"--flow2api-browser-slot={self.token_id}",
                     ]
                 )
                 if sys.platform.startswith("win"):
@@ -1789,17 +1898,29 @@ class TokenBrowser:
                 f"[BrowserCaptcha] Token-{self.token_id} shared browser started (proxy={'yes' if raw_proxy_url else 'no'})"
             )
             return playwright, browser, context
-        except Exception as e:
-            debug_logger.log_error(
-                f"[BrowserCaptcha] Token-{self.token_id} browser launch failed: {type(e).__name__}: {str(e)[:200]}"
-            )
+        except BaseException as e:
+            if isinstance(e, Exception):
+                debug_logger.log_error(
+                    f"[BrowserCaptcha] Token-{self.token_id} browser launch failed: {type(e).__name__}: {str(e)[:200]}"
+                )
+            else:
+                debug_logger.log_warning(
+                    f"[BrowserCaptcha] Token-{self.token_id} browser launch interrupted: {type(e).__name__}"
+                )
+            browser_pid = self._extract_browser_pid(browser) if browser is not None else None
             try:
-                if playwright:
-                    await playwright.stop()
-            except Exception:
-                pass
-            if manage_slot_pid:
-                self._write_pid_file(None)
+                await self._close_browser(
+                    playwright,
+                    browser,
+                    context,
+                    browser_pid=browser_pid,
+                    clear_slot_pid=manage_slot_pid,
+                )
+            except BaseException:
+                if browser_pid:
+                    self._kill_pid(browser_pid, reason="create_browser_cleanup_interrupted")
+                if manage_slot_pid:
+                    self._write_pid_file(None)
             raise
 
     async def _install_rotate_cookies_guard(self, context) -> None:
@@ -1970,8 +2091,16 @@ class TokenBrowser:
             playwright, browser, context = await self._create_browser(
                 token_proxy_url=token_proxy_url
             )
-            binding_ok = await self._ensure_shared_token_binding(context, token_id)
-            if not binding_ok:
+            try:
+                binding_ok = await self._ensure_shared_token_binding(context, token_id)
+                if not binding_ok:
+                    raise RuntimeError("failed to bind token session context")
+                self._shared_playwright = playwright
+                self._shared_browser = browser
+                self._shared_context = context
+                self._shared_browser_pid = self._extract_browser_pid(browser)
+                await self._ensure_shared_keepalive_page()
+            except BaseException:
                 await self._close_browser(
                     playwright,
                     browser,
@@ -1979,11 +2108,7 @@ class TokenBrowser:
                     browser_pid=self._extract_browser_pid(browser),
                     clear_slot_pid=True,
                 )
-                raise RuntimeError("failed to bind token session context")
-            self._shared_playwright = playwright
-            self._shared_browser = browser
-            self._shared_context = context
-            await self._ensure_shared_keepalive_page()
+                raise
             self._shared_proxy_url = (self._last_fingerprint or {}).get("proxy_url")
             self._shared_launch_count += 1
             self._shared_reuse_count = 0
@@ -2203,28 +2328,41 @@ class TokenBrowser:
             self._shared_proxy_url = None
             self._shared_bound_token_id = None
             self._shared_bound_cookie_signature = None
+        cancelled = False
         try:
-            if context:
-                await asyncio.wait_for(context.close(), timeout=10)
-        except Exception:
-            pass
-        try:
-            if browser:
-                await asyncio.wait_for(browser.close(), timeout=10)
-        except Exception:
-            pass
-        try:
-            if playwright:
-                await asyncio.wait_for(playwright.stop(), timeout=10)
-        except Exception:
-            pass
-        if effective_pid and not await self._wait_pid_exit(
-            effective_pid, timeout_seconds=4
-        ):
-            self._kill_pid(effective_pid, reason="close_timeout_or_orphan")
-            await self._wait_pid_exit(effective_pid, timeout_seconds=2)
-        if clear_slot_pid:
-            self._write_pid_file(None)
+            try:
+                if context:
+                    await asyncio.wait_for(context.close(), timeout=10)
+            except Exception:
+                pass
+            try:
+                if browser:
+                    await asyncio.wait_for(browser.close(), timeout=10)
+            except Exception:
+                pass
+            try:
+                if playwright:
+                    await asyncio.wait_for(playwright.stop(), timeout=10)
+            except Exception:
+                pass
+            if effective_pid and not await self._wait_pid_exit(
+                effective_pid, timeout_seconds=4
+            ):
+                self._kill_pid(effective_pid, reason="close_timeout_or_orphan")
+                await self._wait_pid_exit(effective_pid, timeout_seconds=2)
+        except BaseException:
+            cancelled = True
+            raise
+        finally:
+            if cancelled:
+                if effective_pid and self._is_pid_running(effective_pid):
+                    self._kill_pid(effective_pid, reason="close_cancelled")
+                if clear_slot_pid and not sys.platform.startswith("win"):
+                    for orphan_pid in self._find_slot_marker_pids():
+                        if orphan_pid != effective_pid and self._is_pid_running(orphan_pid):
+                            self._kill_pid(orphan_pid, reason="close_cancelled_orphan")
+            if clear_slot_pid:
+                self._write_pid_file(None)
 
     async def _wait_and_close_after_request(
         self,
@@ -4435,31 +4573,50 @@ class BrowserCaptchaService:
         wait_timeout=None,
     ):
         request = None
+        already_submitting = False
+        stale_candidate_ref = None
         async with self._slot_condition:
             candidate = self._requests.get(browser_ref)
-            if (
-                candidate
-                and candidate.token_id == token_id
-                and not candidate.owner.done()
-            ):
-                state = self._slot_recovery.get(candidate.slot_id)
-                if (
-                    candidate.generation
-                    == getattr(candidate.browser, "_runtime_generation", 0)
-                    and not candidate.failed
-                    and (not state or state.phase in {"ready", "probe"})
-                    and not self._slot_reservations.get(candidate.slot_id, 0)
-                ):
-                    request = candidate
-                    request.hold = False
-                    request.http_in_flight = False
-                    request.borrower = asyncio.current_task()
-                    self._reserve_slot_locked(request.slot_id, token_id=request.token_id)
-        if not request:
             if candidate and candidate.token_id == token_id:
-                if self._slot_reservations.get(candidate.slot_id, 0):
-                    raise RuntimeError("Browser captcha request is already submitting")
-                await self._finish_request(candidate.ref, success=False)
+                if candidate.borrower is not None:
+                    already_submitting = True
+                elif not candidate.owner.done():
+                    state = self._slot_recovery.get(candidate.slot_id)
+                    other_active_on_slot = any(
+                        r is not candidate
+                        and r.slot_id == candidate.slot_id
+                        and not r.http_in_flight
+                        for r in self._requests.values()
+                    )
+                    browser_busy = bool(
+                        candidate.browser
+                        and getattr(candidate.browser, "is_busy", lambda: False)()
+                    )
+                    if (
+                        candidate.generation
+                        == getattr(candidate.browser, "_runtime_generation", 0)
+                        and not candidate.failed
+                        and (not state or state.phase in {"ready", "probe"})
+                        and not self._slot_reservations.get(candidate.slot_id, 0)
+                        and not other_active_on_slot
+                        and not browser_busy
+                    ):
+                        request = candidate
+                        request.hold = False
+                        request.http_in_flight = False
+                        request.borrower = asyncio.current_task()
+                        self._reserve_slot_locked(
+                            request.slot_id, token_id=request.token_id
+                        )
+                    else:
+                        stale_candidate_ref = candidate.ref
+                else:
+                    stale_candidate_ref = candidate.ref
+        if already_submitting:
+            raise RuntimeError("Browser captcha request is already submitting")
+        if not request:
+            if stale_candidate_ref is not None:
+                await self._finish_request(stale_candidate_ref, success=False)
             slot_id = await self._select_browser_id(
                 project_id,
                 token_id=token_id,
@@ -4995,6 +5152,8 @@ class BrowserCaptchaService:
         slot_id, handle = self._parse_browser_ref(browser_ref)
         if slot_id is None:
             return
+        close_warm_browser = None
+        close_warm_reason = ""
         async with self._slot_condition:
             request = self._requests.get(browser_ref)
             if handle and handle.startswith("lease-") and not request:
@@ -5034,16 +5193,36 @@ class BrowserCaptchaService:
             )
             state.phase = "draining"
             state.cooldown_until = 0.0
-            if hasattr(browser, "_close_warm_page"):
-                try:
-                    asyncio.create_task(browser._close_warm_page(state.reason))
-                except Exception:
-                    pass
-            self._resume_recovery_locked(slot_id)
+            slot_is_idle = (
+                not self._slot_reservations.get(slot_id, 0)
+                and not any(
+                    r.slot_id == slot_id and not r.http_in_flight
+                    for r in self._requests.values()
+                )
+                and not (hasattr(browser, "is_busy") and browser.is_busy())
+            )
+            if slot_is_idle and hasattr(browser, "_close_warm_page"):
+                close_warm_browser = browser
+                close_warm_reason = state.reason
+                self._reserve_slot_locked(slot_id)
+            else:
+                self._resume_recovery_locked(slot_id)
             self._slot_condition.notify_all()
             debug_logger.log_warning(
                 f"[BrowserCaptcha] slot={slot_id} 已隔离 (reason={state.reason})，等待请求释放后恢复"
             )
+        if close_warm_browser is not None:
+            try:
+                sem = getattr(close_warm_browser, "_semaphore", None)
+                if sem is not None:
+                    async with sem:
+                        await close_warm_browser._close_warm_page(close_warm_reason)
+                else:
+                    await close_warm_browser._close_warm_page(close_warm_reason)
+            except Exception:
+                pass
+            finally:
+                await self._release_slot_reservation(slot_id)
 
     async def release_slot_for_http(self, browser_ref=None):
         """Release browser-slot exclusivity while an external HTTP RPC is in flight.
@@ -5219,68 +5398,83 @@ class BrowserCaptchaService:
         async with self._browsers_lock:
             browsers = list(self._browsers.items())
         cleaned = 0
+        recycle_timeout = max(45.0, float(getattr(self, "RECOVERY_TIMEOUT_SECONDS", 60.0)))
         for slot_id, browser in browsers:
-            bound_id = str(getattr(browser, "_shared_bound_token_id", "") or "").strip()
-            if bound_id != token_key:
-                continue
-            if hasattr(browser, "_close_warm_page"):
-                try:
-                    await browser._close_warm_page(f"waf_token_{token_key}")
-                except Exception:
-                    pass
-            context = getattr(browser, "_shared_context", None)
-            if context is not None:
-                try:
-                    await asyncio.wait_for(
-                        context.clear_cookies(name="_GRECAPTCHA"), timeout=5.0
-                    )
-                except TypeError:
+            reserved = False
+            async with self._slot_condition:
+                bound_id = str(getattr(browser, "_shared_bound_token_id", "") or "").strip()
+                if bound_id != token_key:
+                    continue
+                if not self._is_slot_busy_for_allocation(slot_id):
+                    self._reserve_slot_locked(slot_id)
+                    reserved = True
+                else:
+                    # Slot has an active solver or is already recovering: schedule draining
+                    # recycle without mutating _warm_page / cookies under the active solver.
+                    state = self._slot_recovery.setdefault(slot_id, _SlotRecovery())
+                    if state.phase in {"ready", "probe"}:
+                        state.needs_recycle = True
+                        state.reason = f"waf_unusual_activity_token_{token_key}"
+                        state.phase = "draining"
+                        state.cooldown_until = 0.0
+                        self._resume_recovery_locked(slot_id)
+                        self._slot_condition.notify_all()
+                    continue
+            try:
+                if hasattr(browser, "_close_warm_page"):
+                    try:
+                        await browser._close_warm_page(f"waf_token_{token_key}")
+                    except Exception:
+                        pass
+                context = getattr(browser, "_shared_context", None)
+                if context is not None:
+                    try:
+                        await asyncio.wait_for(
+                            context.clear_cookies(name="_GRECAPTCHA"), timeout=5.0
+                        )
+                    except TypeError:
+                        keepalive = getattr(browser, "_shared_keepalive_page", None)
+                        if keepalive is not None:
+                            try:
+                                cdp_sess = await context.new_cdp_session(keepalive)
+                                try:
+                                    await cdp_sess.send(
+                                        "Network.deleteCookies",
+                                        {
+                                            "name": "_GRECAPTCHA",
+                                            "url": "https://www.google.com/recaptcha/",
+                                        },
+                                    )
+                                finally:
+                                    await cdp_sess.detach()
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
                     keepalive = getattr(browser, "_shared_keepalive_page", None)
                     if keepalive is not None:
                         try:
-                            cdp_sess = await context.new_cdp_session(keepalive)
-                            try:
-                                await cdp_sess.send(
-                                    "Network.deleteCookies",
-                                    {
-                                        "name": "_GRECAPTCHA",
-                                        "url": "https://www.google.com/recaptcha/",
-                                    },
+                            keepalive_url = str(getattr(keepalive, "url", "") or "")
+                            if keepalive_url and not keepalive_url.startswith("about:"):
+                                await asyncio.wait_for(
+                                    keepalive.evaluate(
+                                        "() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} }"
+                                    ),
+                                    timeout=3.0,
                                 )
-                            finally:
-                                await cdp_sess.detach()
                         except Exception:
                             pass
+                try:
+                    browser._shared_bound_cookie_signature = None
                 except Exception:
                     pass
-                keepalive = getattr(browser, "_shared_keepalive_page", None)
-                if keepalive is not None:
-                    try:
-                        await asyncio.wait_for(
-                            keepalive.evaluate(
-                                "() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} }"
-                            ),
-                            timeout=3.0,
-                        )
-                    except Exception:
-                        pass
-            try:
-                browser._shared_bound_cookie_signature = None
-            except Exception:
-                pass
-            reserved = False
-            try:
-                async with self._slot_condition:
-                    if not self._is_slot_busy_for_allocation(slot_id):
-                        self._reserve_slot_locked(slot_id)
-                        reserved = True
-                if reserved and hasattr(browser, "recycle_browser"):
+                if hasattr(browser, "recycle_browser"):
                     await asyncio.wait_for(
                         browser.recycle_browser(
                             reason=f"waf_unusual_activity_token_{token_key}",
                             rotate_profile=False,
                         ),
-                        timeout=15.0,
+                        timeout=recycle_timeout,
                     )
                 cleaned += 1
             except Exception as exc:

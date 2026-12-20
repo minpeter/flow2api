@@ -1,17 +1,18 @@
 """Same-region egress slot health monitoring and automatic failover."""
 
 import asyncio
+import hashlib
 import json
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from curl_cffi.requests import AsyncSession
 
 from ..core.database import Database
-from ..core.logger import debug_logger
+from ..core.logger import debug_logger, redact_proxy_url as _redact_proxy_url
 from .alert_notifier import AlertNotifier, alert_notifier as default_alert_notifier
 
 DEFAULT_CONFIG_PATH = Path("config/egress_failover.json")
@@ -44,13 +45,27 @@ def extract_proxy_policy(proxy_url: Optional[str]) -> str:
     raw = str(proxy_url or "").strip()
     if not raw:
         return ""
+    if "://" not in raw:
+        return raw
     try:
         parsed = urlparse(raw)
         if parsed.username:
-            return parsed.username
+            if "=" in parsed.username:
+                return parsed.username
+            scheme = (parsed.scheme or "http").lower()
+            host = (parsed.hostname or "").lower()
+            port = f":{parsed.port}" if parsed.port else ""
+            user_hash = hashlib.sha256(parsed.username.encode("utf-8")).hexdigest()[:10]
+            return f"{scheme}://{host}{port}#u={user_hash}"
+        if parsed.scheme and parsed.hostname:
+            scheme = parsed.scheme.lower()
+            host = parsed.hostname.lower()
+            port = f":{parsed.port}" if parsed.port else ""
+            frag = f"#{parsed.fragment}" if parsed.fragment else ""
+            return f"{scheme}://{host}{port}{frag}"
     except Exception:
         pass
-    return raw
+    return _redact_proxy_url(raw)
 
 
 PROXY_HOST_UNREACHABLE_MARKERS = (
@@ -120,7 +135,10 @@ class EgressFailoverManager:
         self.alert_notifier = alert_notifier or default_alert_notifier
         self._task: Optional[asyncio.Task] = None
         self._locks: Dict[int, asyncio.Lock] = {}
+        self._promotion_lock = asyncio.Lock()
+        self._pending_slots: Set[str] = set()
         self._consecutive_failures: Dict[int, int] = {}
+        self._consecutive_host_failures: Dict[int, int] = {}
         self._consecutive_risk_rejections: Dict[int, int] = {}
         self._last_risk_rotation_mono: Dict[int, float] = {}
         # Per-egress-slot circuit breaker: policy -> {"level": int, "open_until": float, "reason": str}
@@ -129,8 +147,14 @@ class EgressFailoverManager:
         self._last_status: Dict[int, str] = {}
         self._last_failover: Dict[int, Dict[str, Any]] = {}
 
+    def _normalize_breaker_key(self, policy: Optional[str]) -> str:
+        return extract_proxy_policy(policy)
+
     def is_slot_breaker_open(self, policy: str) -> bool:
-        entry = self._slot_breaker.get(str(policy or "").strip())
+        key = self._normalize_breaker_key(policy)
+        if not key:
+            return False
+        entry = self._slot_breaker.get(key)
         if not entry:
             return False
         if time.monotonic() >= float(entry.get("open_until") or 0.0):
@@ -139,7 +163,7 @@ class EgressFailoverManager:
 
     def trip_slot_breaker(self, policy: str, reason: str) -> float:
         """Open/escalate per-slot exponential circuit breaker (2m -> 4m -> 8m -> 16m -> 30m)."""
-        key = str(policy or "").strip()
+        key = self._normalize_breaker_key(policy)
         if not key:
             return 0.0
         now = time.monotonic()
@@ -151,20 +175,21 @@ class EgressFailoverManager:
             prev_level = 0
         level = min(5, prev_level + 1)
         cooldown_s = min(1800.0, 120.0 * (2 ** (level - 1)))
+        safe_reason = _redact_proxy_url(str(reason or ""))[:180]
         self._slot_breaker[key] = {
             "level": level,
             "open_until": now + cooldown_s,
             "tripped_at": datetime.now(timezone.utc).isoformat(),
-            "reason": str(reason or "")[:180],
+            "reason": safe_reason,
         }
         debug_logger.log_warning(
-            f"[EGRESS_BREAKER] Slot {key} circuit breaker OPEN level={level} "
-            f"for {int(cooldown_s)}s (reason={str(reason)[:140]})"
+            f"[EGRESS_BREAKER] Slot {_redact_proxy_url(key)} circuit breaker OPEN level={level} "
+            f"for {int(cooldown_s)}s (reason={safe_reason[:140]})"
         )
         return cooldown_s
 
     def reset_slot_breaker(self, policy: str) -> None:
-        key = str(policy or "").strip()
+        key = self._normalize_breaker_key(policy)
         if key:
             self._slot_breaker.pop(key, None)
 
@@ -176,11 +201,11 @@ class EgressFailoverManager:
             if rem > 0:
                 active.append(
                     {
-                        "policy": policy,
+                        "policy": _redact_proxy_url(policy),
                         "level": int(entry.get("level") or 1),
                         "remaining_seconds": int(rem),
                         "tripped_at": entry.get("tripped_at"),
-                        "reason": entry.get("reason") or "",
+                        "reason": _redact_proxy_url(entry.get("reason") or ""),
                     }
                 )
         return active
@@ -235,6 +260,17 @@ class EgressFailoverManager:
         except Exception as e:
             return False, str(e)[:180]
 
+    def _has_alternate_host_candidate(self, token: Any, cfg: Dict[str, Any]) -> bool:
+        current_host_port = _extract_proxy_host_port(getattr(token, "proxy_url", None))
+        if current_host_port is None:
+            return False
+        for candidate in self._get_chain_for_token(token, cfg):
+            cand_url = self._build_proxy_url(candidate, cfg)
+            cand_host_port = _extract_proxy_host_port(cand_url)
+            if cand_host_port is not None and cand_host_port != current_host_port:
+                return True
+        return False
+
     async def _promote_backup_locked(
         self,
         token: Any,
@@ -250,108 +286,153 @@ class EgressFailoverManager:
         current_proxy_url = getattr(token, "proxy_url", None)
         current_policy = extract_proxy_policy(current_proxy_url)
         current_host_port = _extract_proxy_host_port(current_proxy_url)
-        all_tokens = await self.db.get_all_tokens()
-        other_in_use = {
-            extract_proxy_policy(t.proxy_url)
-            for t in all_tokens
-            if t.id != token.id and t.proxy_url
-        }
+        resolved_chain = [
+            (cand, self._build_proxy_url(cand, cfg)) for cand in chain
+        ]
+        resolved_entries = [
+            (cand, cand_url, extract_proxy_policy(cand_url))
+            for cand, cand_url in resolved_chain
+        ]
 
         # Order candidates starting after current policy, wrapping around, skipping current & other tokens' active slots
-        if current_policy in chain:
-            idx = chain.index(current_policy)
-            ordered = chain[idx + 1 :] + chain[:idx]
+        current_idx: Optional[int] = None
+        for idx, (cand, _cand_url, cand_policy) in enumerate(resolved_entries):
+            if cand_policy == current_policy or cand == current_policy:
+                current_idx = idx
+                break
+        if current_idx is not None:
+            ordered = resolved_entries[current_idx + 1 :] + resolved_entries[:current_idx]
         else:
-            ordered = list(chain)
+            ordered = list(resolved_entries)
 
         probe_url = str(cfg.get("probe_url") or "https://flow.google.com/robots.txt")
         probe_timeout = int(cfg.get("probe_timeout_seconds") or 10)
+        safe_from = _redact_proxy_url(current_policy)
 
-        for candidate in ordered:
-            if candidate == current_policy:
+        for candidate, cand_url, cand_policy in ordered:
+            if cand_policy == current_policy or candidate == current_policy:
                 continue
-            if candidate.startswith("slot=") and candidate in other_in_use:
-                continue
-            if self.is_slot_breaker_open(candidate):
+            safe_cand = _redact_proxy_url(candidate)
+            if self.is_slot_breaker_open(cand_policy) or self.is_slot_breaker_open(candidate):
                 debug_logger.log_info(
-                    f"[EGRESS_FAILOVER] Skipping candidate {candidate} for token {token.id}: "
+                    f"[EGRESS_FAILOVER] Skipping candidate {safe_cand} for token {token.id}: "
                     f"slot risk circuit breaker is OPEN"
                 )
                 continue
-            cand_url = self._build_proxy_url(candidate, cfg)
             if (
                 proxy_host_error
                 and current_host_port is not None
                 and _extract_proxy_host_port(cand_url) == current_host_port
             ):
                 debug_logger.log_info(
-                    f"[EGRESS_FAILOVER] Skipping same-host candidate {candidate} for token {token.id} "
+                    f"[EGRESS_FAILOVER] Skipping same-host candidate {safe_cand} for token {token.id} "
                     f"on proxy-host unreachable error ({current_host_port[0]}:{current_host_port[1]})"
                 )
                 continue
-            ok, err = await self.probe_proxy(
-                cand_url, probe_url=probe_url, timeout=probe_timeout
-            )
-            if ok:
-                await self.db.update_token(
-                    token.id,
-                    proxy_url=cand_url,
-                    captcha_proxy_url=cand_url,
+
+            is_exclusive_slot = cand_policy.startswith("slot=") or candidate.startswith("slot=")
+            reserved_slot: Optional[str] = None
+            async with self._promotion_lock:
+                if is_exclusive_slot:
+                    all_tokens = await self.db.get_all_tokens()
+                    other_in_use = {
+                        extract_proxy_policy(t.proxy_url)
+                        for t in all_tokens
+                        if t.id != token.id and t.proxy_url
+                    }
+                    if cand_policy in other_in_use or cand_policy in self._pending_slots:
+                        continue
+                    self._pending_slots.add(cand_policy)
+                    reserved_slot = cand_policy
+
+            try:
+                ok, err = await self.probe_proxy(
+                    cand_url, probe_url=probe_url, timeout=probe_timeout
                 )
-                self._consecutive_failures[token.id] = 0
-                self._consecutive_risk_rejections[token.id] = 0
-                now_iso = datetime.now(timezone.utc).isoformat()
-                event = {
-                    "at": now_iso,
-                    "from": current_policy,
-                    "to": candidate,
-                    "reason": str(reason)[:180],
-                }
-                self._last_failover[token.id] = event
-                self._last_status[token.id] = f"failed_over_to:{candidate}"
-                msg = (
-                    f"[EGRESS_FAILOVER] Token {token.id} ({token.email}) promoted "
-                    f"{current_policy} -> {candidate} (reason={event['reason']})"
-                )
-                print(msg, flush=True)
-                debug_logger.log_warning(msg)
-                if self.alert_notifier is not None:
-                    if hasattr(self.alert_notifier, "mark_recovered"):
-                        self.alert_notifier.mark_recovered(
-                            "egress_degraded",
-                            dedup_key=f"token:{token.id}:{current_policy or 'default'}",
-                            title=f"Egress recovered via failover for token #{token.id}",
+                if ok:
+                    promoted_ok = True
+                    async with self._promotion_lock:
+                        if is_exclusive_slot:
+                            all_tokens = await self.db.get_all_tokens()
+                            other_in_use = {
+                                extract_proxy_policy(t.proxy_url)
+                                for t in all_tokens
+                                if t.id != token.id and t.proxy_url
+                            }
+                            if cand_policy in other_in_use:
+                                promoted_ok = False
+                        if promoted_ok:
+                            await self.db.update_token(
+                                token.id,
+                                proxy_url=cand_url,
+                                captcha_proxy_url=cand_url,
+                            )
+                            if reserved_slot is not None:
+                                self._pending_slots.discard(reserved_slot)
+                                reserved_slot = None
+                    if not promoted_ok:
+                        continue
+                    self._consecutive_failures[token.id] = 0
+                    self._consecutive_host_failures[token.id] = 0
+                    self._consecutive_risk_rejections[token.id] = 0
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    safe_reason = _redact_proxy_url(str(reason))[:180]
+                    event = {
+                        "at": now_iso,
+                        "from": safe_from,
+                        "to": safe_cand,
+                        "reason": safe_reason,
+                    }
+                    self._last_failover[token.id] = event
+                    self._last_status[token.id] = f"failed_over_to:{safe_cand}"
+                    msg = (
+                        f"[EGRESS_FAILOVER] Token {token.id} ({token.email}) promoted "
+                        f"{safe_from} -> {safe_cand} (reason={event['reason']})"
+                    )
+                    print(msg, flush=True)
+                    debug_logger.log_warning(msg)
+                    if self.alert_notifier is not None:
+                        if hasattr(self.alert_notifier, "mark_recovered"):
+                            self.alert_notifier.mark_recovered(
+                                "egress_degraded",
+                                dedup_key=f"token:{token.id}:{safe_from or 'default'}",
+                                title=f"Egress recovered via failover for token #{token.id}",
+                                message=(
+                                    f"Token {token.id} ({token.email}) failed over from "
+                                    f"{safe_from} to {safe_cand}."
+                                ),
+                                details={
+                                    "token_id": token.id,
+                                    "from": safe_from,
+                                    "to": safe_cand,
+                                },
+                            )
+                        self.alert_notifier.notify(
+                            "egress_failover",
+                            title=f"Egress failover for token #{token.id}",
                             message=(
-                                f"Token {token.id} ({token.email}) failed over from "
-                                f"{current_policy} to {candidate}."
+                                f"Token {token.id} ({token.email}) switched egress "
+                                f"{safe_from} -> {safe_cand} (reason={event['reason']})"
                             ),
+                            severity="warning",
+                            dedup_key=f"token:{token.id}:{safe_cand}",
                             details={
                                 "token_id": token.id,
-                                "from": current_policy,
-                                "to": candidate,
+                                "email": token.email,
+                                "from": safe_from,
+                                "to": safe_cand,
+                                "reason": event["reason"],
                             },
                         )
-                    self.alert_notifier.notify(
-                        "egress_failover",
-                        title=f"Egress failover for token #{token.id}",
-                        message=(
-                            f"Token {token.id} ({token.email}) switched egress "
-                            f"{current_policy} -> {candidate} (reason={event['reason']})"
-                        ),
-                        severity="warning",
-                        dedup_key=f"token:{token.id}:{candidate}",
-                        details={
-                            "token_id": token.id,
-                            "email": token.email,
-                            "from": current_policy,
-                            "to": candidate,
-                            "reason": event["reason"],
-                        },
-                    )
-                return candidate
-            debug_logger.log_warning(
-                f"[EGRESS_FAILOVER] Candidate {candidate} unhealthy for token {token.id}: {err}"
-            )
+                    return candidate
+                debug_logger.log_warning(
+                    f"[EGRESS_FAILOVER] Candidate {safe_cand} unhealthy for token {token.id}: "
+                    f"{_redact_proxy_url(str(err))}"
+                )
+            finally:
+                if reserved_slot is not None:
+                    async with self._promotion_lock:
+                        self._pending_slots.discard(reserved_slot)
         return None
 
     async def _handle_failure(
@@ -366,6 +447,7 @@ class EgressFailoverManager:
         failed_policy = (
             extract_proxy_policy(failed_proxy_url) if failed_proxy_url else ""
         )
+        safe_reason = _redact_proxy_url(str(reason))
         async with self._get_lock(token.id):
             fresh = await self.db.get_token(token.id)
             if not fresh or not fresh.is_active:
@@ -374,13 +456,81 @@ class EgressFailoverManager:
             if failed_policy and current_policy and failed_policy != current_policy:
                 debug_logger.log_info(
                     f"[EGRESS_FAILOVER] Ignoring stale proxy failure for token {token.id}: "
-                    f"failed_policy={failed_policy} != current_policy={current_policy}"
+                    f"failed_policy={_redact_proxy_url(failed_policy)} != current_policy={_redact_proxy_url(current_policy)}"
                 )
                 return None
+            safe_policy = _redact_proxy_url(current_policy) or "default"
+            host_unreachable = _is_proxy_host_unreachable_error(reason)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            self._last_check_at[token.id] = now_iso
+
+            if host_unreachable:
+                has_alt_host = self._has_alternate_host_candidate(fresh, cfg)
+                if not has_alt_host:
+                    # Same-host DNS/TCP blip: do NOT accumulate _consecutive_failures
+                    # so recovery followed by a single transient error won't trip failover.
+                    self._last_status[token.id] = (
+                        f"proxy_host_unreachable: {safe_reason[:100]}"
+                    )
+                    if self.alert_notifier is not None and hasattr(
+                        self.alert_notifier, "notify_delayed"
+                    ):
+                        self.alert_notifier.notify_delayed(
+                            "egress_degraded",
+                            title=f"Egress proxy host unreachable for token #{token.id}",
+                            message=(
+                                f"Token {token.id} ({fresh.email}) egress {safe_policy} "
+                                f"gateway unreachable (same-host chain, skipping rotation): "
+                                f"{safe_reason[:180]}"
+                            ),
+                            severity="warning",
+                            dedup_key=f"token:{token.id}:{safe_policy}",
+                            details={
+                                "token_id": token.id,
+                                "email": fresh.email,
+                                "policy": safe_policy,
+                                "consecutive_failures": self._consecutive_failures.get(token.id, 0),
+                                "threshold": threshold,
+                                "reason": safe_reason[:180],
+                            },
+                        )
+                    return None
+                host_count = self._consecutive_host_failures.get(token.id, 0) + 1
+                self._consecutive_host_failures[token.id] = host_count
+                self._last_status[token.id] = (
+                    f"host_error({host_count}/{threshold}): {safe_reason[:100]}"
+                )
+                if self.alert_notifier is not None and hasattr(
+                    self.alert_notifier, "notify_delayed"
+                ):
+                    self.alert_notifier.notify_delayed(
+                        "egress_degraded",
+                        title=f"Egress proxy degraded for token #{token.id}",
+                        message=(
+                            f"Token {token.id} ({fresh.email}) egress {safe_policy} "
+                            f"failed host health check ({host_count}/{threshold}): {safe_reason[:180]}"
+                        ),
+                        severity="warning",
+                        dedup_key=f"token:{token.id}:{safe_policy}",
+                        details={
+                            "token_id": token.id,
+                            "email": fresh.email,
+                            "policy": safe_policy,
+                            "consecutive_failures": host_count,
+                            "threshold": threshold,
+                            "reason": safe_reason[:180],
+                        },
+                    )
+                if host_count >= threshold:
+                    return await self._promote_backup_locked(
+                        fresh, cfg, reason, proxy_host_error=True
+                    )
+                return None
+
+            self._consecutive_host_failures[token.id] = 0
             count = self._consecutive_failures.get(token.id, 0) + 1
             self._consecutive_failures[token.id] = count
-            self._last_status[token.id] = f"error({count}/{threshold}): {str(reason)[:100]}"
-            self._last_check_at[token.id] = datetime.now(timezone.utc).isoformat()
+            self._last_status[token.id] = f"error({count}/{threshold}): {safe_reason[:100]}"
             if self.alert_notifier is not None and hasattr(
                 self.alert_notifier, "notify_delayed"
             ):
@@ -388,26 +538,25 @@ class EgressFailoverManager:
                     "egress_degraded",
                     title=f"Egress proxy degraded for token #{token.id}",
                     message=(
-                        f"Token {token.id} ({fresh.email}) egress {current_policy or 'default'} "
-                        f"failed health check ({count}/{threshold}): {str(reason)[:180]}"
+                        f"Token {token.id} ({fresh.email}) egress {safe_policy} "
+                        f"failed health check ({count}/{threshold}): {safe_reason[:180]}"
                     ),
                     severity="warning",
-                    dedup_key=f"token:{token.id}:{current_policy or 'default'}",
+                    dedup_key=f"token:{token.id}:{safe_policy}",
                     details={
                         "token_id": token.id,
                         "email": fresh.email,
-                        "policy": current_policy or "default",
+                        "policy": safe_policy,
                         "consecutive_failures": count,
                         "threshold": threshold,
-                        "reason": str(reason)[:180],
+                        "reason": safe_reason[:180],
                     },
                 )
-            host_unreachable = _is_proxy_host_unreachable_error(reason)
             if count >= threshold or _is_hard_tunnel_failure(reason):
-                if current_policy and not host_unreachable:
+                if current_policy:
                     self.trip_slot_breaker(current_policy, reason)
                 return await self._promote_backup_locked(
-                    fresh, cfg, reason, proxy_host_error=host_unreachable
+                    fresh, cfg, reason, proxy_host_error=False
                 )
             return None
 
@@ -434,18 +583,20 @@ class EgressFailoverManager:
         """Reset consecutive risk-rejection streak and close egress slot breaker on clean success."""
         self._consecutive_risk_rejections[token_id] = 0
         self._consecutive_failures[token_id] = 0
+        self._consecutive_host_failures[token_id] = 0
         policy = extract_proxy_policy(proxy_url) if proxy_url else None
         if policy:
             self.reset_slot_breaker(policy)
+        safe_policy = _redact_proxy_url(policy) if policy else "default"
         if self.alert_notifier is not None and hasattr(
             self.alert_notifier, "mark_recovered"
         ):
             self.alert_notifier.mark_recovered(
                 "egress_degraded",
-                dedup_key=f"token:{token_id}:{policy or 'default'}",
+                dedup_key=f"token:{token_id}:{safe_policy}",
                 title=f"Egress recovered for token #{token_id}",
-                message=f"Token {token_id} completed a clean generation on {policy or 'default'}.",
-                details={"token_id": token_id, "policy": policy or "default"},
+                message=f"Token {token_id} completed a clean generation on {safe_policy}.",
+                details={"token_id": token_id, "policy": safe_policy},
             )
 
     async def record_risk_rejection(
@@ -472,22 +623,29 @@ class EgressFailoverManager:
             if failed_policy and current_policy and failed_policy != current_policy:
                 debug_logger.log_info(
                     f"[EGRESS_FAILOVER] Ignoring stale risk rejection for token {token_id}: "
-                    f"failed_policy={failed_policy} != current_policy={current_policy}"
+                    f"failed_policy={_redact_proxy_url(failed_policy)} != current_policy={_redact_proxy_url(current_policy)}"
                 )
                 return None
             count = self._consecutive_risk_rejections.get(token_id, 0) + 1
             self._consecutive_risk_rejections[token_id] = count
+            now_mono = time.monotonic()
+            last_rot = self._last_risk_rotation_mono.get(token_id)
+            in_cooldown = last_rot is not None and (now_mono - last_rot) < cooldown
             is_too_much_traffic = "too_much_traffic" in str(reason or "").lower()
-            if current_policy and (count >= threshold or is_too_much_traffic):
+            if (
+                current_policy
+                and not in_cooldown
+                and (count >= threshold or is_too_much_traffic)
+            ):
                 self.trip_slot_breaker(current_policy, reason)
             if count < threshold:
                 return None
-            now_mono = time.monotonic()
-            last_rot = self._last_risk_rotation_mono.get(token_id)
-            if last_rot is not None and (now_mono - last_rot) < cooldown:
+            if in_cooldown:
                 return None
             promoted = await self._promote_backup_locked(
-                fresh, cfg, f"risk_rejection({count}): {str(reason)[:140]}"
+                fresh,
+                cfg,
+                f"risk_rejection({count}): {_redact_proxy_url(str(reason))[:140]}",
             )
             if promoted:
                 self._last_risk_rotation_mono[token_id] = now_mono
@@ -514,26 +672,42 @@ class EgressFailoverManager:
             )
             now_iso = datetime.now(timezone.utc).isoformat()
             if ok:
-                self._consecutive_failures[token.id] = 0
-                self._last_check_at[token.id] = now_iso
-                self._last_status[token.id] = "ok"
-                if self.alert_notifier is not None and hasattr(
-                    self.alert_notifier, "mark_recovered"
-                ):
-                    current_policy = extract_proxy_policy(getattr(token, "proxy_url", None))
-                    self.alert_notifier.mark_recovered(
-                        "egress_degraded",
-                        dedup_key=f"token:{token.id}:{current_policy or 'default'}",
-                        title=f"Egress health restored for token #{token.id}",
-                        message=(
-                            f"Token {token.id} ({token.email}) egress {current_policy or 'default'} "
-                            f"passed probe."
-                        ),
-                        details={
-                            "token_id": token.id,
-                            "policy": current_policy or "default",
-                        },
-                    )
+                async with self._get_lock(token.id):
+                    fresh = await self.db.get_token(token.id)
+                    if (
+                        not fresh
+                        or not fresh.is_active
+                        or getattr(fresh, "proxy_url", None) != token.proxy_url
+                    ):
+                        debug_logger.log_info(
+                            f"[EGRESS_FAILOVER] Ignoring stale health probe OK for token {token.id}: "
+                            f"proxy changed during probe"
+                        )
+                        continue
+                    self._consecutive_failures[token.id] = 0
+                    self._consecutive_host_failures[token.id] = 0
+                    self._last_check_at[token.id] = now_iso
+                    self._last_status[token.id] = "ok"
+                    if self.alert_notifier is not None and hasattr(
+                        self.alert_notifier, "mark_recovered"
+                    ):
+                        current_policy = extract_proxy_policy(
+                            getattr(fresh, "proxy_url", None)
+                        )
+                        safe_policy = _redact_proxy_url(current_policy) or "default"
+                        self.alert_notifier.mark_recovered(
+                            "egress_degraded",
+                            dedup_key=f"token:{token.id}:{safe_policy}",
+                            title=f"Egress health restored for token #{token.id}",
+                            message=(
+                                f"Token {token.id} ({fresh.email}) egress {safe_policy} "
+                                f"passed probe."
+                            ),
+                            details={
+                                "token_id": token.id,
+                                "policy": safe_policy,
+                            },
+                        )
             else:
                 promoted = await self._handle_failure(
                     token,
@@ -542,7 +716,7 @@ class EgressFailoverManager:
                     failed_proxy_url=token.proxy_url,
                 )
                 if promoted:
-                    failovers.append({"token_id": token.id, "promoted": promoted})
+                    failovers.append({"token_id": token.id, "promoted": _redact_proxy_url(promoted)})
         return {"enabled": True, "checked": checked, "failovers": failovers}
 
     async def _loop(self) -> None:
@@ -578,18 +752,29 @@ class EgressFailoverManager:
         tokens = await self.db.get_all_tokens()
         items = []
         for t in tokens:
+            last_failover = self._last_failover.get(t.id)
+            if isinstance(last_failover, dict):
+                safe_failover = {
+                    **last_failover,
+                    "from": _redact_proxy_url(last_failover.get("from")),
+                    "to": _redact_proxy_url(last_failover.get("to")),
+                    "reason": _redact_proxy_url(last_failover.get("reason")),
+                }
+            else:
+                safe_failover = last_failover
+            last_status = self._last_status.get(t.id)
             items.append(
                 {
                     "id": t.id,
                     "email": t.email,
                     "is_active": bool(t.is_active),
-                    "current_policy": extract_proxy_policy(t.proxy_url),
-                    "chain": self._get_chain_for_token(t, cfg),
+                    "current_policy": _redact_proxy_url(extract_proxy_policy(t.proxy_url)),
+                    "chain": [_redact_proxy_url(c) for c in self._get_chain_for_token(t, cfg)],
                     "consecutive_failures": self._consecutive_failures.get(t.id, 0),
                     "consecutive_risk_rejections": self._consecutive_risk_rejections.get(t.id, 0),
                     "last_check_at": self._last_check_at.get(t.id),
-                    "last_status": self._last_status.get(t.id),
-                    "last_failover": self._last_failover.get(t.id),
+                    "last_status": _redact_proxy_url(last_status) if last_status is not None else None,
+                    "last_failover": safe_failover,
                 }
             )
         return {

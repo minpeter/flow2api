@@ -954,17 +954,43 @@ _revoked_admin_tokens: set = set()
 
 
 def _get_admin_session_signing_key() -> bytes:
-    import hmac as _hmac  # ensure hmac available
-
-    _ = _hmac
     explicit = str(os.environ.get("FLOW2API_SESSION_SECRET") or "").strip()
     if explicit:
-        return hashlib.sha256(explicit.encode("utf-8")).digest()
+        material = (
+            f"flow2api-admin-session-v2:{explicit}:"
+            f"{config.admin_username}:{config.admin_password}"
+        )
+        return hashlib.sha256(material.encode("utf-8")).digest()
     material = (
         f"flow2api-admin-session:{config.admin_username}:"
         f"{config.admin_password}:{config.api_key}"
     )
     return hashlib.sha256(material.encode("utf-8")).digest()
+
+
+def _extract_signed_admin_token_exp(token: str) -> Optional[int]:
+    if not token or not isinstance(token, str) or not token.startswith("admin-hmac."):
+        return None
+    parts = token.split(".")
+    if len(parts) != 4:
+        return None
+    try:
+        return int(parts[1])
+    except Exception:
+        return None
+
+
+def _prune_expired_revoked_admin_tokens(now: Optional[int] = None) -> int:
+    """Prune only expired (or malformed) revoked tokens instead of wiping active revocations."""
+    ts = int(time.time()) if now is None else int(now)
+    expired = [
+        tok
+        for tok in list(_revoked_admin_tokens)
+        if (exp := _extract_signed_admin_token_exp(tok)) is None or exp < ts
+    ]
+    for tok in expired:
+        _revoked_admin_tokens.discard(tok)
+    return len(expired)
 
 
 def _mint_signed_admin_token(*, ttl_seconds: int = ADMIN_SESSION_TTL_SECONDS) -> str:
@@ -1083,8 +1109,8 @@ async def admin_logout(response: Response, token: str = Depends(verify_admin_tok
     """Admin logout - invalidate session token"""
     active_admin_tokens.discard(token)
     if token and token.startswith("admin-hmac."):
-        if len(_revoked_admin_tokens) > 2048:
-            _revoked_admin_tokens.clear()
+        if len(_revoked_admin_tokens) >= 2048:
+            _prune_expired_revoked_admin_tokens()
         _revoked_admin_tokens.add(token)
     response.delete_cookie(ADMIN_SESSION_COOKIE_NAME, path="/")
     return {"success": True, "message": "退出登录成功"}
@@ -3191,6 +3217,35 @@ class DrainModeRequest(BaseModel):
     max_duration_seconds: int = 600
 
 
+def _enrich_drain_status_with_active_video_jobs(
+    drain_status: Optional[Dict[str, Any]],
+    gen_queue_status: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(drain_status, dict):
+        return drain_status
+    enriched = dict(drain_status)
+    try:
+        from . import routes as _routes
+
+        active_video_jobs = int(_routes.get_active_video_job_count())
+    except Exception:
+        active_video_jobs = 0
+    video_lane_in_flight = 0
+    if isinstance(gen_queue_status, dict):
+        video_lane = gen_queue_status.get("video")
+        if isinstance(video_lane, dict):
+            video_lane_in_flight = int(video_lane.get("active") or 0) + int(
+                video_lane.get("queued") or 0
+            )
+    unqueued_video_jobs = max(0, active_video_jobs - video_lane_in_flight)
+    base_in_flight = int(enriched.get("in_flight_total") or 0)
+    total_in_flight = base_in_flight + unqueued_video_jobs
+    enriched["active_video_jobs"] = active_video_jobs
+    enriched["in_flight_total"] = total_in_flight
+    enriched["ready_for_restart"] = total_in_flight == 0
+    return enriched
+
+
 @router.get("/api/queue/status")
 async def get_queue_status(token: str = Depends(verify_admin_token)):
     """Inspect generation FIFO queue lanes, drain state, and browser captcha queue state."""
@@ -3200,7 +3255,10 @@ async def get_queue_status(token: str = Depends(verify_admin_token)):
         else None
     )
     drain_status = (
-        generation_queue_manager.get_drain_status()
+        _enrich_drain_status_with_active_video_jobs(
+            generation_queue_manager.get_drain_status(),
+            gen_queue_status,
+        )
         if generation_queue_manager is not None
         and hasattr(generation_queue_manager, "get_drain_status")
         else None
@@ -3259,9 +3317,13 @@ async def get_drain_status(token: str = Depends(verify_admin_token)):
         raise HTTPException(
             status_code=503, detail="Generation queue manager not initialized"
         )
+    gen_queue_status = generation_queue_manager.get_status()
     return {
-        "drain": generation_queue_manager.get_drain_status(),
-        "generation_queue": generation_queue_manager.get_status(),
+        "drain": _enrich_drain_status_with_active_video_jobs(
+            generation_queue_manager.get_drain_status(),
+            gen_queue_status,
+        ),
+        "generation_queue": gen_queue_status,
     }
 
 
@@ -3281,10 +3343,14 @@ async def set_drain_mode(
         retry_after_seconds=request.retry_after_seconds,
         max_duration_seconds=request.max_duration_seconds,
     )
+    gen_queue_status = generation_queue_manager.get_status()
     return {
         "success": True,
-        "drain": drain_state,
-        "generation_queue": generation_queue_manager.get_status(),
+        "drain": _enrich_drain_status_with_active_video_jobs(
+            drain_state,
+            gen_queue_status,
+        ),
+        "generation_queue": gen_queue_status,
     }
 
 

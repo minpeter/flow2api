@@ -910,8 +910,8 @@ class LoadBalancer:
             start_idx = 0
             if last_id is not None:
                 for idx, item in enumerate(tokens_sorted):
-                    if item["token"].id == last_id:
-                        start_idx = (idx + 1) % len(tokens_sorted)
+                    if (item["token"].id or 0) > last_id:
+                        start_idx = idx
                         break
             selected = tokens_sorted[start_idx]
             self._round_robin_state[scenario] = selected["token"].id
@@ -937,6 +937,72 @@ class LoadBalancer:
             return False, f"扩展路由未配置或匿名插件未连接（可用路由: {available}）"
         except Exception as exc:
             return False, f"扩展路由检查失败: {exc}"
+
+    async def _check_static_eligibility(
+        self,
+        token: Token,
+        *,
+        for_image_generation: bool = False,
+        for_video_generation: bool = False,
+        model: Optional[str] = None,
+        required_tier: Optional[str] = None,
+    ) -> tuple[bool, str, str]:
+        """Shared static eligibility check (tier, media capability, extension route)."""
+        normalized_tier = normalize_user_paygate_tier(
+            getattr(token, "user_paygate_tier", None)
+        )
+        if model and not supports_model_for_tier(model, normalized_tier):
+            eff_tier = required_tier or get_required_paygate_tier_for_model(model)
+            return (
+                False,
+                "账号等级不足，需要 " + get_paygate_tier_label(eff_tier),
+                normalized_tier,
+            )
+        if for_image_generation and not getattr(token, "image_enabled", True):
+            return False, "图片生成已禁用", normalized_tier
+        if for_video_generation and not getattr(token, "video_enabled", False):
+            return False, "视频生成已禁用", normalized_tier
+        if for_image_generation or for_video_generation:
+            route_ok, route_reason = await self._check_extension_route(token)
+            if not route_ok:
+                return False, route_reason, normalized_tier
+        return True, "", normalized_tier
+
+    def _get_soft_cap_state(
+        self,
+        token_id: int,
+        scope: Optional[str],
+        norm_family: str,
+        normalized_tier: str,
+        *,
+        soft_cap_ratio: float,
+    ) -> tuple[int, Optional[int], bool]:
+        window_used = (
+            self._get_rolling_window_usage((token_id, f"{scope}:{norm_family}"))
+            if (scope and norm_family)
+            else 0
+        )
+        official_cap = (
+            get_official_daily_cap(norm_family, normalized_tier)
+            if (scope == "image" and norm_family)
+            else None
+        )
+        soft_capped = bool(
+            soft_cap_ratio > 0
+            and official_cap
+            and official_cap > 0
+            and window_used >= int(official_cap * soft_cap_ratio)
+        )
+        return window_used, official_cap, soft_capped
+
+    @staticmethod
+    def _is_soft_cap_hard_paused(
+        *,
+        soft_cap_hard_pause: bool,
+        soft_capped: bool,
+        quota_exhausted: bool,
+    ) -> bool:
+        return bool(soft_cap_hard_pause and soft_capped and not quota_exhausted)
 
     # ------------------------------------------------------------------
     # Main token selection
@@ -984,47 +1050,32 @@ class LoadBalancer:
             if token.id in excluded:
                 filtered_reasons[token.id] = "本次请求已失败过"
                 continue
-            normalized_tier = normalize_user_paygate_tier(token.user_paygate_tier)
-            if model and not supports_model_for_tier(model, normalized_tier):
-                filtered_reasons[token.id] = (
-                    "账号等级不足，需要 " + get_paygate_tier_label(required_tier)
-                )
+            eligible, reason, normalized_tier = await self._check_static_eligibility(
+                token,
+                for_image_generation=for_image_generation,
+                for_video_generation=for_video_generation,
+                model=model,
+                required_tier=required_tier,
+            )
+            if not eligible:
+                filtered_reasons[token.id] = reason
                 continue
-            if for_image_generation:
-                if not token.image_enabled:
-                    filtered_reasons[token.id] = "图片生成已禁用"
-                    continue
-
-                route_ok, route_reason = await self._check_extension_route(token)
-                if not route_ok:
-                    filtered_reasons[token.id] = route_reason
-                    continue
-
-                if (
-                    enforce_concurrency_filter
-                    and self.concurrency_manager
-                    and not await self.concurrency_manager.can_use_image(token.id)
-                ):
-                    filtered_reasons[token.id] = "图片并发已满"
-                    continue
-
-            if for_video_generation:
-                if not token.video_enabled:
-                    filtered_reasons[token.id] = "视频生成已禁用"
-                    continue
-
-                route_ok, route_reason = await self._check_extension_route(token)
-                if not route_ok:
-                    filtered_reasons[token.id] = route_reason
-                    continue
-
-                if (
-                    enforce_concurrency_filter
-                    and self.concurrency_manager
-                    and not await self.concurrency_manager.can_use_video(token.id)
-                ):
-                    filtered_reasons[token.id] = "视频并发已满"
-                    continue
+            if (
+                for_image_generation
+                and enforce_concurrency_filter
+                and self.concurrency_manager
+                and not await self.concurrency_manager.can_use_image(token.id)
+            ):
+                filtered_reasons[token.id] = "图片并发已满"
+                continue
+            if (
+                for_video_generation
+                and enforce_concurrency_filter
+                and self.concurrency_manager
+                and not await self.concurrency_manager.can_use_video(token.id)
+            ):
+                filtered_reasons[token.id] = "视频并发已满"
+                continue
 
             inflight, remaining = await self._get_token_load(
                 token.id,
@@ -1067,23 +1118,18 @@ class LoadBalancer:
             else:
                 cooldown_rank = (2, 0, 0)
 
-            window_used = (
-                self._get_rolling_window_usage((token.id, f"{scope}:{norm_family}"))
-                if (scope and norm_family)
-                else 0
+            window_used, official_cap, soft_capped = self._get_soft_cap_state(
+                token.id,
+                scope,
+                norm_family,
+                normalized_tier,
+                soft_cap_ratio=soft_cap_ratio,
             )
-            official_cap = (
-                get_official_daily_cap(norm_family, normalized_tier)
-                if (scope == "image" and norm_family)
-                else None
-            )
-            soft_capped = bool(
-                soft_cap_ratio > 0
-                and official_cap
-                and official_cap > 0
-                and window_used >= int(official_cap * soft_cap_ratio)
-            )
-            if soft_cap_hard_pause and soft_capped and not quota_exhausted:
+            if self._is_soft_cap_hard_paused(
+                soft_cap_hard_pause=soft_cap_hard_pause,
+                soft_capped=soft_capped,
+                quota_exhausted=quota_exhausted,
+            ):
                 filtered_reasons[token.id] = (
                     f"达到软上限 ({window_used}/{official_cap})"
                 )
@@ -1173,96 +1219,103 @@ class LoadBalancer:
                 )
                 return None
 
-        call_mode = config.call_logic_mode
-        if call_mode == "polling":
-            scenario = "default"
-            if for_image_generation:
-                scenario = "image"
-            elif for_video_generation:
-                scenario = "video"
+        if not quota_probe_mode:
+            call_mode = config.call_logic_mode
+            if call_mode == "polling":
+                scenario = "default"
+                if for_image_generation:
+                    scenario = "image"
+                elif for_video_generation:
+                    scenario = "video"
 
-            ordered_candidates = []
-            min_cooldown_rank = min(item["cooldown_rank"] for item in available_tokens)
-            round_robin_candidates = [
-                item
-                for item in available_tokens
-                if item["cooldown_rank"] == min_cooldown_rank
-            ] or available_tokens
-            first_candidate = await self._select_round_robin(
-                round_robin_candidates, scenario
-            )
-            if first_candidate is not None:
-                ordered_candidates.append(first_candidate)
-                ordered_candidates.extend(
+                ordered_candidates = []
+                min_cooldown_rank = min(
+                    item["cooldown_rank"] for item in available_tokens
+                )
+                round_robin_candidates = [
                     item
-                    for item in sorted(
-                        available_tokens, key=lambda item: item["token"].id or 0
+                    for item in available_tokens
+                    if item["cooldown_rank"] == min_cooldown_rank
+                ] or available_tokens
+                first_candidate = await self._select_round_robin(
+                    round_robin_candidates, scenario
+                )
+                if first_candidate is not None:
+                    ordered_candidates.append(first_candidate)
+                    ordered_candidates.extend(
+                        item
+                        for item in sorted(
+                            available_tokens, key=lambda item: item["token"].id or 0
+                        )
+                        if item["token"].id != first_candidate["token"].id
                     )
-                    if item["token"].id != first_candidate["token"].id
-                )
-            available_tokens = ordered_candidates
-        else:
-            # Multi-factor sort:
-            # 1. ready (no AT refresh needed) -> 2. not soft-capped -> 3. cheapest qualifying tier ->
-            # 4. has free concurrency slot -> 5. warm upload-cache affinity (saves 40-90s/req when healthy & free) ->
-            # 6. lowest inflight -> 7. most remaining slots -> 8. healthier score bucket ->
-            # 9. LRU (oldest last_used_mono) -> 10. least used in current 24h window -> 11. random tie-break
-            healthy_pool = [
-                item
-                for item in available_tokens
-                if not item["needs_refresh"]
-                and not item["soft_capped"]
-                and item["cooldown_rank"][0] == 0
-                and (item["remaining"] is None or item["remaining"] > 0)
-            ] or available_tokens
-            min_inflight = min(item["inflight"] for item in healthy_pool)
-
-            def _default_sort_key(item: Dict[str, Any]):
-                has_free_slot = item["remaining"] is None or item["remaining"] > 0
-                # Allow upload-cache affinity at equal load, or up to 1-request overlap
-                # (inflight=1 vs idle 0) so burst traffic spills across idle tokens even
-                # when per-token concurrency is unlimited (remaining is None).
-                within_affinity_load_cap = (
-                    item["inflight"] <= min_inflight
-                    or (item["inflight"] == min_inflight + 1 and item["inflight"] < 2)
-                )
-                is_affinity = (
-                    preferred_tiebreak_token_id is not None
-                    and item["token"].id == preferred_tiebreak_token_id
-                    and has_free_slot
-                    and within_affinity_load_cap
+                available_tokens = ordered_candidates
+            else:
+                # Multi-factor sort:
+                # 1. ready (no AT refresh needed) -> 2. not soft-capped -> 3. cheapest qualifying tier ->
+                # 4. has free concurrency slot -> 5. warm upload-cache affinity (saves 40-90s/req when healthy & free) ->
+                # 6. lowest inflight -> 7. most remaining slots -> 8. healthier score bucket ->
+                # 9. LRU (oldest last_used_mono) -> 10. least used in current 24h window -> 11. random tie-break
+                healthy_pool = [
+                    item
+                    for item in available_tokens
+                    if not item["needs_refresh"]
                     and not item["soft_capped"]
-                    and item["health_score"] >= 0.7
                     and item["cooldown_rank"][0] == 0
-                )
-                return (
-                    1 if item["needs_refresh"] else 0,
-                    1 if item["soft_capped"] else 0,
-                    item["tier_overkill"],
-                    0 if has_free_slot else 1,
-                    0 if is_affinity else 1,
-                    item["inflight"],
-                    0 if item["remaining"] is None else 1,
-                    -(item["remaining"] or 0),
-                    -round(item["health_score"], 1),
-                    item["last_used_mono"],
-                    item["window_used"],
-                    item["random"],
-                )
+                    and (item["remaining"] is None or item["remaining"] > 0)
+                ] or available_tokens
+                min_inflight = min(item["inflight"] for item in healthy_pool)
 
-            available_tokens.sort(key=_default_sort_key)
+                def _default_sort_key(item: Dict[str, Any]):
+                    has_free_slot = item["remaining"] is None or item["remaining"] > 0
+                    # Allow upload-cache affinity at equal load, or up to 1-request overlap
+                    # (inflight=1 vs idle 0) so burst traffic spills across idle tokens even
+                    # when per-token concurrency is unlimited (remaining is None).
+                    within_affinity_load_cap = (
+                        item["inflight"] <= min_inflight
+                        or (
+                            item["inflight"] == min_inflight + 1
+                            and item["inflight"] < 2
+                        )
+                    )
+                    is_affinity = (
+                        preferred_tiebreak_token_id is not None
+                        and item["token"].id == preferred_tiebreak_token_id
+                        and has_free_slot
+                        and within_affinity_load_cap
+                        and not item["soft_capped"]
+                        and item["health_score"] >= 0.7
+                        and item["cooldown_rank"][0] == 0
+                    )
+                    return (
+                        1 if item["needs_refresh"] else 0,
+                        1 if item["soft_capped"] else 0,
+                        item["tier_overkill"],
+                        0 if has_free_slot else 1,
+                        0 if is_affinity else 1,
+                        item["inflight"],
+                        0 if item["remaining"] is None else 1,
+                        -(item["remaining"] or 0),
+                        -round(item["health_score"], 1),
+                        item["last_used_mono"],
+                        item["window_used"],
+                        item["random"],
+                    )
 
-        ready_candidates = [
-            item for item in available_tokens if not item["needs_refresh"]
-        ]
-        refresh_candidates = [
-            item for item in available_tokens if item["needs_refresh"]
-        ]
-        if ready_candidates and refresh_candidates:
-            available_tokens = ready_candidates + refresh_candidates
+                available_tokens.sort(key=_default_sort_key)
 
-        # Cooldown rank always wins (healthy < soft-throttled < risk < quota-exhausted)
-        available_tokens.sort(key=lambda item: item["cooldown_rank"])
+            ready_candidates = [
+                item for item in available_tokens if not item["needs_refresh"]
+            ]
+            refresh_candidates = [
+                item for item in available_tokens if item["needs_refresh"]
+            ]
+            if ready_candidates and refresh_candidates:
+                available_tokens = ready_candidates + refresh_candidates
+
+            # Cooldown rank always wins (healthy < soft-throttled < risk < quota-exhausted)
+            available_tokens.sort(key=lambda item: item["cooldown_rank"])
+
         if preferred_token_id is not None:
             available_tokens.sort(
                 key=lambda item: 0 if item["token"].id == preferred_token_id else 1
@@ -1503,18 +1556,32 @@ class LoadBalancer:
                 60,
             )
 
-        capability_tokens = []
+        norm_family = self._normalize_model(model)
+        soft_cap_ratio = max(
+            0.0, min(1.0, _env_float("FLOW2API_SOFT_CAP_RATIO", DEFAULT_SOFT_CAP_RATIO))
+        )
+        soft_cap_hard_pause = _env_bool("FLOW2API_SOFT_CAP_HARD_PAUSE", False)
+        required_tier = get_required_paygate_tier_for_model(model)
+
+        capability_tokens: list[tuple[Token, str]] = []
+        route_blocked_reasons: list[str] = []
         for token in active_tokens:
-            normalized_tier = normalize_user_paygate_tier(token.user_paygate_tier)
-            if model and not supports_model_for_tier(model, normalized_tier):
+            eligible, reason, normalized_tier = await self._check_static_eligibility(
+                token,
+                for_image_generation=for_image_generation,
+                for_video_generation=for_video_generation,
+                model=model,
+                required_tier=required_tier,
+            )
+            if not eligible:
+                if "扩展路由" in reason:
+                    route_blocked_reasons.append(reason)
                 continue
-            if for_image_generation and not token.image_enabled:
-                continue
-            if for_video_generation and not token.video_enabled:
-                continue
-            capability_tokens.append(token)
+            capability_tokens.append((token, normalized_tier))
 
         if not capability_tokens:
+            if route_blocked_reasons:
+                return (route_blocked_reasons[0], 60)
             return (
                 f"当前没有支持模型 {model} 的可用账号，请检查账号权限或套餐等级。"
                 if model
@@ -1525,7 +1592,8 @@ class LoadBalancer:
         now = time.monotonic()
         min_remaining: Optional[float] = None
         all_quota = True
-        for token in capability_tokens:
+        soft_cap_blocked = 0
+        for token, normalized_tier in capability_tokens:
             credits = getattr(token, "credits", None)
             quota_keys = self._get_active_quota_exhausted_keys(
                 token.id, scope, credits, model=model
@@ -1568,8 +1636,31 @@ class LoadBalancer:
                 )
                 continue
 
+            _, _, soft_capped = self._get_soft_cap_state(
+                token.id,
+                scope,
+                norm_family,
+                normalized_tier,
+                soft_cap_ratio=soft_cap_ratio,
+            )
+            if self._is_soft_cap_hard_paused(
+                soft_cap_hard_pause=soft_cap_hard_pause,
+                soft_capped=soft_capped,
+                quota_exhausted=False,
+            ):
+                soft_cap_blocked += 1
+                continue
+
             # At least one healthy (or merely soft-throttled) token exists -> enter queue normally.
             return None, 0
+
+        if soft_cap_blocked == len(capability_tokens):
+            msg = (
+                f"当前所有可用账号在模型 {model} 上均已达到软上限暂停，请稍后重试。"
+                if model
+                else "当前所有可用账号均已达到软上限暂停，请稍后重试。"
+            )
+            return msg, 60
 
         retry_after = (
             QUOTA_EXHAUSTED_RETRY_AFTER_SECONDS
@@ -1597,7 +1688,7 @@ class LoadBalancer:
         for_video_generation: bool = False,
         model: Optional[str] = None,
     ) -> int:
-        """Count currently active, capability-matched tokens not blocked in quota/risk cooldown."""
+        """Count currently active, capability-matched tokens not blocked in quota/risk/soft-cap pause."""
         scope = self._scope(for_image_generation, for_video_generation)
         if scope is None:
             return 0
@@ -1606,16 +1697,22 @@ class LoadBalancer:
         except Exception:
             return 0
         now = time.monotonic()
+        norm_family = self._normalize_model(model)
+        soft_cap_ratio = max(
+            0.0, min(1.0, _env_float("FLOW2API_SOFT_CAP_RATIO", DEFAULT_SOFT_CAP_RATIO))
+        )
+        soft_cap_hard_pause = _env_bool("FLOW2API_SOFT_CAP_HARD_PAUSE", False)
+        required_tier = get_required_paygate_tier_for_model(model)
         eligible = 0
         for token in active_tokens or []:
-            normalized_tier = normalize_user_paygate_tier(
-                getattr(token, "user_paygate_tier", None)
+            is_static_ok, _, normalized_tier = await self._check_static_eligibility(
+                token,
+                for_image_generation=for_image_generation,
+                for_video_generation=for_video_generation,
+                model=model,
+                required_tier=required_tier,
             )
-            if model and not supports_model_for_tier(model, normalized_tier):
-                continue
-            if for_image_generation and not getattr(token, "image_enabled", True):
-                continue
-            if for_video_generation and not getattr(token, "video_enabled", False):
+            if not is_static_ok:
                 continue
             credits = getattr(token, "credits", None)
             if self._get_active_quota_exhausted_keys(
@@ -1628,6 +1725,19 @@ class LoadBalancer:
                 risk_exp > now
                 and scope_key not in self._quota_exhausted
                 and scope_key not in self._soft_throttle_keys
+            ):
+                continue
+            _, _, soft_capped = self._get_soft_cap_state(
+                token.id,
+                scope,
+                norm_family,
+                normalized_tier,
+                soft_cap_ratio=soft_cap_ratio,
+            )
+            if self._is_soft_cap_hard_paused(
+                soft_cap_hard_pause=soft_cap_hard_pause,
+                soft_capped=soft_capped,
+                quota_exhausted=False,
             ):
                 continue
             eligible += 1

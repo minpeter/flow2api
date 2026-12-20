@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import inspect
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, List
@@ -39,10 +40,33 @@ DBSC_REJECT_ERROR_MESSAGE = (
 )
 
 
+def _is_bare_http_403_error(error: Any) -> bool:
+    """Return True when the error is a bare HTTP 403 (likely WAF/proxy/IP block)
+    without an explicit 401 or Google login redirect signal."""
+    text = str(error or "").strip().lower()
+    if not text:
+        return False
+    has_403 = bool(
+        re.search(r"\b(?:code=|status=|http(?:\s+error)?\s+)403\b", text)
+    ) or ("403 forbidden" in text)
+    if not has_403:
+        return False
+    explicit_auth_markers = (
+        "401",
+        "accounts.google.com",
+        "google 登录",
+        "页面未返回已登录账号",
+        "cookie_expired",
+    )
+    return not any(marker in text for marker in explicit_auth_markers)
+
+
 def is_fatal_session_auth_error(error: Any) -> bool:
     """Return True if the error indicates an expired/revoked Google Flow session cookie."""
     text = str(error or "").strip().lower()
     if not text:
+        return False
+    if _is_bare_http_403_error(text):
         return False
     return any(marker in text for marker in FATAL_SESSION_AUTH_ERROR_MARKERS)
 
@@ -76,6 +100,7 @@ class TokenManager:
         self._refresh_futures: dict[int, asyncio.Task] = {}
         self._at_validation_cache: dict[int, float] = {}
         self._last_at_refresh_error: dict[int, str] = {}
+        self._last_st_refresh_error: dict[int, str] = {}
         self._refresh_failure_streaks: dict[int, int] = {}
         self._refresh_failure_backoff_until: dict[int, float] = {}
         self._dbsc_warned_digests: Dict[int, str] = {}
@@ -329,10 +354,12 @@ class TokenManager:
         return True
 
     def _is_transient_network_failure(self, reason: Optional[str]) -> bool:
-        """判断刷新失败原因是否为网络/代理类瞬时错误。"""
+        """判断刷新失败原因是否为网络/代理/上游瞬时错误。"""
         text = str(reason or "").strip()
         if not text:
             return False
+        if _is_bare_http_403_error(text):
+            return True
         lowered = text.lower()
         try:
             if self.flow_client._is_proxy_connection_error(Exception(text)):
@@ -357,11 +384,56 @@ class TokenManager:
             "getaddrinfo",
             "name or service not known",
             "temporarily unavailable",
+            "too many requests",
+            "deadline_exceeded",
+            "resource_exhausted",
+            "unavailable",
+            "flow frontend bootstrap metadata is unavailable",
+            "flow frontend bootstrap failed",
+            "flow frontend bootstrap blocked",
+            "flow frontend bootstrap redirected to /about",
+            "flow frontend bootstrap exceeded redirect limit",
+            "cookie 在刷新期间已更新",
+            "429",
+            "500",
             "502",
             "503",
             "504",
         )
-        return any(keyword in lowered for keyword in transient_keywords)
+        if any(keyword in lowered for keyword in transient_keywords):
+            return True
+        if re.search(r"\bcode=(?:4|8|13|14)\b", lowered):
+            return True
+        return False
+
+    def _has_confirmed_fatal_refresh_failure(self, reasons: List[str]) -> bool:
+        """Return True only if at least one current-attempt failure is a confirmed fatal auth error."""
+        confirmed_markers = (
+            "code=401",
+            "http 401",
+            "http error 401",
+            "401 unauthorized",
+            "unauthenticated",
+            "flow 登录已失效",
+            "st 可能已过期",
+            "st 已过期",
+            "google cookies 不完整",
+            "cookie 已失效",
+            "session expired",
+            "invalid_grant",
+        )
+        for reason in reasons:
+            text = str(reason or "").strip()
+            if not text or text.lower() == "success":
+                continue
+            if _is_bare_http_403_error(text):
+                continue
+            if is_fatal_session_auth_error(text):
+                return True
+            lowered = text.lower()
+            if any(marker in lowered for marker in confirmed_markers):
+                return True
+        return False
 
     def _all_refresh_failures_transient(self, reasons: List[str]) -> bool:
         """仅当所有有效失败原因均为网络类瞬时错误时返回 True。"""
@@ -1215,6 +1287,10 @@ class TokenManager:
             token_id,
         )
         async with refresh_lock:
+            self._last_at_refresh_error.pop(token_id, None)
+            if not hasattr(self, "_last_st_refresh_error"):
+                self._last_st_refresh_error = {}
+            self._last_st_refresh_error.pop(token_id, None)
             token = await self.db.get_token(token_id)
             if not token:
                 return False
@@ -1245,27 +1321,20 @@ class TokenManager:
             if latest_token and latest_token.google_cookies != token.google_cookies:
                 return await self._do_refresh_at(token_id, latest_token.st, latest_token)
 
-            failure_reasons: List[str] = [self._last_at_refresh_error.get(token_id, "")]
-            try:
-                latest_snapshot = await self.db.get_token(token_id)
-                if latest_snapshot is not None:
-                    failure_reasons.append(
-                        str(latest_snapshot.last_st_refresh_result or "")
-                    )
-            except Exception:
-                pass
-            finally:
-                self._last_at_refresh_error.pop(token_id, None)
+            failure_reasons: List[str] = [
+                self._last_at_refresh_error.pop(token_id, ""),
+                self._last_st_refresh_error.pop(token_id, ""),
+            ]
 
-            if self._all_refresh_failures_transient(failure_reasons):
+            if self._all_refresh_failures_transient(failure_reasons) or not self._has_confirmed_fatal_refresh_failure(failure_reasons):
                 debug_logger.log_warning(
-                    f"[AT_REFRESH] Token {token_id}: refresh failed due to transient "
-                    f"network errors, keep token active - {failure_reasons}"
+                    f"[AT_REFRESH] Token {token_id}: refresh failed without confirmed fatal "
+                    f"auth error, keep token active - {failure_reasons}"
                 )
                 return False
 
             debug_logger.log_error(
-                f"[AT_REFRESH] Token {token_id}: all refresh attempts failed, disabling token"
+                f"[AT_REFRESH] Token {token_id}: all refresh attempts failed with confirmed fatal auth error, disabling token"
             )
             await self.disable_token(token_id)
             self._clear_at_validation_cache(token_id)
@@ -1391,16 +1460,20 @@ class TokenManager:
                 if "userPaygateTier" in validated:
                     updates["user_paygate_tier"] = validated["userPaygateTier"]
                     preserve_tier_in_db = True
-                saved = await self.db.update_token_if_cookie_matches(
-                    token_id,
-                    token.google_cookies,
-                    preserve_confirmed_paygate_tier=preserve_tier_in_db,
-                    expected_email=getattr(token, "email", None),
-                    expected_login_account=getattr(token, "login_account", None),
-                    **updates,
+                saved, merged_cookies, _merged_st = (
+                    await self._save_token_updates_with_cookie_cas(
+                        token_id,
+                        token,
+                        incoming_cookies=latest_cookies,
+                        updates=updates,
+                        preserve_tier_in_db=preserve_tier_in_db,
+                        restore_cookie_expired_quarantine=False,
+                        log_tag="AT_REFRESH",
+                    )
                 )
                 if not saved:
                     raise RuntimeError("Cookie 在刷新期间已更新，请使用最新登录态重试")
+                latest_cookies = merged_cookies
                 self._warn_if_dbsc_cookies(
                     latest_cookies,
                     context="AT_REFRESH",
@@ -1607,6 +1680,100 @@ class TokenManager:
         self._clear_refresh_failure_backoff(token_id)
         self._mark_at_valid(token_id)
 
+    async def _save_token_updates_with_cookie_cas(
+        self,
+        token_id: int,
+        token: Token,
+        *,
+        incoming_cookies: str,
+        updates: Dict[str, Any],
+        preserve_tier_in_db: bool,
+        restore_cookie_expired_quarantine: bool = False,
+        log_tag: str = "COOKIE_REFRESH",
+    ) -> tuple[bool, str, str]:
+        """Atomically persist token updates with a same-session cookie CAS merge retry loop."""
+        from .browser_cookie_utils import validate_flow_cookie_storage
+
+        cas_kwargs: Dict[str, Any] = {
+            "preserve_confirmed_paygate_tier": preserve_tier_in_db,
+            "expected_email": getattr(token, "email", None),
+            "expected_login_account": getattr(token, "login_account", None),
+        }
+        if restore_cookie_expired_quarantine:
+            cas_kwargs["restore_cookie_expired_quarantine"] = True
+
+        saved = await self.db.update_token_if_cookie_matches(
+            token_id,
+            token.google_cookies,
+            **cas_kwargs,
+            **updates,
+        )
+        cookies = incoming_cookies
+        new_st = str(updates.get("st") or "")
+        if not saved and self._has_async_db_method("get_token"):
+            # If a concurrent live RPC updated volatile cookies (e.g., SIDCC)
+            # on the exact same Google session while refresh was in flight,
+            # monotonically merge by expiry timestamp instead of discarding the
+            # newly rotated cookies / AT updates.
+            from .browser_cookie_utils import (
+                ROTATED_GOOGLE_SESSION_COOKIE_NAMES,
+                is_same_google_session_cookies,
+                merge_same_session_google_cookies,
+            )
+
+            expected_email_norm = str(getattr(token, "email", None) or "").strip().lower()
+            expected_login_norm = (
+                str(getattr(token, "login_account", None) or "").strip().lower()
+            )
+            for _ in range(3):
+                latest = await self.db.get_token(token_id)
+                if not latest:
+                    break
+                latest_cookies = str(getattr(latest, "google_cookies", None) or "")
+                latest_email_norm = (
+                    str(getattr(latest, "email", None) or "").strip().lower()
+                )
+                latest_login_norm = (
+                    str(getattr(latest, "login_account", None) or "").strip().lower()
+                )
+                if (
+                    latest_email_norm != expected_email_norm
+                    or latest_login_norm != expected_login_norm
+                ):
+                    break
+                if not is_same_google_session_cookies(latest_cookies, cookies):
+                    break
+                merged_cookies = merge_same_session_google_cookies(
+                    latest_cookies,
+                    cookies,
+                    prefer_incoming_names=ROTATED_GOOGLE_SESSION_COOKIE_NAMES,
+                )
+                validate_flow_cookie_storage(merged_cookies)
+                merged_st = (
+                    "frontend-"
+                    + hashlib.sha256(merged_cookies.encode("utf-8")).hexdigest()[:32]
+                )
+                merged_updates = {
+                    **updates,
+                    "google_cookies": merged_cookies,
+                    "st": merged_st,
+                }
+                saved = await self.db.update_token_if_cookie_matches(
+                    token_id,
+                    latest_cookies,
+                    **cas_kwargs,
+                    **merged_updates,
+                )
+                if saved:
+                    cookies = merged_cookies
+                    new_st = merged_st
+                    debug_logger.log_ops(
+                        f"[{log_tag}] Token {token_id}: 并发请求更新了易变 Cookie，已按时间戳合并保留最新轮换态",
+                        level="info",
+                    )
+                    break
+        return bool(saved), cookies, new_st
+
     async def _save_refreshed_cookies(
         self, token_id: int, token: Token, result: Dict[str, Any]
     ) -> str:
@@ -1692,85 +1859,22 @@ class TokenManager:
                 or self._is_placeholder_email(current_name)
             ):
                 updates["name"] = observed_raw.split("@")[0]
-        saved = await self.db.update_token_if_cookie_matches(
+        saved, cookies, new_st = await self._save_token_updates_with_cookie_cas(
             token_id,
-            token.google_cookies,
-            preserve_confirmed_paygate_tier=preserve_tier_in_db,
-            expected_email=getattr(token, "email", None),
-            expected_login_account=getattr(token, "login_account", None),
+            token,
+            incoming_cookies=cookies,
+            updates=updates,
+            preserve_tier_in_db=preserve_tier_in_db,
             restore_cookie_expired_quarantine=True,
-            **updates,
+            log_tag="COOKIE_REFRESH",
         )
-        if not saved and self._has_async_db_method("get_token"):
-            # If a concurrent live RPC updated volatile cookies (e.g., SIDCC)
-            # on the exact same Google session while RotateCookies was in
-            # flight, monotonically merge by expiry timestamp instead of
-            # discarding the newly rotated __Secure-1PSIDTS / __Secure-3PSIDTS.
-            from .browser_cookie_utils import (
-                ROTATED_GOOGLE_SESSION_COOKIE_NAMES,
-                is_same_google_session_cookies,
-                merge_same_session_google_cookies,
-            )
-
-            expected_email_norm = str(getattr(token, "email", None) or "").strip().lower()
-            expected_login_norm = (
-                str(getattr(token, "login_account", None) or "").strip().lower()
-            )
-            for _ in range(3):
-                latest = await self.db.get_token(token_id)
-                if not latest:
-                    break
-                latest_cookies = str(getattr(latest, "google_cookies", None) or "")
-                latest_email_norm = (
-                    str(getattr(latest, "email", None) or "").strip().lower()
-                )
-                latest_login_norm = (
-                    str(getattr(latest, "login_account", None) or "").strip().lower()
-                )
-                if (
-                    latest_email_norm != expected_email_norm
-                    or latest_login_norm != expected_login_norm
-                ):
-                    break
-                if not is_same_google_session_cookies(latest_cookies, cookies):
-                    break
-                merged_cookies = merge_same_session_google_cookies(
-                    latest_cookies,
-                    cookies,
-                    prefer_incoming_names=ROTATED_GOOGLE_SESSION_COOKIE_NAMES,
-                )
-                validate_flow_cookie_storage(merged_cookies)
-                merged_st = (
-                    "frontend-"
-                    + hashlib.sha256(merged_cookies.encode("utf-8")).hexdigest()[:32]
-                )
-                merged_updates = {
-                    **updates,
-                    "google_cookies": merged_cookies,
-                    "st": merged_st,
-                }
-                saved = await self.db.update_token_if_cookie_matches(
-                    token_id,
-                    latest_cookies,
-                    preserve_confirmed_paygate_tier=preserve_tier_in_db,
-                    expected_email=getattr(token, "email", None),
-                    expected_login_account=getattr(token, "login_account", None),
-                    restore_cookie_expired_quarantine=True,
-                    **merged_updates,
-                )
-                if saved:
-                    cookies = merged_cookies
-                    new_st = merged_st
-                    debug_logger.log_ops(
-                        f"[COOKIE_REFRESH] Token {token_id}: 并发请求更新了易变 Cookie，已按时间戳合并保留最新轮换态",
-                        level="info",
-                    )
-                    break
         if not saved:
             raise RuntimeError("Cookie 在刷新期间已更新，请使用最新登录态重试")
         self._mark_at_valid(token_id)
         self._clear_refresh_failure_backoff(token_id)
         self._last_at_refresh_error.pop(token_id, None)
+        if hasattr(self, "_last_st_refresh_error"):
+            self._last_st_refresh_error.pop(token_id, None)
         record_token_refresh("st", "success")
         if self.alert_notifier is not None and hasattr(
             self.alert_notifier, "mark_recovered"
@@ -1864,12 +1968,18 @@ class TokenManager:
         expected_cookies: Optional[str] = None,
     ) -> bool:
         """Immediately quarantine a token when a live request hits a fatal session auth error."""
+        error_text = str(error or "cookie_expired").strip()[:500]
+        if _is_bare_http_403_error(error_text):
+            debug_logger.log_warning(
+                f"[SESSION_QUARANTINE] Token {token_id}: skipping permanent cookie_expired "
+                f"quarantine on bare HTTP 403 (likely WAF/proxy block): {error_text[:200]}"
+            )
+            return False
         token = await self.db.get_token(token_id)
         if not token:
             return False
         if not (getattr(token, "google_cookies", None) or "").strip():
             return False
-        error_text = str(error or "cookie_expired").strip()[:500]
         now_utc = datetime.now(timezone.utc)
         cookie_snapshot = (
             expected_cookies
@@ -1931,6 +2041,9 @@ class TokenManager:
 
     async def _record_cookie_refresh_failure(self, token: Token, error: str) -> None:
         token_id = int(token.id)
+        if not hasattr(self, "_last_st_refresh_error"):
+            self._last_st_refresh_error = {}
+        self._last_st_refresh_error[token_id] = str(error or "")
         if is_fatal_session_auth_error(error) and (token.google_cookies or "").strip():
             quarantined = await self.db.update_token_if_cookie_matches(
                 token.id,
@@ -2029,6 +2142,9 @@ class TokenManager:
 
     async def _try_refresh_st(self, token_id: int, token: Token) -> Optional[str]:
         """Refresh full current-Flow Cookies, with an account-bound browser fallback."""
+        if not hasattr(self, "_last_st_refresh_error"):
+            self._last_st_refresh_error = {}
+        self._last_st_refresh_error.pop(token_id, None)
         refreshed = await self._try_protocol_refresh_st(token_id, token)
         if refreshed:
             return refreshed

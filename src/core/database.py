@@ -1093,6 +1093,7 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     token_id INTEGER,
                     operation TEXT NOT NULL,
+                    request_id TEXT DEFAULT '',
                     request_body TEXT,
                     response_body TEXT,
                     status_code INTEGER NOT NULL,
@@ -1317,6 +1318,9 @@ class Database:
             # Create indexes
             await db.execute("CREATE INDEX IF NOT EXISTS idx_task_id ON tasks(task_id)")
             await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC)"
+            )
+            await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_idempotency_records_expires_at "
                 "ON idempotency_records(expires_at)"
             )
@@ -1369,12 +1373,18 @@ class Database:
             # Migrate request_logs table if needed
             await self._migrate_request_logs(db)
 
-            # Request logs query indexes (列表按 created_at 排序 / token 过滤)
+            # Request logs query indexes (列表按 created_at 排序 / token 过滤 / status_code / request_id)
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at DESC)"
             )
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_request_logs_token_id_created_at ON request_logs(token_id, created_at DESC)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_request_logs_status_code ON request_logs(status_code)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_request_logs_request_id ON request_logs(request_id)"
             )
 
             # Token stats lookup index
@@ -1465,6 +1475,10 @@ class Database:
             if not await self._column_exists(db, "request_logs", "failure_category"):
                 await db.execute(
                     "ALTER TABLE request_logs ADD COLUMN failure_category TEXT DEFAULT ''"
+                )
+            if not await self._column_exists(db, "request_logs", "request_id"):
+                await db.execute(
+                    "ALTER TABLE request_logs ADD COLUMN request_id TEXT DEFAULT ''"
                 )
             await db.execute(
                 "UPDATE request_logs SET updated_at = created_at WHERE updated_at IS NULL"
@@ -1949,6 +1963,8 @@ class Database:
             for table in (
                 "token_quota_cooldowns",
                 "quota_events",
+                "quota_usage_events",
+                "uploaded_image_cache",
                 "video_media_origins",
             ):
                 try:
@@ -1961,6 +1977,23 @@ class Database:
             await db.execute("DELETE FROM tokens WHERE id = ?", (token_id,))
             await db.commit()
             self._tokens_revision += 1
+
+        try:
+            import sys
+
+            gh_mod = sys.modules.get("src.services.generation_handler")
+            if gh_mod is not None:
+                cache = getattr(gh_mod, "_UPLOADED_IMAGE_CACHE", None)
+                if isinstance(cache, dict) and cache:
+                    tid = int(token_id)
+                    for key in [
+                        k
+                        for k in list(cache.keys())
+                        if isinstance(k, tuple) and k and k[0] == tid
+                    ]:
+                        cache.pop(key, None)
+        except Exception:
+            pass
 
     # Project operations
     async def add_project(self, project: Project) -> int:
@@ -2340,8 +2373,30 @@ class Database:
             await db.commit()
             return int(cursor.rowcount or 0)
 
+    @staticmethod
+    def _extract_request_id_from_payloads(
+        request_body: Optional[str], response_body: Optional[str]
+    ) -> str:
+        """Extract a stable request/generation identifier from JSON payloads for indexed lookup."""
+        for raw in (response_body, request_body):
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            for key in ("request_id", "id", "task_id", "generation_id"):
+                val = parsed.get(key)
+                if isinstance(val, str):
+                    cleaned = val.strip()
+                    if cleaned and len(cleaned) <= 128:
+                        return cleaned
+        return ""
+
     async def get_request_log_by_request_id(
-        self, request_id: str
+        self, request_id: str, *, fallback_scan_limit: int = 500
     ) -> Optional[Dict[str, Any]]:
         """Lookup a request_logs row matching an embedded request_id string."""
         cleaned = str(request_id or "").strip()
@@ -2349,7 +2404,7 @@ class Database:
             return None
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
-            # Match either numeric log ID or embedded request_id inside JSON response_body/request_body
+            # 1. Exact numeric primary key lookup
             if cleaned.isdigit():
                 cursor = await db.execute(
                     "SELECT * FROM request_logs WHERE id = ?",
@@ -2358,15 +2413,37 @@ class Database:
                 row = await cursor.fetchone()
                 if row:
                     return dict(row)
+            # 2. Indexed request_id column lookup (O(log N))
+            try:
+                cursor = await db.execute(
+                    """
+                    SELECT * FROM request_logs
+                    WHERE request_id = ?
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (cleaned,),
+                )
+                row = await cursor.fetchone()
+                if row:
+                    return dict(row)
+            except Exception:
+                pass
+            # 3. Bounded legacy fallback scan for pre-migration rows without request_id populated
+            scan_limit = max(1, int(fallback_scan_limit or 500))
             pattern = f'%"{cleaned}"%'
             cursor = await db.execute(
                 """
-                SELECT * FROM request_logs
+                SELECT * FROM (
+                    SELECT * FROM request_logs
+                    ORDER BY id DESC
+                    LIMIT ?
+                ) AS recent_logs
                 WHERE response_body LIKE ? OR request_body LIKE ?
                 ORDER BY id DESC
                 LIMIT 1
                 """,
-                (pattern, pattern),
+                (scan_limit, pattern, pattern),
             )
             row = await cursor.fetchone()
             return dict(row) if row else None
@@ -2374,7 +2451,8 @@ class Database:
     async def prune_old_records(
         self, retention_days: int = 30, max_request_logs: Optional[int] = None
     ) -> Dict[str, int]:
-        """Prune old request_logs, tasks, and quota_events, cap request_logs rows, and TRUNCATE WAL."""
+        """Prune old request_logs, tasks, quota_events, quota_usage_events, and expired
+        idempotency_records / token_quota_cooldowns; cap request_logs rows; TRUNCATE WAL."""
         days = max(1, int(retention_days or 30))
         modifier = f"-{days} days"
         if max_request_logs is None:
@@ -2382,13 +2460,30 @@ class Database:
                 max_request_logs = int(os.environ.get("FLOW2API_MAX_REQUEST_LOGS", "50000"))
             except Exception:
                 max_request_logs = 50000
-        deleted = {"request_logs": 0, "tasks": 0, "quota_events": 0}
+        deleted = {
+            "request_logs": 0,
+            "tasks": 0,
+            "quota_events": 0,
+            "quota_usage_events": 0,
+            "idempotency_records": 0,
+            "token_quota_cooldowns": 0,
+        }
+        now = time.time()
         async with self._connect(write=True) as db:
-            for table in ("request_logs", "tasks", "quota_events"):
+            for table in ("request_logs", "tasks", "quota_events", "quota_usage_events"):
                 try:
                     cur = await db.execute(
                         f"DELETE FROM {table} WHERE created_at < datetime('now', ?)",
                         (modifier,),
+                    )
+                    deleted[table] = int(cur.rowcount or 0)
+                except Exception:
+                    pass
+            for table in ("idempotency_records", "token_quota_cooldowns"):
+                try:
+                    cur = await db.execute(
+                        f"DELETE FROM {table} WHERE expires_at <= ?",
+                        (now,),
                     )
                     deleted[table] = int(cur.rowcount or 0)
                 except Exception:
@@ -2512,34 +2607,37 @@ class Database:
                 (normalized_token_id, normalized_project_id, normalized_sha256),
             )
             row = await cursor.fetchone()
-            if not row:
-                return None
-            media_id = str(row[0] or "").strip()
-            if not media_id:
-                return None
-            updated_at = float(row[1]) if row[1] is not None else 0.0
-            now = time.time()
-            if max_age_seconds is not None and (now - updated_at) > float(
-                max_age_seconds
-            ):
-                return None
-            # Throttled LRU touch (at most once per hour per entry) so hot reference
-            # images stay fresh and avoid premature eviction under heavy traffic.
-            if (now - updated_at) > 3600.0:
-                try:
-                    async with self._connect(write=True) as wdb:
-                        await wdb.execute(
-                            """
-                            UPDATE uploaded_image_cache
-                            SET updated_at = ?
-                            WHERE token_id = ? AND project_id = ? AND image_sha256 = ?
-                            """,
-                            (now, normalized_token_id, normalized_project_id, normalized_sha256),
-                        )
-                        await wdb.commit()
-                except Exception:
-                    pass
-            return media_id
+
+        if not row:
+            return None
+        media_id = str(row[0] or "").strip()
+        if not media_id:
+            return None
+        updated_at = float(row[1]) if row[1] is not None else 0.0
+        now = time.time()
+        if max_age_seconds is not None and (now - updated_at) > float(
+            max_age_seconds
+        ):
+            return None
+        # Throttled LRU touch (at most once per hour per entry) so hot reference
+        # images stay fresh and avoid premature eviction under heavy traffic.
+        # Performed outside the outer read context to prevent :memory: deadlocks
+        # and read-pool / WAL lock inversion.
+        if (now - updated_at) > 3600.0:
+            try:
+                async with self._connect(write=True) as wdb:
+                    await wdb.execute(
+                        """
+                        UPDATE uploaded_image_cache
+                        SET updated_at = ?
+                        WHERE token_id = ? AND project_id = ? AND image_sha256 = ?
+                        """,
+                        (now, normalized_token_id, normalized_project_id, normalized_sha256),
+                    )
+                    await wdb.commit()
+            except Exception:
+                pass
+        return media_id
 
     async def upsert_uploaded_image_media_id(
         self,
@@ -3986,18 +4084,22 @@ class Database:
         image_type = str(log.image_type or meta["image_type"] or "")
         quota_scope = str(log.quota_scope or meta["quota_scope"] or "")
         failure_category = str(log.failure_category or "")
+        request_id = str(getattr(log, "request_id", None) or "").strip() or (
+            self._extract_request_id_from_payloads(log.request_body, log.response_body)
+        )
         async with self._connect(write=True) as db:
             cursor = await db.execute(
                 """
                 INSERT INTO request_logs (
-                    token_id, operation, model_name, image_type, quota_scope, failure_category,
+                    token_id, operation, request_id, model_name, image_type, quota_scope, failure_category,
                     request_body, response_body, status_code, duration, status_text, progress
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 (
                     log.token_id,
                     log.operation,
+                    request_id,
                     model_name,
                     image_type,
                     quota_scope,
@@ -4021,6 +4123,7 @@ class Database:
         allowed_fields = {
             "token_id",
             "operation",
+            "request_id",
             "model_name",
             "image_type",
             "quota_scope",
@@ -4037,6 +4140,16 @@ class Database:
         }
         if not update_fields:
             return
+
+        if "request_id" not in update_fields and (
+            "response_body" in update_fields or "request_body" in update_fields
+        ):
+            extracted_rid = self._extract_request_id_from_payloads(
+                update_fields.get("request_body"),
+                update_fields.get("response_body"),
+            )
+            if extracted_rid:
+                update_fields["request_id"] = extracted_rid
 
         clauses = []
         values = []

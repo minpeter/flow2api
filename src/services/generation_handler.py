@@ -3,6 +3,7 @@
 import asyncio
 import base64
 from collections import OrderedDict
+import contextlib
 from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
@@ -2320,6 +2321,7 @@ class GenerationHandler:
         concurrency_manager,
         proxy_manager,
         generation_queue: Optional[GenerationQueueManager] = None,
+        alert_notifier=None,
     ):
         cache_dir = Path(__file__).resolve().parents[2] / "tmp"
         self.flow_client = flow_client
@@ -2340,6 +2342,7 @@ class GenerationHandler:
             flow_client=flow_client,
         )
         self.model_catalog_sync = None
+        self.alert_notifier = alert_notifier
 
     def _maybe_handle_deprecated_model_key_error(
         self,
@@ -2556,15 +2559,16 @@ class GenerationHandler:
             return
         try:
             notifier.notify(
-                event=event,
+                event,
                 severity=severity,
                 message=message,
                 details=details or {},
-                dedupe_key=dedupe_key,
-                cooldown_seconds=1800,
+                dedup_key=dedupe_key,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[GENERATION] Failed to send pool alert '{event}': {exc}"
+            )
 
     async def _get_next_recovery_headers(
         self,
@@ -2871,28 +2875,31 @@ class GenerationHandler:
         model_ctx_token = _ACTIVE_RESPONSE_MODEL.set(response_model_name)
         prompt_tokens_ctx_token = _ACTIVE_PROMPT_TOKENS.set(estimated_prompt_tokens)
         try:
-            async for chunk in self._handle_generation_inner(
-                model=model,
-                prompt=prompt,
-                images=images,
-                stream=stream,
-                base_url_override=base_url_override,
-                video_media_id=video_media_id,
-                thinking_level=thinking_level,
-                segment_edits=segment_edits,
-                aspect_ratio_override=aspect_ratio_override,
-                count=count,
-                seed=seed,
-                video_bytes=video_bytes,
-                video_mime_type=video_mime_type,
-                video_duration_seconds=video_duration_seconds,
-                project_id_override=project_id_override,
-                project_name_override=project_name_override,
-                character_ids=character_ids,
-                reference_audio_id=reference_audio_id,
-                reference_audio_ids=reference_audio_ids,
-            ):
-                yield chunk
+            async with contextlib.aclosing(
+                self._handle_generation_inner(
+                    model=model,
+                    prompt=prompt,
+                    images=images,
+                    stream=stream,
+                    base_url_override=base_url_override,
+                    video_media_id=video_media_id,
+                    thinking_level=thinking_level,
+                    segment_edits=segment_edits,
+                    aspect_ratio_override=aspect_ratio_override,
+                    count=count,
+                    seed=seed,
+                    video_bytes=video_bytes,
+                    video_mime_type=video_mime_type,
+                    video_duration_seconds=video_duration_seconds,
+                    project_id_override=project_id_override,
+                    project_name_override=project_name_override,
+                    character_ids=character_ids,
+                    reference_audio_id=reference_audio_id,
+                    reference_audio_ids=reference_audio_ids,
+                )
+            ) as inner_gen:
+                async for chunk in inner_gen:
+                    yield chunk
         finally:
             _ACTIVE_RESPONSE_MODEL.reset(model_ctx_token)
             _ACTIVE_PROMPT_TOKENS.reset(prompt_tokens_ctx_token)
@@ -2995,7 +3002,11 @@ class GenerationHandler:
         response_state["base_url"] = (base_url_override or "").strip().rstrip(
             "/"
         ) or None
-        request_log_state: Dict[str, Any] = {"id": None, "progress": 0}
+        request_log_state: Dict[str, Any] = {
+            "id": None,
+            "progress": 0,
+            "finalized": False,
+        }
 
         # 防止并发链路复用到上一次请求的指纹上下文
         if hasattr(self.flow_client, "clear_request_fingerprint"):
@@ -3182,6 +3193,7 @@ class GenerationHandler:
                         "next_recovery_at": next_rec_at,
                     },
                 )
+                request_log_state["finalized"] = True
                 await self._log_request(
                     token_id=None,
                     operation=request_operation,
@@ -3209,17 +3221,54 @@ class GenerationHandler:
         eligible_token_count: Optional[int] = None
         if queue_manager is not None:
             queue_wait_started_at = time.monotonic()
-            effective_concurrency: Optional[int] = None
+            model_effective_concurrency: Optional[int] = None
+            lane_effective_concurrency: Optional[int] = None
+            queue_model_key = normalize_quota_model_family(model) or model
             if self.load_balancer is not None and hasattr(
                 self.load_balancer, "count_eligible_tokens"
             ):
+                try:
+                    per_tok_safe = max(
+                        1,
+                        min(
+                            16,
+                            int(
+                                os.environ.get(
+                                    "FLOW2API_PER_TOKEN_SAFE_CONCURRENCY", "2"
+                                )
+                                or 2
+                            ),
+                        ),
+                    )
+                except Exception:
+                    per_tok_safe = 2
+                try:
+                    single_cap = max(
+                        1,
+                        int(
+                            os.environ.get(
+                                "FLOW2API_SINGLE_TOKEN_MAX_CONCURRENCY", "1"
+                            )
+                            or 1
+                        ),
+                    )
+                except Exception:
+                    single_cap = 1
+
+                def _compute_cap_from_count(count_val: int) -> int:
+                    if count_val <= 0:
+                        return 1
+                    if count_val == 1:
+                        return min(per_tok_safe, single_cap)
+                    return max(1, count_val * per_tok_safe)
+
                 try:
                     eligible_token_count = await self.load_balancer.count_eligible_tokens(
                         for_image_generation=(generation_type != "video"),
                         for_video_generation=(generation_type == "video"),
                         model=model,
                     )
-                    if eligible_token_count and eligible_token_count > 0:
+                    if eligible_token_count is not None:
                         perf_trace["eligible_tokens"] = eligible_token_count
                         if eligible_token_count == 1:
                             self._notify_pool_alert(
@@ -3229,55 +3278,66 @@ class GenerationHandler:
                                 dedupe_key=f"pool_low:{queue_lane}:{model}",
                                 details={"model": model, "lane": queue_lane, "eligible_tokens": 1},
                             )
-                        try:
-                            per_tok_safe = max(
-                                1,
-                                min(
-                                    16,
-                                    int(
-                                        os.environ.get(
-                                            "FLOW2API_PER_TOKEN_SAFE_CONCURRENCY", "2"
-                                        )
-                                        or 2
-                                    ),
-                                ),
-                            )
-                        except Exception:
-                            per_tok_safe = 2
-                        if eligible_token_count == 1:
-                            try:
-                                single_cap = max(
-                                    1,
-                                    int(
-                                        os.environ.get(
-                                            "FLOW2API_SINGLE_TOKEN_MAX_CONCURRENCY", "1"
-                                        )
-                                        or 1
-                                    ),
-                                )
-                            except Exception:
-                                single_cap = 1
-                            effective_concurrency = min(per_tok_safe, single_cap)
-                        else:
-                            effective_concurrency = max(
-                                1, eligible_token_count * per_tok_safe
-                            )
-                        perf_trace["effective_queue_concurrency"] = effective_concurrency
+                        model_effective_concurrency = _compute_cap_from_count(
+                            int(eligible_token_count)
+                        )
+                        perf_trace["effective_queue_concurrency"] = (
+                            model_effective_concurrency
+                        )
                 except Exception:
                     eligible_token_count = None
+
+                try:
+                    lane_eligible_count = await self.load_balancer.count_eligible_tokens(
+                        for_image_generation=(generation_type != "video"),
+                        for_video_generation=(generation_type == "video"),
+                        model=None,
+                    )
+                    if lane_eligible_count is not None:
+                        lane_effective_concurrency = _compute_cap_from_count(
+                            int(lane_eligible_count)
+                        )
+                        if model_effective_concurrency is not None:
+                            lane_effective_concurrency = max(
+                                lane_effective_concurrency,
+                                model_effective_concurrency,
+                            )
+                except Exception:
+                    lane_effective_concurrency = None
             try:
                 if hasattr(queue_manager, "reserve"):
                     reserve_sig = inspect.signature(queue_manager.reserve)
-                    if "effective_concurrency" in reserve_sig.parameters:
-                        queue_ticket = queue_manager.reserve(
-                            queue_lane,
-                            request_id=request_id,
-                            effective_concurrency=effective_concurrency,
+                    reserve_has_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in reserve_sig.parameters.values()
+                    )
+                    reserve_kwargs: Dict[str, Any] = {"request_id": request_id}
+                    accepts_eff = (
+                        "effective_concurrency" in reserve_sig.parameters
+                        or reserve_has_var_kw
+                    )
+                    accepts_model = (
+                        "model" in reserve_sig.parameters or reserve_has_var_kw
+                    )
+                    accepts_model_conc = (
+                        "model_concurrency" in reserve_sig.parameters
+                        or reserve_has_var_kw
+                    )
+                    if accepts_eff:
+                        reserve_kwargs["effective_concurrency"] = (
+                            lane_effective_concurrency
+                            if accepts_model_conc
+                            else model_effective_concurrency
                         )
-                    else:
-                        queue_ticket = queue_manager.reserve(
-                            queue_lane, request_id=request_id
+                    if accepts_model:
+                        reserve_kwargs["model"] = queue_model_key
+                    if accepts_model_conc:
+                        reserve_kwargs["model_concurrency"] = (
+                            model_effective_concurrency
                         )
+                    queue_ticket = queue_manager.reserve(
+                        queue_lane, **reserve_kwargs
+                    )
                     if queue_ticket.initial_position > 0:
                         await self._update_request_log_progress(
                             request_log_state,
@@ -3329,6 +3389,7 @@ class GenerationHandler:
                 perf_trace["error"] = error_msg
                 debug_logger.log_warning(f"[GENERATION] 队列拒绝/超时: {error_msg}")
                 record_generation_result(generation_type, "failed", duration)
+                request_log_state["finalized"] = True
                 await self._log_request(
                     token_id=None,
                     operation=request_operation,
@@ -3346,11 +3407,15 @@ class GenerationHandler:
                     error_msg, status_code=503, retry_after=retry_after
                 )
                 return
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, GeneratorExit):
                 if queue_ticket is not None:
                     queue_ticket.abort(is_cancelled=True)
-                if not request_log_state.get("cancelled_recorded"):
+                if (
+                    not request_log_state.get("finalized")
+                    and not request_log_state.get("cancelled_recorded")
+                ):
                     request_log_state["cancelled_recorded"] = True
+                    request_log_state["finalized"] = True
                     error_msg = "生成已取消: 客户端连接已断开"
                     duration = time.time() - start_time
                     record_generation_result(
@@ -3392,39 +3457,46 @@ class GenerationHandler:
                 perf_trace["queue_position"] = queue_lease.initial_position
 
         try:
-            async for chunk in self._run_generation_attempts(
-                model=model,
-                model_config=model_config,
-                prompt=prompt,
-                images=images,
-                stream=stream,
-                video_media_id=video_media_id,
-                thinking_level=thinking_level,
-                segment_edits=segment_edits,
-                aspect_ratio_override=aspect_ratio_override,
-                count=count,
-                seed=seed,
-                video_bytes=video_bytes,
-                video_mime_type=video_mime_type,
-                video_duration_seconds=video_duration_seconds,
-                project_id_override=project_id_override,
-                project_name_override=project_name_override,
-                character_ids=character_ids,
-                reference_audio_id=reference_audio_id,
-                reference_audio_ids=reference_audio_ids,
-                generation_type=generation_type,
-                request_operation=request_operation,
-                request_payload=request_payload,
-                request_id=request_id,
-                start_time=start_time,
-                perf_trace=perf_trace,
-                response_state=response_state,
-                request_log_state=request_log_state,
+            async with contextlib.aclosing(
+                self._run_generation_attempts(
+                    model=model,
+                    model_config=model_config,
+                    prompt=prompt,
+                    images=images,
+                    stream=stream,
+                    video_media_id=video_media_id,
+                    thinking_level=thinking_level,
+                    segment_edits=segment_edits,
+                    aspect_ratio_override=aspect_ratio_override,
+                    count=count,
+                    seed=seed,
+                    video_bytes=video_bytes,
+                    video_mime_type=video_mime_type,
+                    video_duration_seconds=video_duration_seconds,
+                    project_id_override=project_id_override,
+                    project_name_override=project_name_override,
+                    character_ids=character_ids,
+                    reference_audio_id=reference_audio_id,
+                    reference_audio_ids=reference_audio_ids,
+                    generation_type=generation_type,
+                    request_operation=request_operation,
+                    request_payload=request_payload,
+                    request_id=request_id,
+                    start_time=start_time,
+                    perf_trace=perf_trace,
+                    response_state=response_state,
+                    request_log_state=request_log_state,
+                )
+            ) as attempts_gen:
+                async for chunk in attempts_gen:
+                    yield chunk
+        except (asyncio.CancelledError, GeneratorExit):
+            if (
+                not request_log_state.get("finalized")
+                and not request_log_state.get("cancelled_recorded")
             ):
-                yield chunk
-        except asyncio.CancelledError:
-            if not request_log_state.get("cancelled_recorded"):
                 request_log_state["cancelled_recorded"] = True
+                request_log_state["finalized"] = True
                 error_msg = "生成已取消: 客户端连接已断开"
                 duration = time.time() - start_time
                 record_generation_result(
@@ -3637,6 +3709,7 @@ class GenerationHandler:
                         "next_recovery_at": next_rec_at,
                     },
                 )
+                request_log_state["finalized"] = True
                 await self._log_request(
                     token_id=None,
                     operation=request_operation,
@@ -3659,7 +3732,9 @@ class GenerationHandler:
                 )
                 return
 
-            debug_logger.log_info(f"[GENERATION] 已选择Token: {token.id} ({token.email})")
+            selected_token_id = token.id
+            selected_token_ref = token
+            debug_logger.log_info(f"[GENERATION] 已选择Token: {selected_token_id} ({token.email})")
             try:
                 from .egress_failover import extract_proxy_policy
 
@@ -3669,15 +3744,16 @@ class GenerationHandler:
             except Exception:
                 pass
             pending_token_state["active"] = True
-            await self._update_request_log_progress(
-                request_log_state,
-                token_id=token.id,
-                status_text="token_selected",
-                progress=8,
-                response_extra={"token_email": token.email},
-            )
 
             try:
+                await self._update_request_log_progress(
+                    request_log_state,
+                    token_id=selected_token_id,
+                    status_text="token_selected",
+                    progress=8,
+                    response_extra={"token_email": token.email},
+                )
+
                 # 3. 确保AT有效
                 debug_logger.log_info(f"[GENERATION] 检查Token AT有效性...")
                 if stream:
@@ -3685,7 +3761,7 @@ class GenerationHandler:
 
                 await self._update_request_log_progress(
                     request_log_state,
-                    token_id=token.id,
+                    token_id=selected_token_id,
                     status_text="token_ready",
                     progress=15,
                 )
@@ -3696,9 +3772,25 @@ class GenerationHandler:
                 )
                 if not token:
                     error_msg = "Token AT无效或刷新失败"
+                    duration = time.time() - start_time
                     debug_logger.log_error(f"[GENERATION] {error_msg}")
                     record_generation_result(
-                        generation_type, "failed", time.time() - start_time
+                        generation_type, "failed", duration
+                    )
+                    perf_trace["status"] = "failed"
+                    perf_trace["total_ms"] = int(duration * 1000)
+                    perf_trace["error"] = error_msg
+                    request_log_state["finalized"] = True
+                    await self._log_request(
+                        selected_token_id,
+                        request_operation,
+                        request_payload,
+                        {"error": error_msg, "performance": perf_trace},
+                        503,
+                        duration,
+                        log_id=request_log_state.get("id"),
+                        status_text="failed",
+                        progress=request_log_state.get("progress", 0),
                     )
                     if stream:
                         yield self._create_stream_chunk(f"错误: {error_msg}\n")
@@ -3716,9 +3808,25 @@ class GenerationHandler:
                         + " 账号: "
                         + model
                     )
+                    duration = time.time() - start_time
                     debug_logger.log_error(f"[GENERATION] {error_msg}")
                     record_generation_result(
-                        generation_type, "failed", time.time() - start_time
+                        generation_type, "failed", duration
+                    )
+                    perf_trace["status"] = "failed"
+                    perf_trace["total_ms"] = int(duration * 1000)
+                    perf_trace["error"] = error_msg
+                    request_log_state["finalized"] = True
+                    await self._log_request(
+                        selected_token_id,
+                        request_operation,
+                        request_payload,
+                        {"error": error_msg, "performance": perf_trace},
+                        403,
+                        duration,
+                        log_id=request_log_state.get("id"),
+                        status_text="failed",
+                        progress=request_log_state.get("progress", 0),
                     )
                     if stream:
                         yield self._create_stream_chunk(f"错误: {error_msg}\n")
@@ -3826,88 +3934,103 @@ class GenerationHandler:
                 generation_pipeline_started_at = time.time()
                 if generation_type == "image":
                     debug_logger.log_info(f"[GENERATION] 开始图片生成流程...")
-                    async for chunk in self._handle_image_generation(
-                        token,
-                        project_id,
-                        model_config,
-                        prompt,
-                        images,
-                        stream,
-                        perf_trace=perf_trace,
-                        generation_result=generation_result,
-                        response_state=response_state,
-                        request_log_state=request_log_state,
-                        pending_token_state=pending_token_state,
-                        thinking_level=thinking_level,
-                        segment_edits=segment_edits,
-                        aspect_ratio_override=aspect_ratio_override,
-                        count=count,
-                        seed=seed,
-                        character_ids=character_ids,
-                    ):
-                        yield chunk
+                    async with contextlib.aclosing(
+                        self._handle_image_generation(
+                            token,
+                            project_id,
+                            model_config,
+                            prompt,
+                            images,
+                            stream,
+                            perf_trace=perf_trace,
+                            generation_result=generation_result,
+                            response_state=response_state,
+                            request_log_state=request_log_state,
+                            pending_token_state=pending_token_state,
+                            thinking_level=thinking_level,
+                            segment_edits=segment_edits,
+                            aspect_ratio_override=aspect_ratio_override,
+                            count=count,
+                            seed=seed,
+                            character_ids=character_ids,
+                        )
+                    ) as pipeline_gen:
+                        async for chunk in pipeline_gen:
+                            yield chunk
                 elif generation_type == "svg":
                     debug_logger.log_info(f"[GENERATION] 开始分层 SVG 生成流程...")
-                    async for chunk in self._handle_svg_generation(
-                        token,
-                        project_id,
-                        prompt,
-                        images,
-                        stream,
-                        aspect_ratio=aspect_ratio_override,
-                        generation_result=generation_result,
-                        response_state=response_state,
-                    ):
-                        yield chunk
+                    async with contextlib.aclosing(
+                        self._handle_svg_generation(
+                            token,
+                            project_id,
+                            prompt,
+                            images,
+                            stream,
+                            aspect_ratio=aspect_ratio_override,
+                            generation_result=generation_result,
+                            response_state=response_state,
+                        )
+                    ) as pipeline_gen:
+                        async for chunk in pipeline_gen:
+                            yield chunk
                 elif generation_type == "layers":
                     debug_logger.log_info(f"[GENERATION] 开始图像拆图层流程...")
-                    async for chunk in self._handle_layers_generation(
-                        token,
-                        project_id,
-                        prompt,
-                        images,
-                        stream,
-                        generation_result=generation_result,
-                        response_state=response_state,
-                    ):
-                        yield chunk
+                    async with contextlib.aclosing(
+                        self._handle_layers_generation(
+                            token,
+                            project_id,
+                            prompt,
+                            images,
+                            stream,
+                            generation_result=generation_result,
+                            response_state=response_state,
+                        )
+                    ) as pipeline_gen:
+                        async for chunk in pipeline_gen:
+                            yield chunk
                 elif generation_type == "segments":
                     debug_logger.log_info(f"[GENERATION] 开始图像对象分割流程...")
-                    async for chunk in self._handle_segments_generation(
-                        token,
-                        project_id,
-                        images,
-                        stream,
-                        generation_result=generation_result,
-                        response_state=response_state,
-                    ):
-                        yield chunk
+                    async with contextlib.aclosing(
+                        self._handle_segments_generation(
+                            token,
+                            project_id,
+                            images,
+                            stream,
+                            generation_result=generation_result,
+                            response_state=response_state,
+                        )
+                    ) as pipeline_gen:
+                        async for chunk in pipeline_gen:
+                            yield chunk
                 else:  # video
                     debug_logger.log_info(f"[GENERATION] 开始视频生成流程...")
-                    async for chunk in self._handle_video_generation(
-                        token,
-                        project_id,
-                        model_config,
-                        prompt,
-                        images,
-                        stream,
-                        perf_trace=perf_trace,
-                        generation_result=generation_result,
-                        response_state=response_state,
-                        request_log_state=request_log_state,
-                        pending_token_state=pending_token_state,
-                        video_media_id=video_media_id,
-                        video_bytes=video_bytes,
-                        video_mime_type=video_mime_type,
-                        video_duration_seconds=video_duration_seconds,
-                        aspect_ratio_override=aspect_ratio_override,
-                        count=count,
-                        seed=seed,
-                        character_ids=character_ids,
-                        reference_audio_id=reference_audio_id,
-                        reference_audio_ids=reference_audio_ids,
-                    ):
-                        yield chunk
+                    async with contextlib.aclosing(
+                        self._handle_video_generation(
+                            token,
+                            project_id,
+                            model_config,
+                            prompt,
+                            images,
+                            stream,
+                            perf_trace=perf_trace,
+                            generation_result=generation_result,
+                            response_state=response_state,
+                            request_log_state=request_log_state,
+                            pending_token_state=pending_token_state,
+                            video_media_id=video_media_id,
+                            video_bytes=video_bytes,
+                            video_mime_type=video_mime_type,
+                            video_duration_seconds=video_duration_seconds,
+                            aspect_ratio_override=aspect_ratio_override,
+                            count=count,
+                            seed=seed,
+                            character_ids=character_ids,
+                            reference_audio_id=reference_audio_id,
+                            reference_audio_ids=reference_audio_ids,
+                        )
+                    ) as pipeline_gen:
+                        async for chunk in pipeline_gen:
+                            yield chunk
                 perf_trace["generation_pipeline_ms"] = int(
                     (time.time() - generation_pipeline_started_at) * 1000
                 )
@@ -3961,8 +4084,9 @@ class GenerationHandler:
                     prompt_for_log = (
                         prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
                     )
+                    request_log_state["finalized"] = True
                     await self._log_request(
-                        token.id if token else None,
+                        token.id if token else selected_token_id,
                         request_operation,
                         request_payload,
                         {"error": error_msg, "performance": perf_trace},
@@ -4058,6 +4182,7 @@ class GenerationHandler:
                     f"video_slot_wait={video_perf.get('slot_wait_ms', 0)}ms"
                 )
 
+                request_log_state["finalized"] = True
                 await self._log_request(
                     token.id,
                     request_operation,
@@ -4070,9 +4195,13 @@ class GenerationHandler:
                     progress=100,
                 )
 
-            except asyncio.CancelledError:
-                if not request_log_state.get("cancelled_recorded"):
+            except (asyncio.CancelledError, GeneratorExit):
+                if (
+                    not request_log_state.get("finalized")
+                    and not request_log_state.get("cancelled_recorded")
+                ):
                     request_log_state["cancelled_recorded"] = True
+                    request_log_state["finalized"] = True
                     error_msg = "生成已取消: 客户端连接已断开"
                     debug_logger.log_warning(f"[GENERATION] ⚠️ {error_msg}")
                     duration = time.time() - start_time
@@ -4084,7 +4213,7 @@ class GenerationHandler:
                     perf_trace["error"] = error_msg
                     try:
                         logged_id = await self._log_request(
-                            token.id if token else None,
+                            token.id if token is not None else selected_token_id,
                             request_operation if generation_type else "generate_unknown",
                             request_payload if "request_payload" in locals() else {"model": model},
                             {"error": error_msg, "performance": perf_trace},
@@ -4436,8 +4565,9 @@ class GenerationHandler:
                 prompt_for_log = (
                     prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
                 )
+                request_log_state["finalized"] = True
                 await self._log_request(
-                    token.id if token else None,
+                    token.id if token is not None else selected_token_id,
                     request_operation if generation_type else "generate_unknown",
                     request_payload if "request_payload" in locals() else {"model": model},
                     {"error": error_msg, "performance": perf_trace},
@@ -4455,20 +4585,22 @@ class GenerationHandler:
                     retry_after=final_retry_after,
                 )
             finally:
-                if token is not None and hasattr(self.token_manager, "persist_rotated_cookies"):
+                cookie_token = token if token is not None else selected_token_ref
+                if cookie_token is not None and hasattr(self.token_manager, "persist_rotated_cookies"):
                     try:
-                        await self.token_manager.persist_rotated_cookies(token)
+                        await self.token_manager.persist_rotated_cookies(cookie_token)
                     except Exception:
                         pass
-                if token and self.load_balancer and hasattr(self.load_balancer, "release_probe_lease"):
+                release_token_id = token.id if token is not None else selected_token_id
+                if release_token_id is not None and self.load_balancer and hasattr(self.load_balancer, "release_probe_lease"):
                     self.load_balancer.release_probe_lease(
-                        token.id,
+                        release_token_id,
                         scope="video" if generation_type == "video" else "image",
                         model=model,
                     )
-                if pending_token_state.get("active") and token and self.load_balancer:
+                if pending_token_state.get("active") and release_token_id is not None and self.load_balancer:
                     await self.load_balancer.release_pending(
-                        token.id,
+                        release_token_id,
                         for_image_generation=(generation_type != "video"),
                         for_video_generation=(generation_type == "video"),
                     )
@@ -4680,6 +4812,14 @@ class GenerationHandler:
             self.flow_client.clear_request_fingerprint()
 
         token = await self.token_manager.ensure_valid_token(token)
+        if not token:
+            return {
+                "success": False,
+                "recovered": False,
+                "token_id": token_id,
+                "model": model_key,
+                "error": f"Token #{token_id} AT invalid or refresh failed",
+            }
         await self._refresh_token_credentials_snapshot(token)
         project_id = await self.token_manager.ensure_project_exists(token.id)
         family = normalize_quota_model_family(model_key) or model_key
@@ -4708,7 +4848,7 @@ class GenerationHandler:
             if hasattr(self.token_manager, "record_usage"):
                 await self.token_manager.record_usage(token.id, is_video=False)
             if hasattr(self.token_manager, "record_success"):
-                await self.token_manager.record_success(token.id, is_video=False)
+                await self.token_manager.record_success(token.id)
             elapsed_ms = int(round((time.monotonic() - started) * 1000))
             cleared = False
             if self.load_balancer is not None:
@@ -5335,6 +5475,7 @@ class GenerationHandler:
             future = loop.create_future()
             _UPLOADED_IMAGE_INFLIGHT[cache_key] = future
 
+        original_cookies = str(getattr(token, "google_cookies", None) or "").strip()
         try:
             media_id = await self.flow_client.upload_image(
                 token.at,
@@ -5342,7 +5483,7 @@ class GenerationHandler:
                 aspect_ratio,
                 project_id=project_id,
                 token_id=token_id,
-                google_cookies=getattr(token, "google_cookies", None),
+                google_cookies=original_cookies or None,
             )
             if cache_enabled and cache_key is not None and media_id:
                 self._cache_uploaded_image_l1(cache_key, media_id)
@@ -5371,6 +5512,27 @@ class GenerationHandler:
                     future.exception()
             raise
         finally:
+            if original_cookies and hasattr(self.flow_client, "get_updated_flow_cookies"):
+                try:
+                    updated_cookies = str(
+                        self.flow_client.get_updated_flow_cookies(original_cookies) or ""
+                    ).strip()
+                except Exception:
+                    updated_cookies = ""
+                if updated_cookies and updated_cookies != original_cookies:
+                    tm = getattr(self, "token_manager", None)
+                    if tm is not None and hasattr(tm, "persist_rotated_cookies"):
+                        try:
+                            await tm.persist_rotated_cookies(
+                                token, original_cookies=original_cookies
+                            )
+                        except TypeError:
+                            try:
+                                await tm.persist_rotated_cookies(token)
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass
             if (
                 future is not None
                 and cache_key is not None
@@ -5403,16 +5565,41 @@ class GenerationHandler:
         # Deduplicate identical images within the same request so repeated reference
         # frames only trigger a single upload + reCAPTCHA solve.
         unique_tasks: Dict[str, asyncio.Task] = {}
+        rotated_cookie_snapshots: List[Tuple[str, str]] = []
+        parent_original_cookies = str(
+            getattr(token, "google_cookies", None) or ""
+        ).strip()
 
         async def _upload_unique(image_bytes: bytes) -> Tuple[str, bool]:
             async with semaphore:
-                return await self._upload_image_cached(
-                    token=token,
-                    project_id=project_id,
-                    image_bytes=image_bytes,
-                    aspect_ratio=aspect_ratio,
-                    bypass_cache=bypass_cache,
-                )
+                task_orig_cookies = str(
+                    getattr(token, "google_cookies", None) or ""
+                ).strip()
+                try:
+                    return await self._upload_image_cached(
+                        token=token,
+                        project_id=project_id,
+                        image_bytes=image_bytes,
+                        aspect_ratio=aspect_ratio,
+                        bypass_cache=bypass_cache,
+                    )
+                finally:
+                    if task_orig_cookies and hasattr(
+                        self.flow_client, "get_updated_flow_cookies"
+                    ):
+                        try:
+                            task_updated = str(
+                                self.flow_client.get_updated_flow_cookies(
+                                    task_orig_cookies
+                                )
+                                or ""
+                            ).strip()
+                        except Exception:
+                            task_updated = ""
+                        if task_updated and task_updated != task_orig_cookies:
+                            rotated_cookie_snapshots.append(
+                                (task_orig_cookies, task_updated)
+                            )
 
         ordered_hashes: List[str] = []
         is_duplicate_slot: List[bool] = []
@@ -5425,7 +5612,40 @@ class GenerationHandler:
                 is_duplicate_slot.append(False)
                 unique_tasks[digest] = asyncio.create_task(_upload_unique(image_bytes))
 
-        unique_results = await asyncio.gather(*unique_tasks.values())
+        tasks = list(unique_tasks.values())
+        try:
+            try:
+                unique_results = await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+        finally:
+            if rotated_cookie_snapshots:
+                try:
+                    from .browser_cookie_utils import (
+                        merge_same_session_google_cookies,
+                    )
+
+                    merged_cookies = parent_original_cookies or rotated_cookie_snapshots[0][0]
+                    for _, snap_updated in rotated_cookie_snapshots:
+                        try:
+                            candidate = merge_same_session_google_cookies(
+                                merged_cookies, snap_updated
+                            )
+                            if candidate:
+                                merged_cookies = candidate
+                        except Exception:
+                            merged_cookies = snap_updated
+                    ctx_var = getattr(self.flow_client, "_flow_cookie_storage_ctx", None)
+                    if ctx_var is not None and merged_cookies:
+                        base_orig = parent_original_cookies or rotated_cookie_snapshots[0][0]
+                        ctx_var.set((base_orig, merged_cookies))
+                except Exception:
+                    pass
+
         hash_to_result = dict(zip(unique_tasks.keys(), unique_results))
 
         ordered_media_ids: List[str] = []
@@ -6942,18 +7162,21 @@ class GenerationHandler:
 
             # 如果是 extend，传入源视频 media_id 用于后续拼接
             extend_source_id = video_media_id if video_type == "extend" else None
-            async for chunk in self._poll_video_result(
-                token,
-                project_id,
-                operations,
-                stream,
-                upsample_config,
-                generation_result,
-                response_state,
-                request_log_state,
-                extend_source_media_id=extend_source_id,
-            ):
-                yield chunk
+            async with contextlib.aclosing(
+                self._poll_video_result(
+                    token,
+                    project_id,
+                    operations,
+                    stream,
+                    upsample_config,
+                    generation_result,
+                    response_state,
+                    request_log_state,
+                    extend_source_media_id=extend_source_id,
+                )
+            ) as poll_gen:
+                async for chunk in poll_gen:
+                    yield chunk
 
         finally:
             pass
@@ -7462,17 +7685,20 @@ class GenerationHandler:
                                     )
 
                                 # 递归轮询放大结果（不再放大）
-                                async for chunk in self._poll_video_result(
-                                    token,
-                                    project_id,
-                                    upsample_operations,
-                                    stream,
-                                    None,
-                                    generation_result,
-                                    response_state,
-                                    request_log_state,
-                                ):
-                                    yield chunk
+                                async with contextlib.aclosing(
+                                    self._poll_video_result(
+                                        token,
+                                        project_id,
+                                        upsample_operations,
+                                        stream,
+                                        None,
+                                        generation_result,
+                                        response_state,
+                                        request_log_state,
+                                    )
+                                ) as upsample_poll_gen:
+                                    async for chunk in upsample_poll_gen:
+                                        yield chunk
                                 return
                             elif isinstance(direct_media, dict) and (
                                 direct_media.get("videoUrl")

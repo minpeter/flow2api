@@ -2244,15 +2244,19 @@ class FlowFrontendMixin:
             and not (requested_path == "/about" or requested_path.startswith("/about/"))
         ):
             raise RuntimeError(
-                "Flow 登录认证失败：identity_recheck_required — 登录态被重定向至 /about "
-                f"(code={response.status_code})"
+                "Flow frontend bootstrap redirected to /about "
+                f"(identity_recheck_required, code={response.status_code})"
             )
-        if response.status_code in {401, 403} or (
+        if response.status_code == 401 or (
             response_host and response_host != "flow.google.com"
         ):
             raise RuntimeError(
                 "Flow 登录认证失败：Google Cookie 已失效、不完整，或登录态被重定向 "
                 f"(code={response.status_code})"
+            )
+        if response.status_code == 403:
+            raise RuntimeError(
+                "Flow frontend bootstrap blocked: HTTP 403 (possible WAF or egress proxy block)"
             )
         if response.status_code >= 400:
             raise RuntimeError(
