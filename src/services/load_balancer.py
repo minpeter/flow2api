@@ -1207,12 +1207,30 @@ class LoadBalancer:
             # 4. has free concurrency slot -> 5. warm upload-cache affinity (saves 40-90s/req when healthy & free) ->
             # 6. lowest inflight -> 7. most remaining slots -> 8. healthier score bucket ->
             # 9. LRU (oldest last_used_mono) -> 10. least used in current 24h window -> 11. random tie-break
+            healthy_pool = [
+                item
+                for item in available_tokens
+                if not item["needs_refresh"]
+                and not item["soft_capped"]
+                and item["cooldown_rank"][0] == 0
+                and (item["remaining"] is None or item["remaining"] > 0)
+            ] or available_tokens
+            min_inflight = min(item["inflight"] for item in healthy_pool)
+
             def _default_sort_key(item: Dict[str, Any]):
                 has_free_slot = item["remaining"] is None or item["remaining"] > 0
+                # Allow upload-cache affinity at equal load, or up to 1-request overlap
+                # (inflight=1 vs idle 0) so burst traffic spills across idle tokens even
+                # when per-token concurrency is unlimited (remaining is None).
+                within_affinity_load_cap = (
+                    item["inflight"] <= min_inflight
+                    or (item["inflight"] == min_inflight + 1 and item["inflight"] < 2)
+                )
                 is_affinity = (
                     preferred_tiebreak_token_id is not None
                     and item["token"].id == preferred_tiebreak_token_id
                     and has_free_slot
+                    and within_affinity_load_cap
                     and not item["soft_capped"]
                     and item["health_score"] >= 0.7
                     and item["cooldown_rank"][0] == 0

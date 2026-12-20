@@ -930,6 +930,91 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
             PAYGATE_TIER_TWO,
         )
 
+    async def test_token_browser_prewarm_warm_tab_unpacks_shared_browser_tuple(self):
+        tb = TokenBrowser(0, "/tmp/test-prewarm-slot-0", db=None)
+        fake_page = SimpleNamespace(
+            is_closed=lambda: False,
+            add_init_script=AsyncMock(),
+            close=AsyncMock(),
+        )
+        fake_context = SimpleNamespace(new_page=AsyncMock(return_value=fake_page))
+        tb._get_or_create_shared_browser = AsyncMock(
+            return_value=("pw", "browser", fake_context)
+        )
+        tb._apply_browser_environment_patch = AsyncMock()
+        tb._prepare_flow_runtime_page = AsyncMock(return_value=True)
+
+        ok = await tb.prewarm_warm_tab(
+            "proj-1", "site-key", token_id=1, token_proxy_url=None
+        )
+        self.assertTrue(ok)
+        fake_context.new_page.assert_awaited_once()
+        self.assertIs(tb._warm_page, fake_page)
+        self.assertEqual(tb._warm_page_solve_count, 0)
+        self.assertTrue(tb._is_warm_page_reusable("proj-1", 1, "UPLOAD_IMAGE"))
+
+    async def test_affinity_load_cap_spills_unlimited_concurrency_burst(self):
+        from src.services.concurrency_manager import ConcurrencyManager
+        from src.services.load_balancer import LoadBalancer
+
+        t1 = Token(
+            id=1, st="s1", email="t1@example.com",
+            user_paygate_tier="PAYGATE_TIER_TWO", is_active=True,
+            image_enabled=True, image_concurrency=-1,
+        )
+        t2 = Token(
+            id=2, st="s2", email="t2@example.com",
+            user_paygate_tier="PAYGATE_TIER_TWO", is_active=True,
+            image_enabled=True, image_concurrency=-1,
+        )
+        tm = SimpleNamespace(
+            get_active_tokens=AsyncMock(return_value=[t1, t2]),
+            ensure_valid_token=AsyncMock(side_effect=lambda t: t),
+            needs_at_refresh=MagicMock(return_value=False),
+            db=None,
+        )
+        cm = ConcurrencyManager()
+        await cm.initialize([t1, t2])
+        lb = LoadBalancer(tm, cm)
+        lb._check_extension_route = AsyncMock(return_value=(True, ""))
+
+        with patch("src.services.load_balancer.config") as mock_cfg:
+            mock_cfg.call_logic_mode = "default"
+            # (0, 0) -> affinity token 1 wins
+            s1 = await lb.select_token(
+                for_image_generation=True, model="nano-banana-3",
+                track_pending=True, preferred_tiebreak_token_id=1,
+            )
+            self.assertEqual(s1.id, 1)
+
+            # (1, 0) -> 1-level overlap allowed on warm token 1
+            s2 = await lb.select_token(
+                for_image_generation=True, model="nano-banana-3",
+                track_pending=True, preferred_tiebreak_token_id=1,
+            )
+            self.assertEqual(s2.id, 1)
+
+            # (2, 0) -> MUST spill to idle token 2 instead of piling onto token 1!
+            s3 = await lb.select_token(
+                for_image_generation=True, model="nano-banana-3",
+                track_pending=True, preferred_tiebreak_token_id=1,
+            )
+            self.assertEqual(s3.id, 2)
+
+            # (2, 1) -> STILL spills to token 2 to balance (2, 2)
+            s4 = await lb.select_token(
+                for_image_generation=True, model="nano-banana-3",
+                track_pending=True, preferred_tiebreak_token_id=1,
+            )
+            self.assertEqual(s4.id, 2)
+
+            # (2, 2) -> equal load again, affinity tiebreak picks token 1
+            s5 = await lb.select_token(
+                for_image_generation=True, model="nano-banana-3",
+                track_pending=True, preferred_tiebreak_token_id=1,
+            )
+            self.assertEqual(s5.id, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

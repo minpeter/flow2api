@@ -2498,7 +2498,7 @@ class TokenBrowser:
         """Pre-open and warm a Flow runtime page on this browser slot without executing a solve."""
         if not self._is_warm_tab_enabled() or self._get_warm_tab_max_solves() <= 1:
             return False
-        async with self._lock:
+        async with self._semaphore:
             if self.has_warm_page():
                 return True
             effective_token_id = (
@@ -2506,9 +2506,14 @@ class TokenBrowser:
                 if token_id is not None
                 else getattr(self, "_shared_bound_token_id", None)
             )
-            context = await self._get_or_create_shared_browser(
+            shared = await self._get_or_create_shared_browser(
                 token_proxy_url=token_proxy_url,
                 token_id=effective_token_id,
+            )
+            context = (
+                shared[2]
+                if isinstance(shared, tuple) and len(shared) >= 3
+                else shared
             )
             if not context:
                 return False
@@ -4062,6 +4067,9 @@ class BrowserCaptchaService:
 
             chosen_slot: Optional[int] = None
             async with self._slot_condition:
+                # Never compete with queued live captcha traffic.
+                if self._slot_waiters:
+                    continue
                 # Prefer already-bound slot for this token; otherwise an unbound/cold idle slot.
                 fallback_slot: Optional[int] = None
                 for slot_id in range(self._browser_count):
@@ -4108,6 +4116,10 @@ class BrowserCaptchaService:
                 )
             finally:
                 await self._release_slot_reservation(chosen_slot)
+        if targets:
+            print(
+                f"Warm Tab background prewarm finished ({warmed}/{len(targets)} slots ready)"
+            )
         return warmed
 
     def _is_slot_busy_for_allocation(self, slot_id: int) -> bool:
