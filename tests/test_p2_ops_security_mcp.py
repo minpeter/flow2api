@@ -657,6 +657,107 @@ class TestZzl0zeGetMediaAndPredictMimeFixes(unittest.IsolatedAsyncioTestCase):
         finally:
             routes.set_generation_handler(orig_handler)
 
+    async def test_image_tool_context_resolves_media_owner_via_get_media_fallback(self):
+        from src.api import routes
+
+        t1 = SimpleNamespace(
+            id=1,
+            at="at-1",
+            is_active=True,
+            image_enabled=True,
+            google_cookies="c1",
+            current_project_id="p1",
+        )
+        t2 = SimpleNamespace(
+            id=2,
+            at="at-2",
+            is_active=True,
+            image_enabled=True,
+            google_cookies="c2",
+            current_project_id="p2",
+        )
+
+        fake_db = MagicMock()
+        fake_db.get_active_tokens = AsyncMock(return_value=[t1, t2])
+
+        fake_flow_client = MagicMock()
+        fake_flow_client.clear_request_fingerprint = MagicMock()
+
+        async def fake_get_media(at, media_id, **kwargs):
+            if kwargs.get("token_id") == 1:
+                raise RuntimeError("Flow frontend RPC rejected: rpc=as29s, code=[5]")
+            return {
+                "name": media_id,
+                "projectId": "p2-real",
+                "imageUrl": "https://flow-content.google/image/img-owned-by-2",
+                "videoUrl": "",
+            }
+
+        fake_flow_client.get_media = AsyncMock(side_effect=fake_get_media)
+
+        fake_tm = MagicMock()
+        fake_tm.db = fake_db
+        fake_tm.get_token = AsyncMock(side_effect=lambda tid: t2 if tid == 2 else t1)
+        fake_tm.ensure_valid_token = AsyncMock(side_effect=lambda tok: tok)
+        fake_tm.ensure_project_exists = AsyncMock(return_value="p-fallback")
+
+        fake_lb = MagicMock()
+        fake_lb.select_token = AsyncMock(return_value=t1)
+
+        fake_handler = MagicMock()
+        fake_handler.db = fake_db
+        fake_handler.flow_client = fake_flow_client
+        fake_handler.token_manager = fake_tm
+        fake_handler.load_balancer = fake_lb
+        fake_handler._get_video_media_origin = AsyncMock(return_value=None)
+        fake_handler._record_video_media_origin = AsyncMock()
+        fake_handler._refresh_token_credentials_snapshot = AsyncMock()
+
+        orig_handler = routes.generation_handler
+        routes.set_generation_handler(fake_handler)
+        try:
+            _, token, project_id, media_id = await routes._prepare_flow_image_tool_context(
+                media_id="img-owned-by-2",
+                require_media=True,
+            )
+            self.assertEqual(token.id, 2)
+            self.assertEqual(project_id, "p2-real")
+            self.assertEqual(media_id, "img-owned-by-2")
+            fake_lb.select_token.assert_not_awaited()
+            fake_handler._record_video_media_origin.assert_awaited_once_with(
+                "img-owned-by-2", 2, "p2-real"
+            )
+        finally:
+            routes.set_generation_handler(orig_handler)
+
+    def test_openai_video_job_model_resolves_360p_from_size_and_image_size(self):
+        from src.api import routes
+
+        self.assertEqual(
+            routes._resolve_openai_video_job_model(
+                "omni-1.2-flash", size="640x360", seconds="3"
+            ),
+            "omni-1.2-flash-3s-landscape-360p",
+        )
+        self.assertEqual(
+            routes._resolve_openai_video_job_model(
+                "omni-1.2-flash", size="360x640", seconds="3"
+            ),
+            "omni-1.2-flash-3s-portrait-360p",
+        )
+        self.assertEqual(
+            routes._resolve_openai_video_job_model(
+                "omni-1.2-flash", size="16:9", seconds="3", image_size="360p"
+            ),
+            "omni-1.2-flash-3s-landscape-360p",
+        )
+        self.assertEqual(
+            routes._resolve_openai_video_job_model(
+                "veo-3.1-lite", size="1280x720", seconds="4"
+            ),
+            "veo-3.1-lite-4s-landscape",
+        )
+
 
 class TestP2DeadCodeRemoved(unittest.TestCase):
     def test_no_duplicate_methods_in_generation_handler_or_flow_client(self):

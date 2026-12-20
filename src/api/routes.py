@@ -3137,30 +3137,97 @@ async def _prepare_flow_image_tool_context(
     handler = _ensure_generation_handler()
     if hasattr(handler.flow_client, "clear_request_fingerprint"):
         handler.flow_client.clear_request_fingerprint()
-    token = await handler.load_balancer.select_token(
-        for_image_generation=True,
-        model=model_for_tier,
-        reserve=False,
-        enforce_concurrency_filter=False,
-        track_pending=False,
-    )
-    if not token:
-        reason = None
-        if hasattr(handler.load_balancer, "get_unavailable_reason"):
-            reason = await handler.load_balancer.get_unavailable_reason(
-                for_image_generation=True,
-                model=model_for_tier,
-            )
-        raise HTTPException(status_code=503, detail=reason or "No available Flow token")
 
-    token = await handler.token_manager.ensure_valid_token(token)
-    if not token:
-        raise HTTPException(status_code=503, detail="Failed to validate Flow token")
+    resolved_media_id = (media_id or "").strip() or None
+    token = None
+    project_id = None
+
+    # When an existing Flow mediaId is supplied (e.g. SPrCad upsample, segments,
+    # decompose-layers), resolve its true owner token and projectId so multi-token
+    # pools never send another account's mediaId (which Google rejects with code=[3]).
+    if resolved_media_id:
+        origin = (
+            await handler._get_video_media_origin(resolved_media_id)
+            if hasattr(handler, "_get_video_media_origin")
+            else None
+        )
+        if origin and origin[0] is not None and hasattr(handler.token_manager, "get_token"):
+            try:
+                cand = await handler.token_manager.get_token(int(origin[0]))
+                if cand and getattr(cand, "is_active", True):
+                    cand = await handler.token_manager.ensure_valid_token(cand)
+                    if cand:
+                        token = cand
+                        project_id = origin[1] or None
+            except Exception:
+                token = None
+
+        if token is None and hasattr(handler.flow_client, "get_media"):
+            db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
+            if db is not None and hasattr(db, "get_active_tokens"):
+                try:
+                    candidates = await db.get_active_tokens()
+                except Exception:
+                    candidates = []
+                for cand in candidates or []:
+                    if not cand or not getattr(cand, "image_enabled", True):
+                        continue
+                    try:
+                        cand = await handler.token_manager.ensure_valid_token(cand)
+                        if not cand:
+                            continue
+                        if hasattr(handler, "_refresh_token_credentials_snapshot"):
+                            await handler._refresh_token_credentials_snapshot(cand)
+                        media_res = await handler.flow_client.get_media(
+                            cand.at,
+                            resolved_media_id,
+                            google_cookies=getattr(cand, "google_cookies", None),
+                            token_id=cand.id,
+                            project_id=getattr(cand, "current_project_id", None),
+                        )
+                        if isinstance(media_res, dict) and (
+                            media_res.get("projectId")
+                            or media_res.get("imageUrl")
+                            or media_res.get("videoUrl")
+                        ):
+                            token = cand
+                            project_id = str(media_res.get("projectId") or "").strip() or None
+                            if project_id and hasattr(handler, "_record_video_media_origin"):
+                                try:
+                                    await handler._record_video_media_origin(
+                                        resolved_media_id, token.id, project_id
+                                    )
+                                except Exception:
+                                    pass
+                            break
+                    except Exception:
+                        continue
+
+    if token is None:
+        token = await handler.load_balancer.select_token(
+            for_image_generation=True,
+            model=model_for_tier,
+            reserve=False,
+            enforce_concurrency_filter=False,
+            track_pending=False,
+        )
+        if not token:
+            reason = None
+            if hasattr(handler.load_balancer, "get_unavailable_reason"):
+                reason = await handler.load_balancer.get_unavailable_reason(
+                    for_image_generation=True,
+                    model=model_for_tier,
+                )
+            raise HTTPException(status_code=503, detail=reason or "No available Flow token")
+
+        token = await handler.token_manager.ensure_valid_token(token)
+        if not token:
+            raise HTTPException(status_code=503, detail="Failed to validate Flow token")
     if hasattr(handler, "_refresh_token_credentials_snapshot"):
         await handler._refresh_token_credentials_snapshot(token)
 
-    project_id = await handler.token_manager.ensure_project_exists(token.id)
-    resolved_media_id = (media_id or "").strip() or None
+    if not project_id:
+        project_id = await handler.token_manager.ensure_project_exists(token.id)
     if not resolved_media_id and image:
         image_bytes = await _load_flow_tool_image_bytes(image)
         upload_aspect = _normalize_tool_aspect_ratio(aspect_ratio) or "IMAGE_ASPECT_RATIO_LANDSCAPE"
@@ -4660,6 +4727,7 @@ def _resolve_openai_video_job_model(
     *,
     size: Optional[str] = None,
     seconds: Optional[Any] = None,
+    image_size: Optional[str] = None,
     has_images: bool = False,
     remix: bool = False,
 ) -> str:
@@ -4675,6 +4743,7 @@ def _resolve_openai_video_job_model(
         base = aliases.get(raw.lower(), raw or "omni-1.2-flash")
 
     aspect = None
+    inferred_res = str(image_size or "").strip().lower() or None
     size_norm = str(size or "").strip().lower()
     if size_norm:
         if "x" in size_norm:
@@ -4682,12 +4751,22 @@ def _resolve_openai_video_job_model(
             try:
                 w, h = int(parts[0]), int(parts[1])
                 aspect = "9:16" if h > w else "16:9"
+                short_edge = min(w, h)
+                if not inferred_res:
+                    if short_edge <= 400:
+                        inferred_res = "360p"
+                    elif short_edge >= 2160:
+                        inferred_res = "4k"
+                    elif short_edge >= 1080:
+                        inferred_res = "1080p"
             except Exception:
                 aspect = None
         elif size_norm in {"portrait", "9:16"}:
             aspect = "9:16"
         elif size_norm in {"landscape", "16:9"}:
             aspect = "16:9"
+        elif size_norm in {"360p", "720p", "1080p", "4k"} and not inferred_res:
+            inferred_res = size_norm
 
     dur = None
     if seconds is not None and str(seconds).strip():
@@ -4697,20 +4776,30 @@ def _resolve_openai_video_job_model(
             dur = None
 
     class _VideoReqStub:
-        def __init__(self, ar, d):
+        def __init__(self, ar, d, res):
             self.aspect_ratio = ar
             self.duration = d
-            self.generationConfig = (
-                {"videoConfig": {"durationSeconds": d}} if d is not None else None
-            )
+            self.image_size = res
+            gen_cfg: Dict[str, Any] = {}
+            if d is not None:
+                gen_cfg["videoConfig"] = {"durationSeconds": d}
+            if res:
+                gen_cfg["imageSize"] = res
+            self.generationConfig = gen_cfg or None
             self.model_extra = {
-                k: v for k, v in (("aspectRatio", ar), ("durationSeconds", d)) if v is not None
+                k: v
+                for k, v in (
+                    ("aspectRatio", ar),
+                    ("durationSeconds", d),
+                    ("imageSize", res),
+                )
+                if v is not None
             }
             self.__pydantic_extra__ = dict(self.model_extra)
 
     resolved = resolve_model_name(
         base,
-        request=_VideoReqStub(aspect, dur),
+        request=_VideoReqStub(aspect, dur, inferred_res),
         images=[b"1"] if has_images else None,
         model_config=MODEL_CONFIG,
     )
@@ -4837,6 +4926,12 @@ async def create_openai_video(
         raw_model = str(body.get("model") or "omni-1.2-flash").strip()
         seconds = body.get("seconds") if body.get("seconds") is not None else body.get("duration")
         size = body.get("size") or body.get("aspect_ratio") or body.get("aspectRatio")
+        image_size = (
+            body.get("imageSize")
+            or body.get("image_size")
+            or body.get("resolution")
+            or body.get("quality")
+        )
         project_id = body.get("project_id") or body.get("projectId")
         project_name = body.get("project_name") or body.get("projectName")
         ref = body.get("input_reference") or body.get("image")
@@ -4855,6 +4950,16 @@ async def create_openai_video(
         raw_model = str(form.get("model") or "omni-1.2-flash").strip()
         seconds = form.get("seconds") or form.get("duration")
         size = str(form.get("size") or form.get("aspect_ratio") or "").strip() or None
+        image_size = (
+            str(
+                form.get("imageSize")
+                or form.get("image_size")
+                or form.get("resolution")
+                or form.get("quality")
+                or ""
+            ).strip()
+            or None
+        )
         project_id = str(form.get("project_id") or "").strip() or None
         project_name = str(form.get("project_name") or "").strip() or None
         for entry in list(form.getlist("input_reference")) + list(form.getlist("image")):
@@ -4865,7 +4970,11 @@ async def create_openai_video(
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
     resolved_model = _resolve_openai_video_job_model(
-        raw_model, size=size, seconds=seconds, has_images=bool(images)
+        raw_model,
+        size=size,
+        seconds=seconds,
+        image_size=image_size,
+        has_images=bool(images),
     )
     model_cfg = MODEL_CONFIG.get(resolved_model)
     if not model_cfg or model_cfg.get("type") != "video":
