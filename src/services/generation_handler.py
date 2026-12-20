@@ -43,6 +43,7 @@ from ..core.quota_models import (
 from .file_cache import FileCache
 from .egress_failover import is_proxy_transport_error, PROXY_TRANSPORT_ERROR_MARKERS
 from .flow_client import TRANSPORT_FAULT_MARKERS
+from .flow_entities import extract_character_and_audio_refs
 from .generation_queue import (
     GenerationDrainingError,
     GenerationQueueFullError,
@@ -2848,6 +2849,9 @@ class GenerationHandler:
         requested_model: Optional[str] = None,
         project_id_override: Optional[str] = None,
         project_name_override: Optional[str] = None,
+        character_ids: Optional[List[str]] = None,
+        reference_audio_id: Optional[str] = None,
+        reference_audio_ids: Optional[List[str]] = None,
     ) -> AsyncGenerator:
         """统一生成入口
 
@@ -2884,6 +2888,9 @@ class GenerationHandler:
                 video_duration_seconds=video_duration_seconds,
                 project_id_override=project_id_override,
                 project_name_override=project_name_override,
+                character_ids=character_ids,
+                reference_audio_id=reference_audio_id,
+                reference_audio_ids=reference_audio_ids,
             ):
                 yield chunk
         finally:
@@ -2969,6 +2976,9 @@ class GenerationHandler:
         video_duration_seconds: Optional[float] = None,
         project_id_override: Optional[str] = None,
         project_name_override: Optional[str] = None,
+        character_ids: Optional[List[str]] = None,
+        reference_audio_id: Optional[str] = None,
+        reference_audio_ids: Optional[List[str]] = None,
     ) -> AsyncGenerator:
         start_time = time.time()
         token = None
@@ -3386,6 +3396,9 @@ class GenerationHandler:
                 video_duration_seconds=video_duration_seconds,
                 project_id_override=project_id_override,
                 project_name_override=project_name_override,
+                character_ids=character_ids,
+                reference_audio_id=reference_audio_id,
+                reference_audio_ids=reference_audio_ids,
                 generation_type=generation_type,
                 request_operation=request_operation,
                 request_payload=request_payload,
@@ -3421,6 +3434,9 @@ class GenerationHandler:
         video_duration_seconds: Optional[float] = None,
         project_id_override: Optional[str] = None,
         project_name_override: Optional[str] = None,
+        character_ids: Optional[List[str]] = None,
+        reference_audio_id: Optional[str] = None,
+        reference_audio_ids: Optional[List[str]] = None,
         generation_type: str,
         request_operation: str,
         request_payload: Dict[str, Any],
@@ -3782,6 +3798,7 @@ class GenerationHandler:
                         aspect_ratio_override=aspect_ratio_override,
                         count=count,
                         seed=seed,
+                        character_ids=character_ids,
                     ):
                         yield chunk
                 elif generation_type == "svg":
@@ -3841,6 +3858,9 @@ class GenerationHandler:
                         aspect_ratio_override=aspect_ratio_override,
                         count=count,
                         seed=seed,
+                        character_ids=character_ids,
+                        reference_audio_id=reference_audio_id,
+                        reference_audio_ids=reference_audio_ids,
                     ):
                         yield chunk
                 perf_trace["generation_pipeline_ms"] = int(
@@ -5420,6 +5440,7 @@ class GenerationHandler:
         aspect_ratio_override: Optional[str] = None,
         count: int = 1,
         seed: Optional[int] = None,
+        character_ids: Optional[List[str]] = None,
     ) -> AsyncGenerator:
         """处理图片生成 (同步返回，支持 1..4 批量原生 ogiZ0b)"""
 
@@ -5580,6 +5601,11 @@ class GenerationHandler:
                 extra_gen_kwargs["count"] = batch_count
             if seed is not None:
                 extra_gen_kwargs["seed"] = seed
+            resolved_img_character_ids, _ = extract_character_and_audio_refs(
+                character_ids=character_ids
+            )
+            if resolved_img_character_ids:
+                extra_gen_kwargs["character_ids"] = resolved_img_character_ids
 
             native_2k_used = False
 
@@ -6226,6 +6252,9 @@ class GenerationHandler:
         aspect_ratio_override: Optional[str] = None,
         count: int = 1,
         seed: Optional[int] = None,
+        character_ids: Optional[List[str]] = None,
+        reference_audio_id: Optional[str] = None,
+        reference_audio_ids: Optional[List[str]] = None,
     ) -> AsyncGenerator:
         """处理视频生成 (异步轮询)"""
 
@@ -6528,6 +6557,16 @@ class GenerationHandler:
             submit_started_at = time.time()
 
             video_resolution = model_config.get("resolution")
+            resolved_character_ids, resolved_audio_ids = extract_character_and_audio_refs(
+                character_ids=character_ids,
+                reference_audio_id=reference_audio_id,
+                reference_audio_ids=reference_audio_ids,
+            )
+            ref_entity_kwargs: Dict[str, Any] = {}
+            if resolved_character_ids:
+                ref_entity_kwargs["character_ids"] = resolved_character_ids
+            if resolved_audio_ids:
+                ref_entity_kwargs["reference_audio_ids"] = resolved_audio_ids
 
             async def _submit_video_with_images():
                 await self._refresh_token_credentials_snapshot(token)
@@ -6576,7 +6615,7 @@ class GenerationHandler:
                         resolution=video_resolution,
                         **extra_video_kwargs,
                     )
-                if video_type == "r2v" and reference_images:
+                if video_type == "r2v" and (reference_images or ref_entity_kwargs):
                     return await self.flow_client.generate_video_reference_images(
                         at=token.at,
                         project_id=project_id,
@@ -6590,8 +6629,9 @@ class GenerationHandler:
                         google_cookies=getattr(token, "google_cookies", None),
                         resolution=video_resolution,
                         **extra_video_kwargs,
+                        **ref_entity_kwargs,
                     )
-                if video_type == "omni" and reference_images:
+                if video_type == "omni" and (reference_images or ref_entity_kwargs):
                     return await self.flow_client.generate_video_reference_images(
                         at=token.at,
                         project_id=project_id,
@@ -6607,6 +6647,7 @@ class GenerationHandler:
                         google_cookies=getattr(token, "google_cookies", None),
                         resolution=video_resolution,
                         **extra_video_kwargs,
+                        **ref_entity_kwargs,
                     )
                 if video_type == "edit":
                     return await self.flow_client.generate_video_edit(
@@ -6627,17 +6668,18 @@ class GenerationHandler:
                         token_video_concurrency=token.video_concurrency,
                         google_cookies=getattr(token, "google_cookies", None),
                         **extra_video_kwargs,
+                        **ref_entity_kwargs,
                     )
                 return None
 
-            # I2V / R2V / Omni (with images) / Edit (V2V)
+            # I2V / R2V / Omni (with images, characters, or audio refs) / Edit (V2V)
             if (
                 (video_type == "i2v" and start_media_id)
-                or (video_type == "r2v" and reference_images)
-                or (video_type == "omni" and reference_images)
+                or (video_type == "r2v" and (reference_images or ref_entity_kwargs))
+                or (video_type == "omni" and (reference_images or ref_entity_kwargs))
                 or video_type == "edit"
             ):
-                if video_type == "omni" and reference_images and stream:
+                if video_type == "omni" and (reference_images or ref_entity_kwargs) and stream:
                     yield self._create_stream_chunk("提交 Omni 参考图视频任务...\n")
                 elif video_type == "edit" and stream:
                     yield self._create_stream_chunk(
@@ -6705,6 +6747,7 @@ class GenerationHandler:
                     google_cookies=getattr(token, "google_cookies", None),
                     resolution=video_resolution,
                     **extra_video_kwargs,
+                    **ref_entity_kwargs,
                 )
 
             # T2V 或 R2V无图: 纯文本生成
@@ -6723,6 +6766,7 @@ class GenerationHandler:
                     google_cookies=getattr(token, "google_cookies", None),
                     resolution=video_resolution,
                     **extra_video_kwargs,
+                    **ref_entity_kwargs,
                 )
             if video_trace is not None:
                 video_trace["submit_generation_ms"] = int(
