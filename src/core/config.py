@@ -485,11 +485,17 @@ class Config:
 
     @property
     def browser_idle_ttl_seconds(self) -> int:
-        value = self._config.get("captcha", {}).get("browser_idle_ttl_seconds", 600)
+        raw_env = os.environ.get("FLOW2API_BROWSER_IDLE_TTL_SECONDS")
+        if raw_env is not None and str(raw_env).strip():
+            try:
+                return max(60, int(float(str(raw_env).strip())))
+            except Exception:
+                pass
+        value = self._config.get("captcha", {}).get("browser_idle_ttl_seconds", 3600)
         try:
             return max(60, int(value))
         except Exception:
-            return 600
+            return 3600
 
     @property
     def browser_captcha_max_retries(self) -> int:

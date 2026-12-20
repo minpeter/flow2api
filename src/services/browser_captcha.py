@@ -559,17 +559,17 @@ class TokenBrowser:
     @staticmethod
     def _get_warm_tab_ttl_seconds() -> float:
         try:
-            return max(30.0, float(os.environ.get("FLOW2API_BROWSER_WARM_TAB_TTL_SECONDS", "1800")))
+            return max(30.0, float(os.environ.get("FLOW2API_BROWSER_WARM_TAB_TTL_SECONDS", "2700")))
         except Exception:
-            return 1800.0
+            return 2700.0
 
     @staticmethod
     def _get_warm_tab_idle_ttl_seconds() -> float:
         max_ttl = TokenBrowser._get_warm_tab_ttl_seconds()
         try:
-            val = float(os.environ.get("FLOW2API_BROWSER_WARM_TAB_IDLE_TTL_SECONDS", "480"))
+            val = float(os.environ.get("FLOW2API_BROWSER_WARM_TAB_IDLE_TTL_SECONDS", "1500"))
         except Exception:
-            val = 480.0
+            val = 1500.0
         return max(30.0, min(max_ttl, val))
 
     @staticmethod
@@ -3798,7 +3798,7 @@ class BrowserCaptchaService:
                             and state.phase == "cooldown"
                         ):
                             self._resume_recovery_locked(slot_id)
-                idle_ttl = int(getattr(config, "browser_idle_ttl_seconds", 600) or 600)
+                idle_ttl = int(getattr(config, "browser_idle_ttl_seconds", 3600) or 3600)
                 warm_idle_ttl = TokenBrowser._get_warm_tab_idle_ttl_seconds()
                 warm_max_ttl = TokenBrowser._get_warm_tab_ttl_seconds()
                 browsers = []

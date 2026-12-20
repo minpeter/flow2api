@@ -1070,13 +1070,32 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
         self.assertTrue(tb._is_warm_page_reusable("proj-1", 1, "UPLOAD_IMAGE"))
 
     def test_warm_tab_ttl_defaults_survive_multi_token_gaps_and_precede_browser_idle_ttl(self):
+        from src.core.config import Config
+
+        cfg = Config()
+        cfg._config = {}
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("FLOW2API_BROWSER_WARM_TAB_TTL_SECONDS", None)
             os.environ.pop("FLOW2API_BROWSER_WARM_TAB_IDLE_TTL_SECONDS", None)
-            self.assertEqual(TokenBrowser._get_warm_tab_ttl_seconds(), 1800.0)
-            self.assertEqual(TokenBrowser._get_warm_tab_idle_ttl_seconds(), 480.0)
-            # Idle warm-tab reaper still runs before default 600s full browser recycle
-            self.assertLess(TokenBrowser._get_warm_tab_idle_ttl_seconds(), 600.0)
+            os.environ.pop("FLOW2API_BROWSER_IDLE_TTL_SECONDS", None)
+            self.assertEqual(TokenBrowser._get_warm_tab_ttl_seconds(), 2700.0)
+            self.assertEqual(TokenBrowser._get_warm_tab_idle_ttl_seconds(), 1500.0)
+            self.assertEqual(cfg.browser_idle_ttl_seconds, 3600)
+            # Idle warm-tab reaper runs before max warm-tab TTL and full browser recycle
+            self.assertLess(
+                TokenBrowser._get_warm_tab_idle_ttl_seconds(),
+                TokenBrowser._get_warm_tab_ttl_seconds(),
+            )
+            self.assertLess(
+                TokenBrowser._get_warm_tab_ttl_seconds(),
+                float(cfg.browser_idle_ttl_seconds),
+            )
+
+        with patch.dict(os.environ, {"FLOW2API_BROWSER_IDLE_TTL_SECONDS": "1200"}, clear=False):
+            self.assertEqual(cfg.browser_idle_ttl_seconds, 1200)
+
+        with patch.dict(os.environ, {"FLOW2API_BROWSER_IDLE_TTL_SECONDS": "10"}, clear=False):
+            self.assertEqual(cfg.browser_idle_ttl_seconds, 60)
 
     async def test_prewarm_defers_for_live_waiters_then_warms_remaining_slots(self):
         t1 = Token(id=1, st="st-1", email="a@test.com", is_active=True, current_project_id="proj-1", google_cookies="SID=1")
