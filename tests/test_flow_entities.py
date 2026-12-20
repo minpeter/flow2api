@@ -1,7 +1,9 @@
 """Unit tests for Flow Characters (Entities) & Voice Catalog support."""
 
 import base64
+import json
 import types
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -927,6 +929,203 @@ class FlowEntitiesHttpRoutesTests(unittest.TestCase):
         self.assertIn("/v1/flow/characters", paths)
         self.assertIn("/v1/flow/characters/{entity_id}", paths)
         self.assertIn("/v1/flow/voices", paths)
+
+
+class HttpEntityForwardingRoutesTests(unittest.IsolatedAsyncioTestCase):
+    async def test_videos_json_and_multipart_forward_character_and_audio_refs_to_handler(self):
+        import os
+        import tempfile
+        from src.core.database import Database
+        from src.core.models import Token
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Database(db_path=os.path.join(tmpdir, "ent_routes.db"))
+            await db.init_db()
+            try:
+                await db.add_token(Token(st="st-ent", email="ent@example.com"))
+                captured_calls = []
+
+                class CapturingHandler:
+                    def __init__(self, database):
+                        self.db = database
+                        self.token_manager = SimpleNamespace(db=database)
+
+                    async def handle_generation(self, **kwargs):
+                        captured_calls.append(kwargs)
+                        yield json.dumps(
+                            {
+                                "id": "chatcmpl-ent-1",
+                                "choices": [
+                                    {
+                                        "message": {
+                                            "content": "```html\n<video src='https://cdn.example.com/ent.mp4' controls></video>\n```"
+                                        }
+                                    }
+                                ],
+                            }
+                        )
+
+                handler = CapturingHandler(db)
+                old_handler = api_routes.generation_handler
+                api_routes.set_generation_handler(handler)
+                try:
+                    # 1. POST /v1/videos (JSON)
+                    class FakeJsonReq:
+                        headers = {
+                            "content-type": "application/json",
+                            "host": "localhost",
+                        }
+                        url = SimpleNamespace(scheme="http")
+
+                        async def json(self):
+                            return {
+                                "prompt": "@character_1 speaks with @referenceAudio_1",
+                                "model": "omni-1.2-flash",
+                                "character_ids": ["char-1", "char-2"],
+                                "reference_audio_id": "Enceladus",
+                                "reference_audio_ids": ["aud-2"],
+                            }
+
+                    with patch.object(api_routes, "_check_generation_drain", return_value=None):
+                        resp = await api_routes.create_openai_video(FakeJsonReq(), api_key="k")
+                        self.assertEqual(resp.status_code, 200)
+                        vid_id = json.loads(resp.body.decode("utf-8"))["id"]
+                        bg = api_routes._ACTIVE_VIDEO_JOBS.get(vid_id)
+                        if bg is not None:
+                            await bg
+
+                    self.assertEqual(len(captured_calls), 1)
+                    self.assertEqual(captured_calls[0].get("character_ids"), ["char-1", "char-2"])
+                    self.assertEqual(
+                        captured_calls[0].get("reference_audio_ids"),
+                        ["enceladus", "aud-2"],
+                    )
+
+                    # 2. POST /v1/videos (multipart form-data)
+                    class FakeForm:
+                        def __init__(self, pairs):
+                            self._pairs = pairs
+
+                        def get(self, key, default=None):
+                            for k, v in self._pairs:
+                                if k == key:
+                                    return v
+                            return default
+
+                        def getlist(self, key):
+                            return [v for k, v in self._pairs if k == key]
+
+                    class FakeMultipartReq:
+                        headers = {
+                            "content-type": "multipart/form-data; boundary=---test",
+                            "host": "localhost",
+                        }
+                        url = SimpleNamespace(scheme="http")
+
+                        async def form(self):
+                            return FakeForm(
+                                [
+                                    ("prompt", "@character_1 walks in rain"),
+                                    ("model", "omni-1.2-flash"),
+                                    ("character_ids", '["char-3", "char-4"]'),
+                                    ("reference_audio_id", "Aoede"),
+                                ]
+                            )
+
+                    with patch.object(api_routes, "_check_generation_drain", return_value=None):
+                        resp2 = await api_routes.create_openai_video(
+                            FakeMultipartReq(), api_key="k"
+                        )
+                        self.assertEqual(resp2.status_code, 200)
+                        vid_id2 = json.loads(resp2.body.decode("utf-8"))["id"]
+                        bg2 = api_routes._ACTIVE_VIDEO_JOBS.get(vid_id2)
+                        if bg2 is not None:
+                            await bg2
+
+                    self.assertEqual(len(captured_calls), 2)
+                    self.assertEqual(captured_calls[1].get("character_ids"), ["char-3", "char-4"])
+                    self.assertEqual(captured_calls[1].get("reference_audio_ids"), ["aoede"])
+                finally:
+                    api_routes.set_generation_handler(old_handler)
+            finally:
+                await db.close()
+
+    async def test_chat_completions_forwards_character_and_audio_refs_non_stream_and_stream(self):
+        from src.core.models import ChatCompletionRequest
+
+        captured_calls = []
+
+        class CapturingHandler:
+            def __init__(self):
+                self.db = None
+                self.token_manager = SimpleNamespace(db=None)
+
+            async def handle_generation(self, **kwargs):
+                captured_calls.append(kwargs)
+                yield json.dumps(
+                    {
+                        "id": "chatcmpl-ent-2",
+                        "choices": [{"message": {"content": "ok"}}],
+                    }
+                )
+
+        handler = CapturingHandler()
+        old_handler = api_routes.generation_handler
+        api_routes.set_generation_handler(handler)
+        try:
+            class FakeRawReq:
+                headers = {"host": "localhost"}
+                url = SimpleNamespace(scheme="http")
+
+                async def is_disconnected(self):
+                    return False
+
+            # Non-streaming with top-level character_ids + reference_audio_id
+            req_non_stream = ChatCompletionRequest.model_validate(
+                {
+                    "model": "omni-1.2-flash-landscape",
+                    "messages": [{"role": "user", "content": "@character_1 waves"}],
+                    "stream": False,
+                    "character_ids": ["char-a", "char-b"],
+                    "reference_audio_id": "Enceladus",
+                }
+            )
+            with patch.object(api_routes, "_check_generation_drain", return_value=None):
+                resp = await api_routes.create_chat_completion(
+                    req_non_stream, FakeRawReq(), api_key="k"
+                )
+                self.assertEqual(resp.status_code, 200)
+
+            self.assertEqual(len(captured_calls), 1)
+            self.assertEqual(captured_calls[0].get("character_ids"), ["char-a", "char-b"])
+            self.assertEqual(captured_calls[0].get("reference_audio_ids"), ["enceladus"])
+
+            # Streaming with extra_body character_ids + reference_audio_ids
+            req_stream = ChatCompletionRequest.model_validate(
+                {
+                    "model": "omni-1.2-flash-landscape",
+                    "messages": [{"role": "user", "content": "@character_1 laughs"}],
+                    "stream": True,
+                    "extra_body": {
+                        "character_ids": ["char-c"],
+                        "reference_audio_ids": ["aud-9"],
+                    },
+                }
+            )
+            with patch.object(api_routes, "_check_generation_drain", return_value=None):
+                stream_resp = await api_routes.create_chat_completion(
+                    req_stream, FakeRawReq(), api_key="k"
+                )
+                chunks = []
+                async for part in stream_resp.body_iterator:
+                    chunks.append(part)
+                self.assertTrue(any("[DONE]" in str(c) for c in chunks))
+
+            self.assertEqual(len(captured_calls), 2)
+            self.assertEqual(captured_calls[1].get("character_ids"), ["char-c"])
+            self.assertEqual(captured_calls[1].get("reference_audio_ids"), ["aud-9"])
+        finally:
+            api_routes.set_generation_handler(old_handler)
 
 
 if __name__ == "__main__":

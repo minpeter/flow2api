@@ -52,6 +52,7 @@ from ..core.models import (
     Task,
 )
 from ..services.egress_failover import is_proxy_transport_error
+from ..services.flow_entities import extract_character_and_audio_refs
 from ..services.generation_handler import (
     _ACTIVE_VIDEO_JOB_CALLBACKS,
     MAX_TOKEN_FAILOVER_ATTEMPTS,
@@ -266,6 +267,8 @@ class NormalizedGenerationRequest:
     requested_model: Optional[str] = None
     project_id: Optional[str] = None
     project_name: Optional[str] = None
+    character_ids: Optional[List[str]] = None
+    reference_audio_ids: Optional[List[str]] = None
 
 
 def set_generation_handler(handler: GenerationHandler):
@@ -779,6 +782,112 @@ def _extract_project_targeting(request: Any) -> tuple[Optional[str], Optional[st
     return clean_pid or None, clean_pname or None
 
 
+def _extract_character_and_audio_refs_from_request(
+    request: Any,
+) -> tuple[Optional[List[str]], Optional[List[str]]]:
+    """Extract optional character_ids and reference_audio_id(s) from request or extra_body."""
+    sources: List[Dict[str, Any]] = []
+    for attr in ("model_extra", "__pydantic_extra__"):
+        extra = getattr(request, attr, None)
+        if isinstance(extra, dict) and extra not in sources:
+            sources.append(extra)
+            for nested_key in ("extra_body", "extraBody"):
+                nested = extra.get(nested_key)
+                if isinstance(nested, dict) and nested not in sources:
+                    sources.append(nested)
+    gen_cfg = getattr(request, "generationConfig", None)
+    if gen_cfg is not None:
+        if isinstance(gen_cfg, dict):
+            sources.append(gen_cfg)
+        else:
+            for attr in ("model_extra", "__pydantic_extra__"):
+                extra_gc = getattr(gen_cfg, attr, None)
+                if isinstance(extra_gc, dict) and extra_gc not in sources:
+                    sources.append(extra_gc)
+
+    all_chars: List[str] = []
+    all_audios: List[str] = []
+    direct_chars, direct_audios = extract_character_and_audio_refs(
+        character_ids=getattr(request, "character_ids", None),
+        reference_audio_id=getattr(request, "reference_audio_id", None),
+        reference_audio_ids=getattr(request, "reference_audio_ids", None),
+    )
+    all_chars.extend(direct_chars)
+    all_audios.extend(direct_audios)
+    for src in sources:
+        src_chars, src_audios = extract_character_and_audio_refs(extra_fields=src)
+        all_chars.extend(src_chars)
+        all_audios.extend(src_audios)
+
+    final_chars, final_audios = extract_character_and_audio_refs(
+        character_ids=all_chars,
+        reference_audio_ids=all_audios,
+    )
+    return (final_chars or None), (final_audios or None)
+
+
+def _parse_json_string_list_field(raw: Any, *, field_name: str) -> List[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(raw, list):
+        out: List[str] = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Parameter '{field_name}' items must be strings",
+                )
+            cleaned = item.strip()
+            if cleaned:
+                out.append(cleaned)
+        return out
+    raise HTTPException(
+        status_code=400,
+        detail=f"Parameter '{field_name}' must be a string or list of strings",
+    )
+
+
+def _parse_form_string_list_field(
+    form: Any,
+    keys: tuple[str, ...],
+    *,
+    field_name: str,
+) -> List[str]:
+    values: List[str] = []
+    for key in keys:
+        entries = form.getlist(key) if hasattr(form, "getlist") else []
+        for entry in entries:
+            if entry is None or not isinstance(entry, str):
+                continue
+            text = entry.strip()
+            if not text:
+                continue
+            if text.startswith("["):
+                try:
+                    parsed = json.loads(text)
+                except Exception as exc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Invalid JSON in '{field_name}': {exc}",
+                    ) from exc
+                if not isinstance(parsed, list):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Parameter '{field_name}' must be a JSON array",
+                    )
+                values.extend(
+                    _parse_json_string_list_field(parsed, field_name=field_name)
+                )
+            elif "," in text:
+                values.extend(part.strip() for part in text.split(",") if part.strip())
+            else:
+                values.append(text)
+    return values
+
+
 async def _append_openai_reference_images(
     model: str,
     messages: List[ChatMessage],
@@ -1064,6 +1173,9 @@ async def _normalize_openai_request(
     extras = extract_generation_extras(request)
     count, seed = _extract_request_count_and_seed(request)
     project_id, project_name = _extract_project_targeting(request)
+    character_ids, reference_audio_ids = _extract_character_and_audio_refs_from_request(
+        request
+    )
     if request.messages:
         (
             prompt,
@@ -1104,6 +1216,8 @@ async def _normalize_openai_request(
             requested_model=request.model,
             project_id=project_id,
             project_name=project_name,
+            character_ids=character_ids,
+            reference_audio_ids=reference_audio_ids,
         )
 
     if request.contents:
@@ -1118,6 +1232,10 @@ async def _normalize_openai_request(
             normalized.project_id = project_id
         if not normalized.project_name:
             normalized.project_name = project_name
+        if not normalized.character_ids:
+            normalized.character_ids = character_ids
+        if not normalized.reference_audio_ids:
+            normalized.reference_audio_ids = reference_audio_ids
         return normalized
 
     raise HTTPException(status_code=400, detail="Messages or contents cannot be empty")
@@ -1135,6 +1253,9 @@ async def _normalize_gemini_request(
     extras = extract_generation_extras(request)
     count, seed = _extract_request_count_and_seed(request)
     project_id, project_name = _extract_project_targeting(request)
+    character_ids, reference_audio_ids = _extract_character_and_audio_refs_from_request(
+        request
+    )
     system_instruction = _extract_text_from_gemini_content(request.systemInstruction)
     model_config = MODEL_CONFIG.get(resolved_model)
     media_model = bool(
@@ -1169,6 +1290,8 @@ async def _normalize_gemini_request(
         requested_model=model,
         project_id=project_id,
         project_name=project_name,
+        character_ids=character_ids,
+        reference_audio_ids=reference_audio_ids,
     )
 
 
@@ -1197,6 +1320,9 @@ async def _collect_non_stream_result(
     requested_model: Optional[str] = None,
     project_id_override: Optional[str] = None,
     project_name_override: Optional[str] = None,
+    character_ids: Optional[List[str]] = None,
+    reference_audio_id: Optional[str] = None,
+    reference_audio_ids: Optional[List[str]] = None,
 ) -> str:
     handler = _ensure_generation_handler()
     result = None
@@ -1223,6 +1349,12 @@ async def _collect_non_stream_result(
         extra_kwargs["project_id_override"] = project_id_override
     if project_name_override is not None:
         extra_kwargs["project_name_override"] = project_name_override
+    if character_ids:
+        extra_kwargs["character_ids"] = character_ids
+    if reference_audio_id:
+        extra_kwargs["reference_audio_id"] = reference_audio_id
+    if reference_audio_ids:
+        extra_kwargs["reference_audio_ids"] = reference_audio_ids
 
     async for chunk in handler.handle_generation(
         model=model,
@@ -1645,6 +1777,10 @@ def _build_stream_extra_kwargs(normalized: NormalizedGenerationRequest) -> Dict[
         extra_kwargs["project_id_override"] = normalized.project_id
     if normalized.project_name is not None:
         extra_kwargs["project_name_override"] = normalized.project_name
+    if normalized.character_ids:
+        extra_kwargs["character_ids"] = normalized.character_ids
+    if normalized.reference_audio_ids:
+        extra_kwargs["reference_audio_ids"] = normalized.reference_audio_ids
     return extra_kwargs
 
 
@@ -2236,6 +2372,8 @@ async def create_chat_completion(
                     requested_model=normalized.requested_model,
                     project_id_override=normalized.project_id,
                     project_name_override=normalized.project_name,
+                    character_ids=normalized.character_ids,
+                    reference_audio_ids=normalized.reference_audio_ids,
                 )
             )
             if isinstance(payload, dict) and "error" not in payload and payload.get("id"):
@@ -2926,6 +3064,8 @@ async def generate_content(
                         requested_model=normalized.requested_model,
                         project_id_override=normalized.project_id,
                         project_name_override=normalized.project_name,
+                        character_ids=normalized.character_ids,
+                        reference_audio_ids=normalized.reference_audio_ids,
                     )
                 )
             )
@@ -5158,6 +5298,9 @@ async def _run_openai_video_job(
     aspect_ratio_override: Optional[str] = None,
     count: int = 1,
     seed: Optional[int] = None,
+    character_ids: Optional[List[str]] = None,
+    reference_audio_id: Optional[str] = None,
+    reference_audio_ids: Optional[List[str]] = None,
 ) -> None:
     handler = _ensure_generation_handler()
     db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
@@ -5223,6 +5366,12 @@ async def _run_openai_video_job(
             collect_kwargs["count"] = int(count)
         if seed is not None:
             collect_kwargs["seed"] = seed
+        if character_ids:
+            collect_kwargs["character_ids"] = character_ids
+        if reference_audio_id:
+            collect_kwargs["reference_audio_id"] = reference_audio_id
+        if reference_audio_ids:
+            collect_kwargs["reference_audio_ids"] = reference_audio_ids
 
         raw_result = await _collect_non_stream_result(
             model,
@@ -5307,6 +5456,8 @@ async def create_openai_video(
     project_name: Optional[str] = None
     n: int = 1
     seed: Optional[int] = None
+    character_ids: List[str] = []
+    reference_audio_ids: List[str] = []
     images: List[bytes] = []
 
     if "application/json" in content_type or not content_type:
@@ -5338,6 +5489,35 @@ async def create_openai_video(
                 seed = int(body["seed"])
             except Exception:
                 raise HTTPException(status_code=400, detail="Invalid parameter 'seed'")
+        raw_char_ids = (
+            body.get("character_ids")
+            if body.get("character_ids") is not None
+            else body.get("characterIds")
+        )
+        parsed_chars = _parse_json_string_list_field(
+            raw_char_ids, field_name="character_ids"
+        )
+        raw_audio_ids = (
+            body.get("reference_audio_ids")
+            if body.get("reference_audio_ids") is not None
+            else body.get("referenceAudioIds")
+        )
+        parsed_audio_ids = _parse_json_string_list_field(
+            raw_audio_ids, field_name="reference_audio_ids"
+        )
+        raw_audio_id = (
+            body.get("reference_audio_id")
+            if body.get("reference_audio_id") is not None
+            else body.get("referenceAudioId")
+        )
+        parsed_single_audio = _parse_json_string_list_field(
+            raw_audio_id, field_name="reference_audio_id"
+        )
+        character_ids, reference_audio_ids = extract_character_and_audio_refs(
+            character_ids=parsed_chars,
+            reference_audio_ids=parsed_single_audio + parsed_audio_ids,
+            extra_fields=body,
+        )
         project_id = body.get("project_id") or body.get("projectId")
         project_name = body.get("project_name") or body.get("projectName")
         ref = body.get("input_reference") or body.get("image")
@@ -5382,6 +5562,23 @@ async def create_openai_video(
                 seed = int(str(raw_seed).strip())
             except Exception:
                 raise HTTPException(status_code=400, detail="Invalid parameter 'seed'")
+        form_chars = _parse_form_string_list_field(
+            form, ("character_ids", "characterIds"), field_name="character_ids"
+        )
+        form_audio_single = _parse_form_string_list_field(
+            form,
+            ("reference_audio_id", "referenceAudioId"),
+            field_name="reference_audio_id",
+        )
+        form_audio_list = _parse_form_string_list_field(
+            form,
+            ("reference_audio_ids", "referenceAudioIds"),
+            field_name="reference_audio_ids",
+        )
+        character_ids, reference_audio_ids = extract_character_and_audio_refs(
+            character_ids=form_chars,
+            reference_audio_ids=form_audio_single + form_audio_list,
+        )
         project_id = str(form.get("project_id") or "").strip() or None
         project_name = str(form.get("project_name") or "").strip() or None
         for entry in list(form.getlist("input_reference")) + list(form.getlist("image")):
@@ -5427,6 +5624,8 @@ async def create_openai_video(
         "image_size": image_size,
         "n": n,
         "seed": seed,
+        "character_ids": character_ids or None,
+        "reference_audio_ids": reference_audio_ids or None,
         "project_id": project_id,
         "project_name": project_name,
         "image_hashes": [hashlib.sha256(b).hexdigest() for b in images],
@@ -5470,6 +5669,8 @@ async def create_openai_video(
                 aspect_ratio_override=aspect_ratio_override,
                 count=n,
                 seed=seed,
+                character_ids=character_ids or None,
+                reference_audio_ids=reference_audio_ids or None,
             )
         )
         _ACTIVE_VIDEO_JOBS[video_id] = bg
