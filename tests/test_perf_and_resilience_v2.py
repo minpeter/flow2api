@@ -1069,6 +1069,65 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
         self.assertEqual(tb._warm_page_solve_count, 0)
         self.assertTrue(tb._is_warm_page_reusable("proj-1", 1, "UPLOAD_IMAGE"))
 
+    def test_warm_tab_ttl_defaults_survive_multi_token_gaps_and_precede_browser_idle_ttl(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FLOW2API_BROWSER_WARM_TAB_TTL_SECONDS", None)
+            os.environ.pop("FLOW2API_BROWSER_WARM_TAB_IDLE_TTL_SECONDS", None)
+            self.assertEqual(TokenBrowser._get_warm_tab_ttl_seconds(), 1800.0)
+            self.assertEqual(TokenBrowser._get_warm_tab_idle_ttl_seconds(), 480.0)
+            # Idle warm-tab reaper still runs before default 600s full browser recycle
+            self.assertLess(TokenBrowser._get_warm_tab_idle_ttl_seconds(), 600.0)
+
+    async def test_prewarm_defers_for_live_waiters_then_warms_remaining_slots(self):
+        t1 = Token(id=1, st="st-1", email="a@test.com", is_active=True, current_project_id="proj-1", google_cookies="SID=1")
+        t2 = Token(id=2, st="st-2", email="b@test.com", is_active=True, current_project_id="proj-2", google_cookies="SID=2")
+        fake_db = SimpleNamespace(get_active_tokens=AsyncMock(return_value=[t1, t2]))
+        svc = BrowserCaptchaService(db=fake_db)
+        svc._browser_count = 2
+
+        b0 = SimpleNamespace(
+            is_busy=lambda: False,
+            has_shared_browser=lambda: True,
+            _shared_bound_token_id=1,
+            has_warm_page=lambda: True,  # already warmed by live traffic
+            prewarm_warm_tab=AsyncMock(return_value=True),
+        )
+        b1 = SimpleNamespace(
+            is_busy=lambda: False,
+            has_shared_browser=lambda: True,
+            _shared_bound_token_id=2,
+            has_warm_page=lambda: False,
+            prewarm_warm_tab=AsyncMock(return_value=True),
+        )
+        svc._browsers = {0: b0, 1: b1}
+
+        # Simulate live traffic holding _slot_waiters briefly when prewarm starts
+        async with svc._slot_condition:
+            svc._slot_waiters.append(999)
+
+        async def _clear_waiter():
+            await asyncio.sleep(0.03)
+            async with svc._slot_condition:
+                svc._slot_waiters.clear()
+                svc._slot_condition.notify_all()
+
+        releaser = asyncio.create_task(_clear_waiter())
+        try:
+            warmed = await svc._prewarm_warm_tabs_background(
+                stagger_seconds=0.0,
+                waiter_defer_seconds=2.0,
+            )
+            await releaser
+        finally:
+            if not releaser.done():
+                releaser.cancel()
+
+        # Token 1 was already warm (not re-warmed); Token 2 deferred and then warmed!
+        self.assertEqual(warmed, 1)
+        b0.prewarm_warm_tab.assert_not_awaited()
+        b1.prewarm_warm_tab.assert_awaited_once()
+        self.assertEqual(svc._slot_reservations.get(1, 0), 0)
+
     async def test_affinity_load_cap_spills_unlimited_concurrency_burst(self):
         from src.services.concurrency_manager import ConcurrencyManager
         from src.services.load_balancer import LoadBalancer

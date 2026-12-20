@@ -559,17 +559,17 @@ class TokenBrowser:
     @staticmethod
     def _get_warm_tab_ttl_seconds() -> float:
         try:
-            return max(30.0, float(os.environ.get("FLOW2API_BROWSER_WARM_TAB_TTL_SECONDS", "600")))
+            return max(30.0, float(os.environ.get("FLOW2API_BROWSER_WARM_TAB_TTL_SECONDS", "1800")))
         except Exception:
-            return 600.0
+            return 1800.0
 
     @staticmethod
     def _get_warm_tab_idle_ttl_seconds() -> float:
         max_ttl = TokenBrowser._get_warm_tab_ttl_seconds()
         try:
-            val = float(os.environ.get("FLOW2API_BROWSER_WARM_TAB_IDLE_TTL_SECONDS", "180"))
+            val = float(os.environ.get("FLOW2API_BROWSER_WARM_TAB_IDLE_TTL_SECONDS", "480"))
         except Exception:
-            val = 180.0
+            val = 480.0
         return max(30.0, min(max_ttl, val))
 
     @staticmethod
@@ -2581,6 +2581,7 @@ class TokenBrowser:
                 self._warm_page_created_at = now_mono
                 self._warm_page_last_used_at = now_mono
                 self._warm_page_solve_count = 0
+                self.note_idle()
                 keep_page_warm = True
                 debug_logger.log_info(
                     f"[BrowserCaptcha] Token-{self.token_id} Warm Tab 预热就绪 "
@@ -4095,7 +4096,12 @@ class BrowserCaptchaService:
         task.add_done_callback(self._cleanup_tasks.discard)
         return task
 
-    async def _prewarm_warm_tabs_background(self, *, stagger_seconds: float = 3.0) -> int:
+    async def _prewarm_warm_tabs_background(
+        self,
+        *,
+        stagger_seconds: float = 3.0,
+        waiter_defer_seconds: float = 90.0,
+    ) -> int:
         if not self.db or not hasattr(self.db, "get_active_tokens"):
             return 0
         try:
@@ -4119,6 +4125,8 @@ class BrowserCaptchaService:
                 break
 
         warmed = 0
+        already_warm = 0
+        defer_budget = max(0.0, float(waiter_defer_seconds))
         for idx, (token_id, project_id, proxy_url) in enumerate(targets):
             if self._closed:
                 break
@@ -4128,19 +4136,38 @@ class BrowserCaptchaService:
                 break
 
             chosen_slot: Optional[int] = None
+            token_already_warm = False
             async with self._slot_condition:
-                # Never compete with queued live captcha traffic.
-                if self._slot_waiters:
+                # Yield to queued live captcha traffic, but defer cooperatively
+                # instead of permanently abandoning remaining startup prewarm slots.
+                if self._slot_waiters and defer_budget > 0.0:
+                    wait_deadline = time.monotonic() + defer_budget
+                    while self._slot_waiters and not self._closed:
+                        remaining = wait_deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            break
+                        try:
+                            if hasattr(asyncio, "timeout"):
+                                async with asyncio.timeout(remaining):
+                                    await self._slot_condition.wait()
+                            else:
+                                await asyncio.wait_for(
+                                    self._slot_condition.wait(), remaining
+                                )
+                        except (TimeoutError, asyncio.TimeoutError):
+                            break
+                if self._closed or self._slot_waiters:
                     continue
                 # Prefer already-bound slot for this token; otherwise an unbound/cold idle slot.
                 fallback_slot: Optional[int] = None
                 for slot_id in range(self._browser_count):
                     bound_tid = self._slot_bound_token_id(slot_id)
                     if bound_tid == token_id:
-                        if (
-                            not self._is_slot_busy_for_allocation(slot_id)
-                            and not self._slot_has_warm_page(slot_id)
-                        ):
+                        if self._slot_has_warm_page(slot_id):
+                            token_already_warm = True
+                            chosen_slot = None
+                            fallback_slot = None
+                        elif not self._is_slot_busy_for_allocation(slot_id):
                             chosen_slot = slot_id
                         else:
                             chosen_slot = None
@@ -4157,6 +4184,9 @@ class BrowserCaptchaService:
                 if chosen_slot is not None:
                     self._reserve_slot_locked(chosen_slot, token_id=token_id)
 
+            if token_already_warm:
+                already_warm += 1
+                continue
             if chosen_slot is None:
                 continue
 
@@ -4179,9 +4209,16 @@ class BrowserCaptchaService:
             finally:
                 await self._release_slot_reservation(chosen_slot)
         if targets:
-            print(
-                f"Warm Tab background prewarm finished ({warmed}/{len(targets)} slots ready)"
-            )
+            ready = warmed + already_warm
+            if already_warm > 0:
+                print(
+                    f"Warm Tab background prewarm finished ({ready}/{len(targets)} slots ready, "
+                    f"prewarmed={warmed}, already_warm={already_warm})"
+                )
+            else:
+                print(
+                    f"Warm Tab background prewarm finished ({ready}/{len(targets)} slots ready)"
+                )
         return warmed
 
     def _is_slot_busy_for_allocation(self, slot_id: int) -> bool:
