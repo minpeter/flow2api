@@ -37,11 +37,14 @@ class _FakeReq:
 
 class TestAuditIdempotencyLifecycle(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self._orig_handler = routes.generation_handler
+        routes.set_generation_handler(None)
         routes._IDEMPOTENCY_CACHE.clear()
         routes._IDEMPOTENCY_INFLIGHT.clear()
         routes._GENERATION_RESULTS_CACHE.clear()
 
     def tearDown(self):
+        routes.set_generation_handler(self._orig_handler)
         routes._IDEMPOTENCY_CACHE.clear()
         routes._IDEMPOTENCY_INFLIGHT.clear()
         routes._GENERATION_RESULTS_CACHE.clear()
