@@ -1047,7 +1047,27 @@ class CurrentFlowClientMixin:
             website_url=self._build_flow_frontend_project_page_url(project_id),
         )
         if not token:
+            try:
+                await self._notify_browser_captcha_request_finished(browser_id)
+            except Exception:
+                pass
             raise RuntimeError("Failed to obtain reCAPTCHA token for image upsample")
+
+        # Release the browser slot before the 10-60s upsample HTTP call/polling so
+        # concurrent requests can reuse the slot, while retaining the slot id to
+        # close/isolate the warm tab if SPrCad/LcEY2c rejects with WAF/reCAPTCHA error.
+        upsample_slot_id: Optional[int] = None
+        orig_browser_id = browser_id
+        if browser_id is not None:
+            try:
+                from .browser_captcha import BrowserCaptchaService
+
+                upsample_slot_id, _ = BrowserCaptchaService._parse_browser_ref(browser_id)
+            except Exception:
+                upsample_slot_id = None
+            await self._notify_browser_captcha_request_finished(browser_id)
+            browser_id = None
+
         try:
             # Enum values from Flow frontend qVb:
             # 1 = 2K, 2 = 4K, 3 = 8K (UPSAMPLE_IMAGE_RESOLUTION_E).
@@ -1107,8 +1127,35 @@ class CurrentFlowClientMixin:
                     "Flow frontend image upsample (SPrCad) returned no image URL or encoded payload"
                 )
             return result
+        except Exception as upsample_err:
+            err_text = str(upsample_err)
+            if upsample_slot_id is not None and config.captcha_method == "browser":
+                try:
+                    from .browser_captcha import BrowserCaptchaService
+
+                    if BrowserCaptchaService._is_recaptcha_rejection(err_text):
+                        service = await BrowserCaptchaService.get_instance(self.db)
+                        await service.report_error(
+                            upsample_slot_id, error_reason=err_text
+                        )
+                except Exception:
+                    pass
+            elif orig_browser_id is not None:
+                notify_fn = getattr(self, "_notify_browser_captcha_error", None)
+                if notify_fn is not None:
+                    try:
+                        await notify_fn(
+                            browser_id=orig_browser_id,
+                            project_id=project_id,
+                            error_reason=err_text[:120] or type(upsample_err).__name__,
+                            error_message=err_text,
+                        )
+                    except Exception:
+                        pass
+            raise
         finally:
-            await self._notify_browser_captcha_request_finished(browser_id)
+            if browser_id is not None:
+                await self._notify_browser_captcha_request_finished(browser_id)
 
     async def segment_image(
         self,

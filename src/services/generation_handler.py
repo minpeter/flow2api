@@ -5023,17 +5023,18 @@ class GenerationHandler:
         )
         if hit is not None:
             return hit
+        db_ref = getattr(self, "db", None)
         if (
             not image_sha256s
-            or not self.db
-            or not hasattr(self.db, "find_uploaded_image_cache_affinity")
+            or not db_ref
+            or not hasattr(db_ref, "find_uploaded_image_cache_affinity")
         ):
             return None
         ttl_seconds = _get_upload_cache_ttl_seconds()
         if ttl_seconds <= 0:
             return None
         try:
-            tid, _ = await self.db.find_uploaded_image_cache_affinity(
+            tid, _ = await db_ref.find_uploaded_image_cache_affinity(
                 image_sha256s,
                 exclude_token_ids=exclude_token_ids,
                 max_age_seconds=ttl_seconds,
@@ -5050,18 +5051,19 @@ class GenerationHandler:
         hit = self._find_upload_cache_affinity_project_id(token_id, image_sha256s)
         if hit is not None:
             return hit
+        db_ref = getattr(self, "db", None)
         if (
             token_id is None
             or not image_sha256s
-            or not self.db
-            or not hasattr(self.db, "find_uploaded_image_cache_affinity")
+            or not db_ref
+            or not hasattr(db_ref, "find_uploaded_image_cache_affinity")
         ):
             return None
         ttl_seconds = _get_upload_cache_ttl_seconds()
         if ttl_seconds <= 0:
             return None
         try:
-            _, pid = await self.db.find_uploaded_image_cache_affinity(
+            _, pid = await db_ref.find_uploaded_image_cache_affinity(
                 image_sha256s,
                 token_id=int(token_id),
                 max_age_seconds=ttl_seconds,
@@ -5774,6 +5776,8 @@ class GenerationHandler:
                             )
 
                     max_retries = config.flow_max_retries
+                    last_upsample_error: Optional[str] = None
+                    saw_upsample_waf = False
                     for retry_attempt in range(max_retries):
                         try:
                             lb = getattr(self, "load_balancer", None)
@@ -5794,6 +5798,13 @@ class GenerationHandler:
                             )
 
                             if encoded_image:
+                                if saw_upsample_waf:
+                                    try:
+                                        from ..core.monitoring import record_waf_retry
+
+                                        record_waf_retry("image", recovered=True)
+                                    except Exception:
+                                        pass
                                 debug_logger.log_info(
                                     f"[UPSAMPLE] 图片已放大到 {resolution_name}"
                                 )
@@ -5859,6 +5870,7 @@ class GenerationHandler:
                                         )
                                     break
                             else:
+                                last_upsample_error = "empty upsample result"
                                 debug_logger.log_warning("[UPSAMPLE] 返回结果为空")
                                 if stream and item_idx == 0:
                                     yield self._create_stream_chunk(
@@ -5868,18 +5880,36 @@ class GenerationHandler:
 
                         except Exception as e:
                             error_str = str(e)
+                            last_upsample_error = error_str
+                            if "unusual_activity" in error_str.lower():
+                                saw_upsample_waf = True
                             debug_logger.log_error(
                                 f"[UPSAMPLE] 放大失败 (尝试 {retry_attempt + 1}/{max_retries}): {error_str}"
                             )
                             retry_reason = self.flow_client._get_retry_reason(error_str)
                             if retry_reason and retry_attempt < max_retries - 1:
+                                retry_delay = max(
+                                    1.0,
+                                    float(
+                                        self.flow_client._get_retry_delay_seconds(
+                                            error_str, retry_attempt
+                                        )
+                                    ),
+                                )
                                 if stream and item_idx == 0:
                                     yield self._create_stream_chunk(
                                         f"⚠️ 放大遇到{retry_reason}，正在重试 ({retry_attempt + 2}/{max_retries})...\n"
                                     )
-                                await asyncio.sleep(1)
+                                await asyncio.sleep(retry_delay)
                                 continue
                             else:
+                                if saw_upsample_waf:
+                                    try:
+                                        from ..core.monitoring import record_waf_retry
+
+                                        record_waf_retry("image", recovered=False)
+                                    except Exception:
+                                        pass
                                 if stream and item_idx == 0:
                                     yield self._create_stream_chunk(
                                         f"⚠️ 放大失败: {error_str}，返回原图...\n"
@@ -5891,6 +5921,11 @@ class GenerationHandler:
                             "resolution": resolution_name,
                             "failed": True,
                             "delivery_mode": "origin_fallback",
+                            **(
+                                {"error": last_upsample_error[:240]}
+                                if last_upsample_error
+                                else {}
+                            ),
                         }
 
                 if item_final_url is None:

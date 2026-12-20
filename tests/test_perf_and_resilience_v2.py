@@ -1192,6 +1192,61 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
             finally:
                 await db.close()
 
+    async def test_upsample_image_releases_slot_and_reports_waf_error_and_8k_tier(self):
+        from src.core.account_tiers import (
+            PAYGATE_TIER_ONE,
+            PAYGATE_TIER_TWO,
+            supports_model_for_tier,
+        )
+        from src.services.flow_client import FlowClient
+
+        # -8k must be permitted for Ultra (PAYGATE_TIER_TWO) and blocked for Plus (PAYGATE_TIER_ONE)
+        self.assertTrue(
+            supports_model_for_tier("gemini-3.1-flash-image-thinking-low-square-8k", PAYGATE_TIER_TWO)
+        )
+        self.assertFalse(
+            supports_model_for_tier("gemini-3.1-flash-image-thinking-low-square-8k", PAYGATE_TIER_ONE)
+        )
+
+        # Verify upsample_image releases browser slot before SPrCad and reports WAF error on rejection
+        events = []
+        fc = FlowClient(proxy_manager=None)
+        fc.db = None
+
+        async def _fake_get_recaptcha(*args, **kwargs):
+            events.append("get_recaptcha")
+            return "tok-abc", 2
+
+        async def _fake_finished(bid, **kwargs):
+            events.append(("finished", bid))
+
+        async def _fake_rpc(*args, **kwargs):
+            events.append(("rpc", kwargs.get("rpc_id")))
+            raise RuntimeError("Flow frontend RPC rejected: rpc=SPrCad, error=PUBLIC_ERROR_UNUSUAL_ACTIVITY")
+
+        fc._get_recaptcha_token = _fake_get_recaptcha
+        fc._notify_browser_captcha_request_finished = _fake_finished
+        fc._current_rpc = _fake_rpc
+
+        fake_browser_svc = SimpleNamespace(report_error=AsyncMock())
+        with patch.object(
+            BrowserCaptchaService, "get_instance", new=AsyncMock(return_value=fake_browser_svc)
+        ):
+            with patch("src.services.flow_current.config._config", {"captcha": {"captcha_method": "browser"}}):
+                with self.assertRaises(RuntimeError):
+                    await fc.upsample_image(
+                        at="frontend",
+                        project_id="proj-1",
+                        media_id="media-1",
+                        target_resolution="UPSAMPLE_IMAGE_RESOLUTION_4K",
+                        token_id=4,
+                    )
+
+        # Slot released BEFORE SPrCad RPC, and WAF error reported to slot 2
+        self.assertEqual(events, ["get_recaptcha", ("finished", 2), ("rpc", "SPrCad")])
+        fake_browser_svc.report_error.assert_awaited_once()
+        self.assertEqual(fake_browser_svc.report_error.await_args.args[0], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

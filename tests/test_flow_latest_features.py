@@ -59,7 +59,7 @@ class AccountTierUpgradeTests(unittest.TestCase):
         )
         self.assertEqual(
             get_required_paygate_tier_for_model("gemini-3.1-flash-image-landscape-8k"),
-            PAYGATE_TIER_TIER1P5,
+            PAYGATE_TIER_TWO,
         )
         self.assertEqual(
             get_required_paygate_tier_for_model("gemini-flow-svg"),
@@ -75,6 +75,11 @@ class AccountTierUpgradeTests(unittest.TestCase):
         )
 
         self.assertFalse(
+            supports_model_for_tier(
+                "gemini-3.1-flash-image-landscape-8k", PAYGATE_TIER_ONE
+            )
+        )
+        self.assertTrue(
             supports_model_for_tier(
                 "gemini-3.1-flash-image-landscape-8k", PAYGATE_TIER_TWO
             )
@@ -585,7 +590,12 @@ class Native2KHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(model=model_key, upstream=expected_upstream):
                 self.assertEqual(MODEL_CONFIG[model_key]["model_name"], expected_upstream)
                 self.assertFalse(bool(MODEL_CONFIG[model_key].get("native_2k")))
-                handler = self._make_handler(PAYGATE_TIER_ONE)
+                tier_for_case = (
+                    PAYGATE_TIER_TWO
+                    if model_key.startswith("gemini-3.0-pro-image")
+                    else PAYGATE_TIER_ONE
+                )
+                handler = self._make_handler(tier_for_case)
                 chunks = [
                     chunk
                     async for chunk in handler.handle_generation(
@@ -670,7 +680,12 @@ class Native2KHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
             "gemini-3.1-flash-image-thinking-medium-landscape",
         ):
             with self.subTest(model=model_key):
-                handler = self._make_handler(PAYGATE_TIER_ONE)
+                tier_for_case = (
+                    PAYGATE_TIER_TWO
+                    if model_key.startswith("gemini-3.0-pro-image")
+                    else PAYGATE_TIER_ONE
+                )
+                handler = self._make_handler(tier_for_case)
                 _ = [
                     chunk
                     async for chunk in handler.handle_generation(
