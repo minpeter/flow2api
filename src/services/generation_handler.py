@@ -3354,20 +3354,29 @@ class GenerationHandler:
                 record_generation_result(
                     generation_type or "unknown", "cancelled", duration
                 )
-                perf_trace["status"] = "failed"
+                perf_trace["queue_wait_ms"] = int(
+                    round((time.monotonic() - queue_wait_started_at) * 1000.0)
+                )
+                perf_trace["queue_position"] = (
+                    queue_ticket.initial_position if queue_ticket is not None else 0
+                )
+                perf_trace["status"] = "cancelled"
                 perf_trace["total_ms"] = int(duration * 1000)
                 perf_trace["error"] = error_msg
-                await self._log_request(
-                    token_id=None,
-                    operation=request_operation,
-                    request_data=request_payload,
-                    response_data={"error": error_msg, "performance": perf_trace},
-                    status_code=499,
-                    duration=duration,
-                    log_id=request_log_state.get("id"),
-                    status_text="failed",
-                    progress=request_log_state.get("progress", 0),
-                )
+                try:
+                    await self._log_request(
+                        token_id=None,
+                        operation=request_operation,
+                        request_data=request_payload,
+                        response_data={"error": error_msg, "performance": perf_trace},
+                        status_code=499,
+                        duration=duration,
+                        log_id=request_log_state.get("id"),
+                        status_text="cancelled",
+                        progress=request_log_state.get("progress", 0),
+                    )
+                except Exception:
+                    pass
                 raise
             except BaseException as exc:
                 if queue_ticket is not None:
@@ -3409,6 +3418,30 @@ class GenerationHandler:
                 request_log_state=request_log_state,
             ):
                 yield chunk
+        except asyncio.CancelledError:
+            error_msg = "生成已取消: 客户端连接已断开"
+            duration = time.time() - start_time
+            record_generation_result(
+                generation_type or "unknown", "cancelled", duration
+            )
+            perf_trace["status"] = "cancelled"
+            perf_trace["total_ms"] = int(duration * 1000)
+            perf_trace["error"] = error_msg
+            try:
+                await self._log_request(
+                    token_id=None,
+                    operation=request_operation,
+                    request_data=request_payload,
+                    response_data={"error": error_msg, "performance": perf_trace},
+                    status_code=499,
+                    duration=duration,
+                    log_id=request_log_state.get("id"),
+                    status_text="cancelled",
+                    progress=request_log_state.get("progress", 0),
+                )
+            except Exception:
+                pass
+            raise
         finally:
             if queue_ticket is not None:
                 queue_ticket.release()

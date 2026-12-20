@@ -117,6 +117,9 @@ _SHARED_MEDIA_SESSION: Optional[AsyncSession] = None
 # SSE keepalive heartbeat interval (seconds)
 SSE_KEEPALIVE_INTERVAL_SECONDS = 15.0
 
+# Non-streaming client disconnect poll interval (seconds)
+NON_STREAM_DISCONNECT_CHECK_INTERVAL_SECONDS = 1.0
+
 # Idempotency-Key deduplication & recent generation recovery caches
 _IDEMPOTENCY_TTL_SECONDS = 3600.0
 _IDEMPOTENCY_MAX_ENTRIES = 500
@@ -1303,6 +1306,22 @@ def _allow_empty_prompt(normalized: NormalizedGenerationRequest) -> bool:
     return False
 
 
+async def _is_request_disconnected(raw_request: Optional[Request]) -> bool:
+    """Safely check if an ASGI client disconnected without tripping on test mocks."""
+    if raw_request is None:
+        return False
+    checker = getattr(raw_request, "is_disconnected", None)
+    if not callable(checker):
+        return False
+    try:
+        res = checker()
+        if inspect.isawaitable(res):
+            res = await res
+        return res is True
+    except Exception:
+        return False
+
+
 async def _collect_non_stream_result(
     model: str,
     prompt: str,
@@ -1323,6 +1342,7 @@ async def _collect_non_stream_result(
     character_ids: Optional[List[str]] = None,
     reference_audio_id: Optional[str] = None,
     reference_audio_ids: Optional[List[str]] = None,
+    raw_request: Optional[Request] = None,
 ) -> str:
     handler = _ensure_generation_handler()
     result = None
@@ -1356,7 +1376,11 @@ async def _collect_non_stream_result(
     if reference_audio_ids:
         extra_kwargs["reference_audio_ids"] = reference_audio_ids
 
-    async for chunk in handler.handle_generation(
+    watch_disconnect = raw_request is not None and not _get_idempotency_key(raw_request)
+    if watch_disconnect and await _is_request_disconnected(raw_request):
+        raise HTTPException(status_code=499, detail="Client disconnected")
+
+    gen = handler.handle_generation(
         model=model,
         prompt=prompt,
         images=images if images else None,
@@ -1364,8 +1388,55 @@ async def _collect_non_stream_result(
         base_url_override=base_url_override,
         video_media_id=video_media_id,
         **extra_kwargs,
-    ):
-        result = chunk
+    )
+
+    if not watch_disconnect:
+        async for chunk in gen:
+            result = chunk
+    else:
+        poll_interval = float(NON_STREAM_DISCONNECT_CHECK_INTERVAL_SECONDS)
+        if poll_interval <= 0:
+            poll_interval = 1.0
+        pending: Optional[asyncio.Task] = None
+        try:
+            while True:
+                if await _is_request_disconnected(raw_request):
+                    raise HTTPException(status_code=499, detail="Client disconnected")
+                pending = asyncio.create_task(gen.__anext__())
+                while not pending.done():
+                    done, _ = await asyncio.wait({pending}, timeout=poll_interval)
+                    if done:
+                        break
+                    if await _is_request_disconnected(raw_request):
+                        pending.cancel()
+                        try:
+                            await pending
+                        except (asyncio.CancelledError, StopAsyncIteration):
+                            pass
+                        pending = None
+                        raise HTTPException(
+                            status_code=499, detail="Client disconnected"
+                        )
+                try:
+                    chunk = pending.result()
+                except StopAsyncIteration:
+                    pending = None
+                    break
+                pending = None
+                result = chunk
+        finally:
+            if pending is not None and not pending.done():
+                pending.cancel()
+                try:
+                    await pending
+                except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                    pass
+            aclose = getattr(gen, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    pass
 
     if result is None:
         raise HTTPException(status_code=500, detail="Generation failed: No response")
@@ -2374,6 +2445,7 @@ async def create_chat_completion(
                     project_name_override=normalized.project_name,
                     character_ids=normalized.character_ids,
                     reference_audio_ids=normalized.reference_audio_ids,
+                    raw_request=raw_request,
                 )
             )
             if isinstance(payload, dict) and "error" not in payload and payload.get("id"):
@@ -2661,6 +2733,8 @@ async def _execute_openai_images_request(
             collect_kwargs["project_id_override"] = project_id
         if project_name:
             collect_kwargs["project_name_override"] = project_name
+        if raw_request is not None:
+            collect_kwargs["raw_request"] = raw_request
         payload = _parse_handler_result(
             await _collect_non_stream_result(
                 model,
@@ -3066,6 +3140,7 @@ async def generate_content(
                         project_name_override=normalized.project_name,
                         character_ids=normalized.character_ids,
                         reference_audio_ids=normalized.reference_audio_ids,
+                        raw_request=raw_request,
                     )
                 )
             )

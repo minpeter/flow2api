@@ -53,9 +53,42 @@ def extract_proxy_policy(proxy_url: Optional[str]) -> str:
     return raw
 
 
+PROXY_HOST_UNREACHABLE_MARKERS = (
+    "could not resolve proxy",
+    "failed to connect to proxy",
+    "curl: (5)",
+    "curl: (7)",
+)
+
+
+def _is_proxy_host_unreachable_error(reason: Optional[str]) -> bool:
+    """Return True when the error occurred before reaching the proxy gateway itself
+    (DNS resolution or TCP connect failure to proxy_host), rather than a per-slot
+    upstream exit error returned by the proxy."""
+    text = str(reason or "").lower()
+    if not text:
+        return False
+    return any(marker in text for marker in PROXY_HOST_UNREACHABLE_MARKERS)
+
+
+def _extract_proxy_host_port(proxy_url: Optional[str]) -> Optional[Tuple[str, Optional[int]]]:
+    raw = str(proxy_url or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+        if parsed.hostname:
+            return (parsed.hostname.lower(), parsed.port)
+    except Exception:
+        pass
+    return None
+
+
 def _is_hard_tunnel_failure(reason: Optional[str]) -> bool:
-    """Return True for deterministic proxy tunnel 502/503/504/407 errors that
-    warrant immediate egress failover without waiting for failure_threshold."""
+    """Return True for deterministic per-slot proxy tunnel 502/503/504/407 or proxy
+    handshake errors that warrant immediate egress failover without waiting for
+    failure_threshold. Proxy-host DNS/TCP blips (curl 5/7) are intentionally excluded
+    so transient local gateway hiccups do not rotate healthy sticky slots."""
     text = str(reason or "").lower()
     if not text:
         return False
@@ -68,16 +101,7 @@ def _is_hard_tunnel_failure(reason: Optional[str]) -> bool:
         for marker in ("response 502", "response 503", "response 504", "response 407")
     ):
         return True
-    if any(
-        marker in text
-        for marker in (
-            "could not resolve proxy",
-            "failed to connect to proxy",
-            "curl: (5)",
-            "curl: (7)",
-            "curl: (97)",
-        )
-    ):
+    if "curl: (97)" in text:
         return True
     return False
 
@@ -212,13 +236,20 @@ class EgressFailoverManager:
             return False, str(e)[:180]
 
     async def _promote_backup_locked(
-        self, token: Any, cfg: Dict[str, Any], reason: str
+        self,
+        token: Any,
+        cfg: Dict[str, Any],
+        reason: str,
+        *,
+        proxy_host_error: bool = False,
     ) -> Optional[str]:
         chain = self._get_chain_for_token(token, cfg)
         if not chain:
             return None
 
-        current_policy = extract_proxy_policy(getattr(token, "proxy_url", None))
+        current_proxy_url = getattr(token, "proxy_url", None)
+        current_policy = extract_proxy_policy(current_proxy_url)
+        current_host_port = _extract_proxy_host_port(current_proxy_url)
         all_tokens = await self.db.get_all_tokens()
         other_in_use = {
             extract_proxy_policy(t.proxy_url)
@@ -248,6 +279,16 @@ class EgressFailoverManager:
                 )
                 continue
             cand_url = self._build_proxy_url(candidate, cfg)
+            if (
+                proxy_host_error
+                and current_host_port is not None
+                and _extract_proxy_host_port(cand_url) == current_host_port
+            ):
+                debug_logger.log_info(
+                    f"[EGRESS_FAILOVER] Skipping same-host candidate {candidate} for token {token.id} "
+                    f"on proxy-host unreachable error ({current_host_port[0]}:{current_host_port[1]})"
+                )
+                continue
             ok, err = await self.probe_proxy(
                 cand_url, probe_url=probe_url, timeout=probe_timeout
             )
@@ -361,10 +402,13 @@ class EgressFailoverManager:
                         "reason": str(reason)[:180],
                     },
                 )
+            host_unreachable = _is_proxy_host_unreachable_error(reason)
             if count >= threshold or _is_hard_tunnel_failure(reason):
-                if current_policy:
+                if current_policy and not host_unreachable:
                     self.trip_slot_breaker(current_policy, reason)
-                return await self._promote_backup_locked(fresh, cfg, reason)
+                return await self._promote_backup_locked(
+                    fresh, cfg, reason, proxy_host_error=host_unreachable
+                )
             return None
 
     async def record_proxy_failure(
