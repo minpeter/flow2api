@@ -26,7 +26,7 @@ from .services.load_balancer import LoadBalancer
 from .services.concurrency_manager import ConcurrencyManager
 from .services.generation_queue import GenerationQueueManager
 from .services.generation_handler import GenerationHandler
-from .api import routes, admin
+from .api import routes, admin, flow_entities_routes
 
 
 _LOCAL_NO_PROXY_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -542,6 +542,7 @@ async def _security_and_cache_headers_middleware(request: Request, call_next):
 # Include routers
 app.include_router(routes.router)
 app.include_router(admin.router)
+app.include_router(flow_entities_routes.router)
 
 # Static files - serve tmp directory for cached files
 tmp_dir = Path(__file__).parent.parent / "tmp"

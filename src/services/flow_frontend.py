@@ -20,6 +20,12 @@ from curl_cffi.requests.cookies import CurlMorsel
 from ..core.logger import debug_logger
 from .browser_cookie_utils import serialize_cookie_header_for_url
 from .flow_cookies import FlowCookieJar
+from .flow_entities import (
+    build_character_slot_destination,
+    build_structured_prompt_with_mentions,
+    encode_audio_references,
+    encode_entity_references,
+)
 
 
 class FlowFrontendMixin:
@@ -669,8 +675,12 @@ class FlowFrontendMixin:
         image_resolution: Optional[Any] = None,
         count: int = 1,
         seed: Optional[int] = None,
+        character_ids: Optional[List[str]] = None,
+        character_entity_id: Optional[str] = None,
+        character_slot: int = 0,
     ) -> List[Any]:
         formatted_refs: List[List[Any]] = []
+        ref_media_ids: List[str] = []
         for image_input in image_inputs or []:
             if not isinstance(image_input, dict):
                 continue
@@ -686,6 +696,7 @@ class FlowFrontendMixin:
             else:
                 input_type = 1
             formatted_refs.append([media_id, None, None, None, input_type])
+            ref_media_ids.append(media_id)
 
         client_context = self._frontend_project_context(project_id, recaptcha_token)
         batch_count = max(1, min(4, int(count or 1)))
@@ -695,6 +706,12 @@ class FlowFrontendMixin:
             thinking_enum = 4
         encoded_segments = self._encode_frontend_segment_edits(segment_edits)
         resolution_enum = self._normalize_native_resolution(image_resolution)
+        encoded_entities = encode_entity_references(character_ids)
+        structured_prompt = build_structured_prompt_with_mentions(
+            prompt,
+            character_ids=character_ids,
+            reference_media_ids=ref_media_ids,
+        )
 
         base_seed: Optional[int] = None
         if seed is not None:
@@ -718,9 +735,9 @@ class FlowFrontendMixin:
                 model_name,
                 None,
                 client_context,
-                [[[prompt]]],
+                structured_prompt,
                 None,
-                None,
+                encoded_entities,
                 None,
                 session_id,
                 str(uuid.uuid4()).upper(),
@@ -733,12 +750,22 @@ class FlowFrontendMixin:
                 request.append(thinking_enum)
             requests.append(request)
 
+        destination: List[Any] = (
+            build_character_slot_destination(
+                character_entity_id,
+                slot_index=character_slot,
+                session_id=session_id,
+            )
+            if str(character_entity_id or "").strip()
+            else [session_id]
+        )
+
         return [
             None,
             requests,
             batch_count,
             client_context,
-            [session_id],
+            destination,
         ]
 
     @staticmethod
@@ -1280,8 +1307,17 @@ class FlowFrontendMixin:
         resolution: Optional[str] = None,
         output_spec: Optional[Any] = None,
         video_duration_seconds: Optional[float] = None,
+        character_ids: Optional[List[str]] = None,
+        reference_audio_ids: Optional[List[str]] = None,
     ) -> tuple[str, List[Any]]:
-        prompt_value = self._frontend_prompt(prompt)
+        entity_refs = encode_entity_references(character_ids)
+        audio_refs = encode_audio_references(reference_audio_ids)
+        prompt_value = build_structured_prompt_with_mentions(
+            prompt,
+            character_ids=character_ids,
+            reference_audio_ids=reference_audio_ids,
+            reference_media_ids=reference_media_ids,
+        )
         prompt_message = [None, None, prompt_value]
         aspect_value = self._map_frontend_video_aspect_ratio(aspect_ratio)
         metadata = self._frontend_generation_metadata(session_id)
@@ -1292,6 +1328,9 @@ class FlowFrontendMixin:
             else None
         )
         normalized_mode = str(mode or "text").strip().lower()
+        # YhhmEf (T2V) does not carry a referenceAudios field; upgrade to MZZa6b when audio refs are set.
+        if normalized_mode == "text" and audio_refs:
+            normalized_mode = "references"
 
         if normalized_mode == "references":
             references = [
@@ -1308,9 +1347,9 @@ class FlowFrontendMixin:
                 None,
                 metadata,
                 None,
-                None,
+                audio_refs,
                 output_spec,
-                None,
+                entity_refs,
                 None,
                 resolution_spec,
             ]
@@ -1345,6 +1384,11 @@ class FlowFrontendMixin:
             ]
         elif normalized_mode == "extend":
             rpc_id = "fZytfe"
+            references = [
+                self._frontend_media_reference(media_id)
+                for media_id in (reference_media_ids or [])
+                if str(media_id or "").strip()
+            ]
             request = [
                 [None, str(video_media_id or "").strip()],
                 prompt_message,
@@ -1355,8 +1399,17 @@ class FlowFrontendMixin:
                 None,
                 output_spec,
             ]
-            if resolution_spec is not None:
-                request.extend([None, None, None, None, resolution_spec])
+            if references or audio_refs or entity_refs or resolution_spec is not None:
+                tail: List[Any] = [
+                    references or None,
+                    audio_refs,
+                    entity_refs,
+                    None,
+                    resolution_spec,
+                ]
+                while tail and tail[-1] is None:
+                    tail.pop()
+                request.extend(tail)
         elif normalized_mode == "edit":
             rpc_id = "jIps6"
             references = [
@@ -1389,10 +1442,19 @@ class FlowFrontendMixin:
                 metadata,
                 output_spec,
             ]
-            if references or resolution_spec is not None:
-                request.extend([None, None, references or None])
-            if resolution_spec is not None:
-                request.extend([None, None, None, resolution_spec])
+            if references or audio_refs or entity_refs or resolution_spec is not None:
+                tail = [
+                    None,
+                    None,
+                    references or None,
+                    audio_refs,
+                    entity_refs,
+                    None,
+                    resolution_spec,
+                ]
+                while tail and tail[-1] is None:
+                    tail.pop()
+                request.extend(tail)
         elif normalized_mode == "upsample":
             rpc_id = "p0UkFb"
             request = [
@@ -1420,6 +1482,8 @@ class FlowFrontendMixin:
                 output_spec,
                 resolution_spec,
             ]
+            if entity_refs:
+                request.append(entity_refs)
         return rpc_id, [
             [request],
             self._frontend_project_context(project_id, recaptcha_token),

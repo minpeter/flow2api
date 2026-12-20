@@ -24,6 +24,7 @@ from .browser_cookie_utils import (
     validate_flow_cookie_storage,
 )
 from .flow_cookies import FlowCookieJar
+from . import flow_entities as _flow_entities
 
 # 视频提交被 PUBLIC_ERROR_UNUSUAL_ACTIVITY 拒绝时，同账号最多再重试的次数；
 # 之后交给上层切换账号（同账号同 IP 立刻重试大概率仍被风控）。
@@ -796,6 +797,9 @@ class CurrentFlowClientMixin:
         image_resolution: Optional[Any] = None,
         count: int = 1,
         seed: Optional[int] = None,
+        character_ids: Optional[List[str]] = None,
+        character_entity_id: Optional[str] = None,
+        character_slot: int = 0,
     ) -> tuple[dict, str, Dict[str, Any]]:
         # Older internal callers may still use the retired Nano Banana 2 key.
         # Update it before submission; never retry an unavailable current model
@@ -861,6 +865,9 @@ class CurrentFlowClientMixin:
                     image_resolution=image_resolution,
                     count=count,
                     seed=seed,
+                    character_ids=character_ids,
+                    character_entity_id=character_entity_id,
+                    character_slot=character_slot,
                 )
                 image_timeout = max(
                     self._get_runtime_config().flow_image_request_timeout, 90
@@ -1504,6 +1511,8 @@ class CurrentFlowClientMixin:
         video_media_id: Optional[str] = None,
         resolution: Optional[str] = None,
         video_duration_seconds: Optional[float] = None,
+        character_ids: Optional[List[str]] = None,
+        reference_audio_ids: Optional[List[str]] = None,
     ) -> dict:
         await self._frontend_cookie(google_cookies, token_id)
         max_retries = max(1, int(self._get_runtime_config().flow_max_retries or 1))
@@ -1547,6 +1556,8 @@ class CurrentFlowClientMixin:
                     video_media_id=video_media_id,
                     resolution=resolution,
                     video_duration_seconds=video_duration_seconds,
+                    character_ids=character_ids,
+                    reference_audio_ids=reference_audio_ids,
                 )
                 payload = await self._current_rpc(
                     rpc_id=rpc_id,
@@ -1631,6 +1642,8 @@ class CurrentFlowClientMixin:
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
         resolution: Optional[str] = None,
+        character_ids: Optional[List[str]] = None,
+        reference_audio_ids: Optional[List[str]] = None,
     ) -> dict:
         return await self._current_generate_video(
             project_id=project_id,
@@ -1642,6 +1655,8 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
+            character_ids=character_ids,
+            reference_audio_ids=reference_audio_ids,
         )
 
     async def generate_video_reference_images(
@@ -1657,6 +1672,8 @@ class CurrentFlowClientMixin:
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
         resolution: Optional[str] = None,
+        character_ids: Optional[List[str]] = None,
+        reference_audio_ids: Optional[List[str]] = None,
     ) -> dict:
         media_ids = [
             str(item.get("mediaId") or item.get("name") or "").strip()
@@ -1674,6 +1691,8 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
+            character_ids=character_ids,
+            reference_audio_ids=reference_audio_ids,
         )
 
     async def generate_video_start_end(
@@ -2253,6 +2272,9 @@ class CurrentFlowClientMixin:
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
         resolution: Optional[str] = None,
+        reference_media_ids: Optional[List[str]] = None,
+        character_ids: Optional[List[str]] = None,
+        reference_audio_ids: Optional[List[str]] = None,
     ) -> dict:
         return await self._current_generate_video(
             project_id=project_id,
@@ -2261,10 +2283,13 @@ class CurrentFlowClientMixin:
             aspect_ratio=aspect_ratio,
             mode="extend",
             video_media_id=video_media_id,
+            reference_media_ids=reference_media_ids,
             resolution=resolution,
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
+            character_ids=character_ids,
+            reference_audio_ids=reference_audio_ids,
         )
 
     async def generate_video_edit(
@@ -2282,6 +2307,8 @@ class CurrentFlowClientMixin:
         token_id: Optional[int] = None,
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
+        character_ids: Optional[List[str]] = None,
+        reference_audio_ids: Optional[List[str]] = None,
     ) -> dict:
         return await self._current_generate_video(
             project_id=project_id,
@@ -2296,6 +2323,8 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
+            character_ids=character_ids,
+            reference_audio_ids=reference_audio_ids,
         )
 
     async def generate_omni_reference_video(
@@ -2314,6 +2343,8 @@ class CurrentFlowClientMixin:
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
         resolution: Optional[str] = None,
+        character_ids: Optional[List[str]] = None,
+        reference_audio_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         return await self._current_generate_video(
             project_id=project_id,
@@ -2326,6 +2357,8 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
+            character_ids=character_ids,
+            reference_audio_ids=reference_audio_ids,
         )
 
     async def upsample_video(
@@ -2506,18 +2539,222 @@ class CurrentFlowClientMixin:
         )
         return {"session": payload, "frontendRpc": "GN0Bre"}
 
-    async def create_flow_entity(self, *args: Any, **kwargs: Any) -> str:
-        raise RuntimeError(
-            "Flow entities are submitted through the current reference-media RPC"
+    async def list_project_voices(
+        self,
+        st: str,
+        project_id: str,
+        *,
+        source: Optional[str] = None,
+        include_builtin_fallback: bool = True,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await _flow_entities.list_project_voices(
+            self,
+            st,
+            project_id,
+            source=source,
+            include_builtin_fallback=include_builtin_fallback,
+            google_cookies=google_cookies,
+            token_id=token_id,
+        )
+
+    async def list_project_characters(
+        self,
+        st: str,
+        project_id: str,
+        *,
+        include_archived: bool = False,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await _flow_entities.list_project_characters(
+            self,
+            st,
+            project_id,
+            include_archived=include_archived,
+            google_cookies=google_cookies,
+            token_id=token_id,
+        )
+
+    async def list_flow_entities(
+        self,
+        st: str,
+        project_id: str,
+        *,
+        include_archived: bool = False,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await _flow_entities.list_flow_entities(
+            self,
+            st,
+            project_id,
+            include_archived=include_archived,
+            google_cookies=google_cookies,
+            token_id=token_id,
+        )
+
+    async def get_flow_entity(
+        self,
+        st: str,
+        project_id: str,
+        entity_id: str,
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await _flow_entities.get_flow_entity(
+            self,
+            st,
+            project_id,
+            entity_id,
+            google_cookies=google_cookies,
+            token_id=token_id,
+        )
+
+    async def create_flow_entity(
+        self,
+        at: str,
+        project_id: str,
+        display_name: str = "Untitled character",
+        *,
+        entity_type: int = _flow_entities.ENTITY_TYPE_CHARACTER,
+        voice: Optional[str] = None,
+        personality: Optional[str] = None,
+        collection_id: Optional[str] = None,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> str:
+        return await _flow_entities.create_flow_entity(
+            self,
+            at,
+            project_id,
+            display_name,
+            entity_type=entity_type,
+            voice=voice,
+            personality=personality,
+            collection_id=collection_id,
+            google_cookies=google_cookies,
+            token_id=token_id,
+        )
+
+    async def update_flow_entity(
+        self,
+        at: str,
+        project_id: str,
+        entity_id: str,
+        *,
+        display_name: Optional[str] = None,
+        voice: Optional[str] = None,
+        clear_voice: bool = False,
+        personality: Optional[str] = None,
+        is_favorited: Optional[bool] = None,
+        is_archived: Optional[bool] = None,
+        collection_id: Optional[str] = None,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await _flow_entities.update_flow_entity(
+            self,
+            at,
+            project_id,
+            entity_id,
+            display_name=display_name,
+            voice=voice,
+            clear_voice=clear_voice,
+            personality=personality,
+            is_favorited=is_favorited,
+            is_archived=is_archived,
+            collection_id=collection_id,
+            google_cookies=google_cookies,
+            token_id=token_id,
+        )
+
+    async def delete_flow_entity(
+        self,
+        st: str,
+        project_id: str,
+        entity_id: str,
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await _flow_entities.delete_flow_entity(
+            self,
+            st,
+            project_id,
+            entity_id,
+            google_cookies=google_cookies,
+            token_id=token_id,
         )
 
     async def copy_project_media_to_character_slot(
         self,
-        *args: Any,
-        **kwargs: Any,
+        at: str,
+        project_id: str,
+        entity_id: str,
+        source_media_id: str,
+        *,
+        slot_index: int = 0,
+        source_project_id: Optional[str] = None,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        raise RuntimeError(
-            "Character media is submitted through the current reference-media RPC"
+        return await _flow_entities.copy_project_media_to_character_slot(
+            self,
+            at,
+            project_id,
+            entity_id,
+            source_media_id,
+            slot_index=slot_index,
+            source_project_id=source_project_id,
+            google_cookies=google_cookies,
+            token_id=token_id,
+        )
+
+    async def upload_image_to_character_slot(
+        self,
+        at: str,
+        project_id: str,
+        entity_id: str,
+        image_bytes: bytes,
+        *,
+        slot_index: int = 0,
+        filename: Optional[str] = None,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await _flow_entities.upload_image_to_character_slot(
+            self,
+            at,
+            project_id,
+            entity_id,
+            image_bytes,
+            slot_index=slot_index,
+            filename=filename,
+            google_cookies=google_cookies,
+            token_id=token_id,
+        )
+
+    async def clear_character_reference_slot(
+        self,
+        at: str,
+        project_id: str,
+        entity_id: str,
+        *,
+        slot_index: int = 0,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await _flow_entities.clear_character_reference_slot(
+            self,
+            at,
+            project_id,
+            entity_id,
+            slot_index=slot_index,
+            google_cookies=google_cookies,
+            token_id=token_id,
         )
 
     async def stream_flow_creation_agent(
