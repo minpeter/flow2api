@@ -466,19 +466,25 @@ class GenerationQueueManager:
     def _get_lane(self, lane: str) -> _LaneState:
         return self._lanes[self._normalize_lane(lane)]
 
-    def _handoff_or_decrement(self, state: _LaneState) -> None:
+    def _wake_waiters(self, state: _LaneState) -> int:
+        """Promote queued FIFO waiters while active count is below the current limit."""
         limit = state.current_limit()
-        # If effective concurrency shrank below active count, drain down instead of handing off.
-        if limit > 0 and state.active > limit:
-            state.active = max(0, state.active - 1)
-            return
-        while state.waiters:
+        woken = 0
+        while limit > 0 and state.active < limit and state.waiters:
             next_waiter = state.waiters.popleft()
             if not next_waiter.future.done():
+                state.active += 1
                 next_waiter.granted = True
                 next_waiter.future.set_result(None)
-                return
+                woken += 1
+        return woken
+
+    def _handoff_or_decrement(self, state: _LaneState) -> None:
         state.active = max(0, state.active - 1)
+        # If effective concurrency shrank below active count, active >= limit so
+        # _wake_waiters() naturally drains down; if it grew, all newly available
+        # slots are filled immediately in FIFO order.
+        self._wake_waiters(state)
 
     def cancel_all_waiters(self, reason: str = "Server shutting down") -> int:
         """Fail all queued waiters immediately (used during graceful shutdown)."""
@@ -506,14 +512,8 @@ class GenerationQueueManager:
             state.effective_concurrency = max(
                 1, min(state.max_concurrency, int(effective_concurrency))
             )
-        limit = state.current_limit()
-        while limit > 0 and state.active < limit and state.waiters:
-            next_waiter = state.waiters.popleft()
-            if not next_waiter.future.done():
-                state.active += 1
-                next_waiter.granted = True
-                next_waiter.future.set_result(None)
-        return limit
+        self._wake_waiters(state)
+        return state.current_limit()
 
     def reserve(
         self,
@@ -553,6 +553,9 @@ class GenerationQueueManager:
             )
         else:
             state.effective_concurrency = None
+        # Wake already-queued FIFO waiters whenever effective concurrency grows
+        # (or resets back to max_concurrency) before deciding admission for this call.
+        self._wake_waiters(state)
         limit = state.current_limit()
 
         # Fast path: capacity available and no waiters ahead of us.

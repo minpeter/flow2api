@@ -143,6 +143,110 @@ class TestDynamicQueueAndUploadDedupAndLRU(unittest.IsolatedAsyncioTestCase):
         t1.release()
         t2.release()
 
+    async def test_reserve_wakes_queued_waiters_when_effective_concurrency_recovers(self):
+        qm = GenerationQueueManager(
+            image_concurrency=6,
+            video_concurrency=2,
+            max_depth=16,
+            wait_timeout_seconds=10.0,
+        )
+        # Pool degraded to 1 eligible token -> effective_concurrency=1
+        t1 = qm.reserve("image", request_id="r1", effective_concurrency=1)
+        t2 = qm.reserve("image", request_id="r2", effective_concurrency=1)
+        t3 = qm.reserve("image", request_id="r3", effective_concurrency=1)
+
+        self.assertEqual(t1.initial_position, 0)
+        self.assertEqual(t2.initial_position, 1)
+        self.assertEqual(t3.initial_position, 2)
+
+        w2 = asyncio.create_task(t2.wait())
+        w3 = asyncio.create_task(t3.wait())
+        await asyncio.sleep(0.01)
+        self.assertFalse(w2.done())
+        self.assertFalse(w3.done())
+
+        # Cooldown expires and 2 tokens become eligible -> effective_concurrency=4.
+        # Reserve must wake t2 and t3 in FIFO order AND admit t4 immediately.
+        t4 = qm.reserve("image", request_id="r4", effective_concurrency=4)
+        self.assertEqual(t4.initial_position, 0)
+        status = qm.get_status()["image"]
+        self.assertEqual(status["active"], 4)
+        self.assertEqual(status["queued"], 0)
+        self.assertEqual(status["effective_concurrency"], 4)
+
+        lease2 = await asyncio.wait_for(w2, timeout=1.0)
+        lease3 = await asyncio.wait_for(w3, timeout=1.0)
+        self.assertEqual(lease2.lane, "image")
+        self.assertEqual(lease3.lane, "image")
+
+        for t in (t1, t2, t3, t4):
+            t.release()
+        self.assertEqual(qm.get_status()["image"]["active"], 0)
+
+    async def test_reserve_partial_recovery_preserves_fifo_order(self):
+        qm = GenerationQueueManager(
+            image_concurrency=6,
+            video_concurrency=2,
+            max_depth=16,
+            wait_timeout_seconds=10.0,
+        )
+        t1 = qm.reserve("image", request_id="r1", effective_concurrency=1)
+        t2 = qm.reserve("image", request_id="r2", effective_concurrency=1)
+        t3 = qm.reserve("image", request_id="r3", effective_concurrency=1)
+
+        w2 = asyncio.create_task(t2.wait())
+        w3 = asyncio.create_task(t3.wait())
+        await asyncio.sleep(0.01)
+
+        # Capacity grows from 1 -> 2: only t2 should wake; t3 stays queued ahead of t4.
+        t4 = qm.reserve("image", request_id="r4", effective_concurrency=2)
+        self.assertEqual(t4.initial_position, 2)
+        await asyncio.wait_for(w2, timeout=1.0)
+        await asyncio.sleep(0.01)
+        self.assertFalse(w3.done())
+        self.assertEqual(qm.get_status()["image"]["active"], 2)
+        self.assertEqual(qm.get_status()["image"]["queued"], 2)
+
+        # Resetting effective_concurrency=None wakes both t3 and t4 and admits t5.
+        w4 = asyncio.create_task(t4.wait())
+        t5 = qm.reserve("image", request_id="r5", effective_concurrency=None)
+        self.assertEqual(t5.initial_position, 0)
+        await asyncio.wait_for(w3, timeout=1.0)
+        await asyncio.wait_for(w4, timeout=1.0)
+        self.assertEqual(qm.get_status()["image"]["active"], 5)
+        self.assertEqual(qm.get_status()["image"]["queued"], 0)
+
+        for t in (t1, t2, t3, t4, t5):
+            t.release()
+        self.assertEqual(qm.get_status()["image"]["active"], 0)
+
+    async def test_release_fills_all_available_slots_when_limit_grew(self):
+        qm = GenerationQueueManager(
+            image_concurrency=6,
+            video_concurrency=2,
+            max_depth=16,
+            wait_timeout_seconds=10.0,
+        )
+        t1 = qm.reserve("image", request_id="r1", effective_concurrency=1)
+        t2 = qm.reserve("image", request_id="r2", effective_concurrency=1)
+        t3 = qm.reserve("image", request_id="r3", effective_concurrency=1)
+        w2 = asyncio.create_task(t2.wait())
+        w3 = asyncio.create_task(t3.wait())
+        await asyncio.sleep(0.01)
+
+        # Simulate state where effective_concurrency is 4 while active=1 and 2 waiters exist
+        qm._lanes["image"].effective_concurrency = 4
+        t1.release()
+
+        await asyncio.wait_for(w2, timeout=1.0)
+        await asyncio.wait_for(w3, timeout=1.0)
+        self.assertEqual(qm.get_status()["image"]["active"], 2)
+        self.assertEqual(qm.get_status()["image"]["queued"], 0)
+
+        t2.release()
+        t3.release()
+        self.assertEqual(qm.get_status()["image"]["active"], 0)
+
     async def test_load_balancer_count_eligible_tokens(self):
         t1 = Token(id=1, st="s1", email="a@e.com", image_enabled=True, video_enabled=True, user_paygate_tier="PAYGATE_TIER_TWO")
         t2 = Token(id=2, st="s2", email="b@e.com", image_enabled=True, video_enabled=False, user_paygate_tier="PAYGATE_TIER_TWO")
