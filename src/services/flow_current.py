@@ -1180,6 +1180,38 @@ class CurrentFlowClientMixin:
         )
         return self._normalize_frontend_segments_response(payload)
 
+    async def _release_slot_and_report_waf_if_needed(
+        self,
+        *,
+        slot_id: Optional[int],
+        orig_browser_id: Optional[Any],
+        project_id: str,
+        error: Exception,
+    ) -> None:
+        """Report WAF/reCAPTCHA rejection on a previously released browser slot."""
+        err_text = str(error)
+        if slot_id is not None and config.captcha_method == "browser":
+            try:
+                from .browser_captcha import BrowserCaptchaService
+
+                if BrowserCaptchaService._is_recaptcha_rejection(err_text):
+                    service = await BrowserCaptchaService.get_instance(self.db)
+                    await service.report_error(slot_id, error_reason=err_text)
+            except Exception:
+                pass
+        elif orig_browser_id is not None:
+            notify_fn = getattr(self, "_notify_browser_captcha_error", None)
+            if notify_fn is not None:
+                try:
+                    await notify_fn(
+                        browser_id=orig_browser_id,
+                        project_id=project_id,
+                        error_reason=err_text[:120] or type(error).__name__,
+                        error_message=err_text,
+                    )
+                except Exception:
+                    pass
+
     async def decompose_image_layers(
         self,
         at: str,
@@ -1198,7 +1230,22 @@ class CurrentFlowClientMixin:
             website_url=self._build_flow_frontend_project_page_url(project_id),
         )
         if not token:
+            try:
+                await self._notify_browser_captcha_request_finished(browser_id)
+            except Exception:
+                pass
             raise RuntimeError("Failed to obtain reCAPTCHA token for decompose layers")
+        slot_id: Optional[int] = None
+        orig_browser_id = browser_id
+        if browser_id is not None:
+            try:
+                from .browser_captcha import BrowserCaptchaService
+
+                slot_id, _ = BrowserCaptchaService._parse_browser_ref(browser_id)
+            except Exception:
+                slot_id = None
+            await self._notify_browser_captcha_request_finished(browser_id)
+            browser_id = None
         try:
             payload = await self._current_rpc(
                 rpc_id="b7qELb",
@@ -1216,8 +1263,17 @@ class CurrentFlowClientMixin:
                 ),
             )
             return self._normalize_frontend_layers_response(payload)
+        except Exception as err:
+            await self._release_slot_and_report_waf_if_needed(
+                slot_id=slot_id,
+                orig_browser_id=orig_browser_id,
+                project_id=project_id,
+                error=err,
+            )
+            raise
         finally:
-            await self._notify_browser_captcha_request_finished(browser_id)
+            if browser_id is not None:
+                await self._notify_browser_captcha_request_finished(browser_id)
 
     async def generate_svg_layers(
         self,
@@ -1239,7 +1295,22 @@ class CurrentFlowClientMixin:
             website_url=self._build_flow_frontend_project_page_url(project_id),
         )
         if not token:
+            try:
+                await self._notify_browser_captcha_request_finished(browser_id)
+            except Exception:
+                pass
             raise RuntimeError("Failed to obtain reCAPTCHA token for SVG generation")
+        slot_id: Optional[int] = None
+        orig_browser_id = browser_id
+        if browser_id is not None:
+            try:
+                from .browser_captcha import BrowserCaptchaService
+
+                slot_id, _ = BrowserCaptchaService._parse_browser_ref(browser_id)
+            except Exception:
+                slot_id = None
+            await self._notify_browser_captcha_request_finished(browser_id)
+            browser_id = None
         try:
             payload = await self._current_rpc(
                 rpc_id="NY6MHc",
@@ -1260,8 +1331,17 @@ class CurrentFlowClientMixin:
                 ),
             )
             return self._normalize_frontend_svg_response(payload, fetch_mode=False)
+        except Exception as err:
+            await self._release_slot_and_report_waf_if_needed(
+                slot_id=slot_id,
+                orig_browser_id=orig_browser_id,
+                project_id=project_id,
+                error=err,
+            )
+            raise
         finally:
-            await self._notify_browser_captcha_request_finished(browser_id)
+            if browser_id is not None:
+                await self._notify_browser_captcha_request_finished(browser_id)
 
     async def get_svg_layers(
         self,

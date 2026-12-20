@@ -1247,6 +1247,22 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
         fake_browser_svc.report_error.assert_awaited_once()
         self.assertEqual(fake_browser_svc.report_error.await_args.args[0], 2)
 
+        # Verify decompose_image_layers (b7qELb) and generate_svg_layers (NY6MHc) share the same behavior
+        for method_name, expected_rpc, kwargs in [
+            ("decompose_image_layers", "b7qELb", {"at": "frontend", "project_id": "proj-1", "media_id": "media-1"}),
+            ("generate_svg_layers", "NY6MHc", {"at": "frontend", "project_id": "proj-1", "prompt": "a logo"}),
+        ]:
+            events.clear()
+            fake_browser_svc.report_error.reset_mock()
+            with patch.object(
+                BrowserCaptchaService, "get_instance", new=AsyncMock(return_value=fake_browser_svc)
+            ):
+                with patch("src.services.flow_current.config._config", {"captcha": {"captcha_method": "browser"}}):
+                    with self.assertRaises(RuntimeError):
+                        await getattr(fc, method_name)(**kwargs)
+            self.assertEqual(events, ["get_recaptcha", ("finished", 2), ("rpc", expected_rpc)])
+            fake_browser_svc.report_error.assert_awaited_once()
+
 
 if __name__ == "__main__":
     unittest.main()
