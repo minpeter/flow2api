@@ -445,5 +445,216 @@ class TestEgressFailoverProxyHostGuard(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(mgr.is_slot_breaker_open("slot=jp1"))
 
 
+class TestCancelDeduplicationAnd429Classification(unittest.IsolatedAsyncioTestCase):
+    def test_429_failure_category_is_not_swallowed_as_invalid_request(self):
+        self.assertEqual(
+            GenerationHandler._classify_failure_category(
+                429,
+                {
+                    "error": "当前所有可用账号在模型 gemini-3.1-flash-image-thinking-medium-landscape-2k 上均处于冷却/风控冷却期，请稍后重试。"
+                },
+            ),
+            "pool_exhausted",
+        )
+        self.assertEqual(
+            GenerationHandler._classify_failure_category(
+                429,
+                {
+                    "error": "生成失败: Flow frontend RPC rejected: rpc=ogiZ0b, error=PUBLIC_ERROR_UNUSUAL_ACTIVITY_TOO_MUCH_TRAFFIC（已尝试 1 个账号均失败: #3 触发风控；没有其他可切换的账号）"
+                },
+            ),
+            "risk_waf",
+        )
+        self.assertEqual(
+            GenerationHandler._classify_failure_category(
+                429,
+                {"error": "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED"},
+            ),
+            "quota_daily",
+        )
+        self.assertEqual(
+            GenerationHandler._classify_failure_category(
+                429,
+                {"error": "too many requests"},
+            ),
+            "pool_exhausted",
+        )
+        self.assertEqual(
+            GenerationHandler._classify_failure_category(400, {"error": "bad prompt"}),
+            "invalid_request",
+        )
+        self.assertEqual(
+            GenerationHandler._classify_failure_category(499, {"error": "cancelled"}),
+            "client_cancelled",
+        )
+
+    async def test_disconnect_inside_real_run_generation_attempts_logs_and_counts_once(self):
+        queue = GenerationQueueManager(
+            image_concurrency=2,
+            video_concurrency=1,
+            max_depth=8,
+            wait_timeout_seconds=30.0,
+        )
+        token = SimpleNamespace(
+            id=3,
+            email="tok3@example.com",
+            is_active=True,
+            at="at-token",
+            proxy_url=None,
+            current_project_id="proj-3",
+            user_paygate_tier="PAYGATE_TIER_TWO",
+        )
+        started = asyncio.Event()
+        logged_rows = []
+
+        async def fake_add_log(log):
+            logged_rows.append(log)
+            return len(logged_rows)
+
+        db = SimpleNamespace(
+            add_request_log=AsyncMock(side_effect=fake_add_log),
+            update_request_log=AsyncMock(),
+        )
+        tm = SimpleNamespace(
+            is_at_valid=AsyncMock(return_value=True),
+            ensure_valid_token=AsyncMock(return_value=token),
+            ensure_at_valid=AsyncMock(return_value=True),
+            ensure_project_exists=AsyncMock(return_value="proj-3"),
+            get_token=AsyncMock(return_value=token),
+            record_error=AsyncMock(),
+            record_usage=AsyncMock(),
+            record_success=AsyncMock(),
+            persist_rotated_cookies=AsyncMock(),
+        )
+        lb = SimpleNamespace(
+            count_eligible_tokens=AsyncMock(return_value=1),
+            check_pre_queue_fast_fail=AsyncMock(return_value=(None, 0)),
+            select_token=AsyncMock(return_value=token),
+            release_pending=AsyncMock(),
+            release_probe_lease=MagicMock(),
+            get_quota_cooldown_retry_after=AsyncMock(return_value=None),
+            get_unavailable_reason=AsyncMock(return_value=None),
+        )
+        handler = GenerationHandler(
+            flow_client=SimpleNamespace(prefill_remote_browser_pool=AsyncMock()),
+            token_manager=tm,
+            load_balancer=lb,
+            db=db,
+            concurrency_manager=SimpleNamespace(),
+            proxy_manager=SimpleNamespace(),
+            generation_queue=queue,
+        )
+
+        async def slow_image_gen(*args, **kwargs):
+            started.set()
+            await asyncio.sleep(10.0)
+            yield "never"
+
+        handler._handle_image_generation = slow_image_gen
+        req = FakeDisconnectRequest()
+
+        async def disconnect_once_running():
+            await started.wait()
+            req.disconnected = True
+
+        with patch.object(routes, "generation_handler", handler), patch.object(
+            routes, "NON_STREAM_DISCONNECT_CHECK_INTERVAL_SECONDS", 0.02
+        ), patch(
+            "src.services.generation_handler.record_generation_result"
+        ) as rec_result:
+            disc_task = asyncio.create_task(disconnect_once_running())
+            try:
+                with self.assertRaises(HTTPException) as ctx:
+                    await routes._collect_non_stream_result(
+                        "gemini-3.1-flash-image-landscape",
+                        "cancel inside attempts",
+                        [],
+                        raw_request=req,
+                    )
+                self.assertEqual(ctx.exception.status_code, 499)
+            finally:
+                if not disc_task.done():
+                    disc_task.cancel()
+                try:
+                    await disc_task
+                except asyncio.CancelledError:
+                    pass
+
+        # Must record exactly ONE 499 log row and ONE Prometheus metric increment
+        self.assertEqual(len(logged_rows), 1)
+        row = logged_rows[0]
+        self.assertEqual(row.status_code, 499)
+        self.assertEqual(row.token_id, 3)
+        self.assertEqual(row.status_text, "cancelled")
+        self.assertEqual(row.failure_category, "client_cancelled")
+        body = json.loads(row.response_body)
+        self.assertEqual(body["performance"]["status"], "cancelled")
+        rec_result.assert_called_once()
+        self.assertEqual(rec_result.call_args.args[:2], ("image", "cancelled"))
+
+    async def test_pre_queue_and_post_queue_429_record_no_token_and_pool_exhausted(self):
+        for pre_queue in (True, False):
+            logged_rows = []
+
+            async def fake_add_log(log):
+                logged_rows.append(log)
+                return len(logged_rows)
+
+            db = SimpleNamespace(
+                add_request_log=AsyncMock(side_effect=fake_add_log),
+                update_request_log=AsyncMock(),
+            )
+            lb = SimpleNamespace(
+                count_eligible_tokens=AsyncMock(return_value=0 if pre_queue else 1),
+                check_pre_queue_fast_fail=AsyncMock(
+                    return_value=(
+                        ("当前所有可用账号在模型 nb3 上均处于冷却/风控冷却期，请稍后重试。", 30)
+                        if pre_queue
+                        else (None, 0)
+                    )
+                ),
+                select_token=AsyncMock(return_value=None),
+                get_unavailable_reason=AsyncMock(
+                    return_value="当前所有可用账号在模型 nb3 上均处于冷却/风控冷却期，请稍后重试。"
+                ),
+                get_quota_cooldown_retry_after=AsyncMock(return_value=30),
+                release_pending=AsyncMock(),
+                release_probe_lease=MagicMock(),
+            )
+            handler = GenerationHandler(
+                flow_client=SimpleNamespace(),
+                token_manager=SimpleNamespace(),
+                load_balancer=lb,
+                db=db,
+                concurrency_manager=SimpleNamespace(),
+                proxy_manager=SimpleNamespace(),
+                generation_queue=GenerationQueueManager(image_concurrency=2, video_concurrency=1),
+            )
+            with patch(
+                "src.services.generation_handler.record_generation_result"
+            ) as rec_result, patch(
+                "src.services.generation_handler.record_pool_exhausted"
+            ):
+                chunks = [
+                    c
+                    async for c in handler.handle_generation(
+                        model="gemini-3.1-flash-image-landscape",
+                        prompt="test",
+                        images=None,
+                        stream=False,
+                    )
+                ]
+            self.assertEqual(len(chunks), 1)
+            self.assertEqual(len(logged_rows), 1)
+            row = logged_rows[0]
+            self.assertEqual(row.status_code, 429)
+            self.assertEqual(row.failure_category, "pool_exhausted")
+            body = json.loads(row.response_body)
+            self.assertEqual(body["performance"]["status"], "failed")
+            self.assertIn("total_ms", body["performance"])
+            rec_result.assert_called_once()
+            self.assertEqual(rec_result.call_args.args[:2], ("image", "no_token"))
+
+
 if __name__ == "__main__":
     unittest.main()
