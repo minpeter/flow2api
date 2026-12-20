@@ -334,7 +334,7 @@ class TestInstantEgressFailoverAndCaptcha503(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(outputs)
         payload = json.loads(outputs[-1])["error"]
         self.assertEqual(payload["status_code"], 503)
-        self.assertEqual(payload["retry_after"], 10)
+        self.assertEqual(payload["retry_after"], 5)
         self.assertIn("Failed to obtain reCAPTCHA token", payload["message"])
 
     async def test_same_token_retries_immediately_when_egress_failover_promotes(self):

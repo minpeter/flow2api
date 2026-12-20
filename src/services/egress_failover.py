@@ -333,6 +333,8 @@ class EgressFailoverManager:
                     },
                 )
             if count >= threshold or _is_hard_tunnel_failure(reason):
+                if current_policy:
+                    self.trip_slot_breaker(current_policy, reason)
                 return await self._promote_backup_locked(fresh, cfg, reason)
             return None
 

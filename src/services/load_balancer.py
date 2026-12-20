@@ -56,6 +56,10 @@ SOFT_THROTTLE_COOLDOWN_SECONDS = 35.0
 PACING_GEARS_MS = (400, 750, 1200, 2000, 3500, 5500, 9000)
 PACING_JITTER_MAX_MS = 400
 PACING_CLIMB_SUCCESS_STREAK = 8
+# Conservative burst/warmup guards to prevent single-token / newly-added-token WAF bursts
+WARMUP_GENERATION_COUNT = 5
+WARMUP_MIN_PACING_GEAR = 3  # >= 2000ms + jitter during initial warm-up ramp
+SINGLE_TOKEN_MIN_PACING_GEAR = 4  # >= 3500ms + jitter when only 1 token is eligible
 UPSCALE_2K_EXTRA_DELAY_MIN_MS = 800
 UPSCALE_2K_EXTRA_DELAY_MAX_MS = 1200
 
@@ -131,6 +135,7 @@ class LoadBalancer:
         self._pacing_locks: Dict[int, asyncio.Lock] = {}
         self._warm_tokens: set[int] = set()
         self._warmup_locks: Dict[int, asyncio.Lock] = {}
+        self._token_success_counts: Dict[int, int] = {}
         # (token_id, "scope:family") -> active 24h chaining-window count (kept synced with deque)
         self._window_usage_counts: Dict[tuple[int, str], int] = {}
         # (token_id, "scope:family") -> deque[(unix_ts, weight)] for true 24h rolling decay
@@ -352,6 +357,7 @@ class LoadBalancer:
     def mark_token_cold(self, token_id: int) -> None:
         """Re-arm serial cold-start warm-up ramp (e.g. after WAF strike or browser recycle)."""
         self._warm_tokens.discard(token_id)
+        self._token_success_counts[token_id] = 0
 
     def _get_pacing_lock(self, token_id: int) -> asyncio.Lock:
         lock = self._pacing_locks.get(token_id)
@@ -377,8 +383,37 @@ class LoadBalancer:
         async with lock:
             yield
 
+    def get_effective_pacing_gear(
+        self, token_id: int, *, eligible_tokens: Optional[int] = None
+    ) -> int:
+        """Compute effective AIMD pacing gear with single-token and newly-added warmup floors."""
+        gear = max(
+            0, min(len(PACING_GEARS_MS) - 1, int(self._pacing_gear.get(token_id, 0)))
+        )
+        if _env_bool("FLOW2API_COLD_WARMUP_ENABLED", True):
+            try:
+                warmup_target = max(
+                    0,
+                    int(os.environ.get("FLOW2API_WARMUP_GENERATION_COUNT", str(WARMUP_GENERATION_COUNT))),
+                )
+            except Exception:
+                warmup_target = WARMUP_GENERATION_COUNT
+            if self._token_success_counts.get(token_id, 0) < warmup_target:
+                gear = max(gear, WARMUP_MIN_PACING_GEAR)
+        if (
+            eligible_tokens is not None
+            and int(eligible_tokens) <= 1
+            and _env_bool("FLOW2API_SINGLE_TOKEN_GUARD_ENABLED", True)
+        ):
+            gear = max(gear, SINGLE_TOKEN_MIN_PACING_GEAR)
+        return max(0, min(len(PACING_GEARS_MS) - 1, gear))
+
     async def pace_account_start(
-        self, token_id: int, *, is_upscale_2k: bool = False
+        self,
+        token_id: int,
+        *,
+        is_upscale_2k: bool = False,
+        eligible_tokens: Optional[int] = None,
     ) -> int:
         """Enforce per-account AIMD inter-start gap with jitter (and extra delay before 2K upscale).
 
@@ -389,8 +424,8 @@ class LoadBalancer:
         lock = self._get_pacing_lock(token_id)
         waited_ms = 0
         async with lock:
-            gear = max(
-                0, min(len(PACING_GEARS_MS) - 1, int(self._pacing_gear.get(token_id, 0)))
+            gear = self.get_effective_pacing_gear(
+                token_id, eligible_tokens=eligible_tokens
             )
             base_gap_s = (
                 PACING_GEARS_MS[gear] + random.uniform(0.0, float(PACING_JITTER_MAX_MS))
@@ -432,6 +467,7 @@ class LoadBalancer:
         """Update health, warm-up state, AIMD pacing, and 24h window cache on generation success."""
         cleared_quota = self.clear_quota_cooldown(token_id, scope=scope, model=model)
         self._warm_tokens.add(token_id)
+        self._token_success_counts[token_id] = self._token_success_counts.get(token_id, 0) + 1
         current_health = float(self._health_score.get(token_id, HEALTH_MAX))
         self._health_score[token_id] = min(HEALTH_MAX, current_health + HEALTH_RECOVERY_STEP)
 
@@ -1405,6 +1441,7 @@ class LoadBalancer:
         self._pacing_locks.pop(tid, None)
         self._warm_tokens.discard(tid)
         self._warmup_locks.pop(tid, None)
+        self._token_success_counts.pop(tid, None)
         for key, val in list(self._round_robin_state.items()):
             if val == tid:
                 self._round_robin_state[key] = None

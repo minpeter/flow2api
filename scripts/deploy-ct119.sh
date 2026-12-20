@@ -23,6 +23,7 @@ BRANCH="homelab-patches"
 TIMEOUT=300
 RETRY_AFTER=5
 FORCE=0
+RESTART_ONLY=0
 DRY_RUN=0
 ALLOW_NO_DRAIN=0
 LOCAL_MODE="auto"
@@ -40,6 +41,7 @@ Options:
   --retry-after <sec>  Retry-After header seconds while draining (default: 5)
   --reason <text>      Custom drain reason string
   --force              Drain & restart even if already at origin/<branch>
+  --restart-only       Skip git fetch/merge; only drain, restart, and verify health
   --dry-run            Inspect pending commit diff & queue status without draining/restarting
   --allow-no-drain     Proceed with restart if server predates /api/admin/drain (HTTP 404)
   -h, --help           Show this help message
@@ -74,6 +76,11 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --force)
+      FORCE=1
+      shift
+      ;;
+    --restart-only)
+      RESTART_ONLY=1
       FORCE=1
       shift
       ;;
@@ -123,6 +130,7 @@ if [[ "$LOCAL_MODE" == "remote" ]]; then
   )
   [[ -n "$REASON" ]] && remote_args+=(--reason "$REASON")
   [[ "$FORCE" -eq 1 ]] && remote_args+=(--force)
+  [[ "$RESTART_ONLY" -eq 1 ]] && remote_args+=(--restart-only)
   [[ "$DRY_RUN" -eq 1 ]] && remote_args+=(--dry-run)
   [[ "$ALLOW_NO_DRAIN" -eq 1 ]] && remote_args+=(--allow-no-drain)
 
@@ -140,23 +148,28 @@ if [[ ! -x "$PYTHON_BIN" ]]; then
   PYTHON_BIN="$(command -v python3)"
 fi
 
-if ! git diff --quiet || ! git diff --cached --quiet; then
-  echo "[deploy] ERROR: Working tree in $APP_DIR has uncommitted tracked changes. Aborting." >&2
-  git status --short >&2
-  exit 1
-fi
-
-echo "[deploy] Fetching origin/${BRANCH} in ${APP_DIR}..."
-git fetch origin "$BRANCH" --quiet
-
 CURRENT_SHA="$(git rev-parse HEAD)"
-TARGET_SHA="$(git rev-parse "origin/${BRANCH}")"
 CURRENT_SHORT="${CURRENT_SHA:0:7}"
-TARGET_SHORT="${TARGET_SHA:0:7}"
+if [[ "$RESTART_ONLY" -eq 1 ]]; then
+  TARGET_SHA="$CURRENT_SHA"
+  TARGET_SHORT="$CURRENT_SHORT"
+else
+  if ! git diff --quiet || ! git diff --cached --quiet; then
+    echo "[deploy] ERROR: Working tree in $APP_DIR has uncommitted tracked changes. Aborting." >&2
+    git status --short >&2
+    exit 1
+  fi
 
-if ! git merge-base --is-ancestor "$CURRENT_SHA" "$TARGET_SHA"; then
-  echo "[deploy] ERROR: Cannot fast-forward ${CURRENT_SHORT} -> ${TARGET_SHORT} (branches diverged)." >&2
-  exit 1
+  echo "[deploy] Fetching origin/${BRANCH} in ${APP_DIR}..."
+  git fetch origin "$BRANCH" --quiet
+
+  TARGET_SHA="$(git rev-parse "origin/${BRANCH}")"
+  TARGET_SHORT="${TARGET_SHA:0:7}"
+
+  if ! git merge-base --is-ancestor "$CURRENT_SHA" "$TARGET_SHA"; then
+    echo "[deploy] ERROR: Cannot fast-forward ${CURRENT_SHORT} -> ${TARGET_SHORT} (branches diverged)." >&2
+    exit 1
+  fi
 fi
 
 if [[ "$CURRENT_SHA" == "$TARGET_SHA" && "$FORCE" -ne 1 ]]; then

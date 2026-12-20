@@ -3,6 +3,7 @@
 import asyncio
 import aiosqlite
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -46,6 +47,7 @@ from .models import (
 )
 
 _UNSET = object()
+_db_logger = logging.getLogger(__name__)
 
 
 class Database:
@@ -95,6 +97,7 @@ class Database:
         await db.execute("PRAGMA foreign_keys = ON")
         if enable_wal and not self._is_memory_db():
             await db.execute("PRAGMA journal_mode = WAL")
+            await db.execute("PRAGMA wal_autocheckpoint = 200")
         await db.execute("PRAGMA synchronous = NORMAL")
         await db.execute("PRAGMA temp_store = MEMORY")
         await db.execute("PRAGMA cache_size = -32000")
@@ -3851,9 +3854,28 @@ class Database:
         """
         from .config import config
 
+        def _warn_drift(setting_key: str, prev_val: Any, db_val: Any, *, secret: bool = False):
+            if prev_val == db_val:
+                return
+            if secret:
+                msg = (
+                    f"[CONFIG_DRIFT] DB setting {setting_key} overrides differing "
+                    f"setting.toml value (<redacted>)"
+                )
+            else:
+                msg = (
+                    f"[CONFIG_DRIFT] DB setting {setting_key}={db_val!r} overrides "
+                    f"setting.toml value {prev_val!r}"
+                )
+            _db_logger.warning(msg)
+            print(f"WARNING: {msg}", flush=True)
+
         # Reload admin config
         admin_config = await self.get_admin_config()
         if admin_config:
+            _warn_drift("global.admin_username", config.admin_username, admin_config.username)
+            _warn_drift("global.admin_password", config.admin_password, admin_config.password, secret=True)
+            _warn_drift("global.api_key", config.api_key, admin_config.api_key, secret=True)
             config.set_admin_username_from_db(admin_config.username)
             config.set_admin_password_from_db(admin_config.password)
             config.api_key = admin_config.api_key
@@ -3861,6 +3883,9 @@ class Database:
         # Reload cache config
         cache_config = await self.get_cache_config()
         if cache_config:
+            _warn_drift("cache.enabled", bool(config.cache_enabled), bool(cache_config.cache_enabled))
+            _warn_drift("cache.timeout", int(config.cache_timeout), int(cache_config.cache_timeout))
+            _warn_drift("cache.base_url", str(config.cache_base_url or ""), str(cache_config.cache_base_url or ""))
             config.set_cache_enabled(cache_config.cache_enabled)
             config.set_cache_timeout(cache_config.cache_timeout)
             config.set_cache_base_url(cache_config.cache_base_url or "")
@@ -3868,6 +3893,9 @@ class Database:
         # Reload generation config
         generation_config = await self.get_generation_config()
         if generation_config:
+            _warn_drift("generation.image_timeout", int(config.image_timeout), int(generation_config.image_timeout))
+            _warn_drift("generation.video_timeout", int(config.video_timeout), int(generation_config.video_timeout))
+            _warn_drift("flow.max_retries", int(config.flow_max_retries), int(generation_config.max_retries))
             config.set_image_timeout(generation_config.image_timeout)
             config.set_video_timeout(generation_config.video_timeout)
             config.set_flow_max_retries(generation_config.max_retries)
@@ -3875,16 +3903,25 @@ class Database:
         # Reload call logic config
         call_logic_config = await self.get_call_logic_config()
         if call_logic_config:
+            _warn_drift("call_logic.call_mode", config.call_logic_mode, call_logic_config.call_mode)
             config.set_call_logic_mode(call_logic_config.call_mode)
 
         # Reload debug config
         debug_config = await self.get_debug_config()
         if debug_config:
+            _warn_drift("debug.enabled", bool(config.debug_enabled), bool(debug_config.enabled))
             config.set_debug_enabled(debug_config.enabled)
 
         # Reload captcha config
         captcha_config = await self.get_captcha_config()
         if captcha_config:
+            _warn_drift("captcha.captcha_method", config.captcha_method, captcha_config.captcha_method)
+            _warn_drift("captcha.browser_count", int(config.browser_count), int(captcha_config.browser_count))
+            _warn_drift("captcha.personal_project_pool_size", int(config.personal_project_pool_size), int(captcha_config.personal_project_pool_size))
+            _warn_drift("captcha.personal_max_resident_tabs", int(config.personal_max_resident_tabs), int(captcha_config.personal_max_resident_tabs))
+            _warn_drift("captcha.browser_personal_fresh_restart_every_n_solves", int(config.browser_personal_fresh_restart_every_n_solves), int(captcha_config.browser_personal_fresh_restart_every_n_solves))
+            _warn_drift("captcha.personal_idle_tab_ttl_seconds", int(config.personal_idle_tab_ttl_seconds), int(captcha_config.personal_idle_tab_ttl_seconds))
+            _warn_drift("captcha.remote_browser_timeout", int(config.remote_browser_timeout), int(captcha_config.remote_browser_timeout))
             config.set_captcha_method(captcha_config.captcha_method)
             config.set_yescaptcha_api_key(captcha_config.yescaptcha_api_key)
             config.set_yescaptcha_base_url(captcha_config.yescaptcha_base_url)

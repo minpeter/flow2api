@@ -93,6 +93,80 @@ def _configure_process_runtime() -> None:
 
 _configure_process_runtime()
 
+def _force_kill_child_browser_pids(parent_pid: int | None = None) -> list[int]:
+    """Force-kill leftover Chromium/Playwright child processes under parent_pid on shutdown timeout."""
+    import signal
+
+    root_pid = os.getpid() if parent_pid is None else int(parent_pid)
+    if not Path("/proc").is_dir():
+        return []
+    children_map: dict[int, list[int]] = {}
+    cmd_map: dict[int, str] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_text.rfind(")")
+            if rparen < 0:
+                continue
+            fields = stat_text[rparen + 2 :].split()
+            if len(fields) < 2:
+                continue
+            ppid = int(fields[1])
+            children_map.setdefault(ppid, []).append(pid)
+            cmdline = (
+                (entry / "cmdline")
+                .read_bytes()
+                .replace(b"\x00", b" ")
+                .decode("utf-8", errors="ignore")
+                .lower()
+            )
+            cmd_map[pid] = cmdline
+        except Exception:
+            continue
+
+    descendants: list[int] = []
+    stack = list(children_map.get(root_pid, []))
+    seen = {root_pid}
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        descendants.append(cur)
+        stack.extend(children_map.get(cur, []))
+
+    browser_markers = ("chromium", "chrome", "headless_shell", "playwright")
+    killed: list[int] = []
+    for pid in reversed(descendants):
+        cmd = cmd_map.get(pid, "")
+        if not any(m in cmd for m in browser_markers):
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed.append(pid)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            pass
+    return killed
+
+
+async def _shutdown_step(label: str, coro, timeout: float = 15.0) -> bool:
+    """Await a shutdown coroutine with a hard timeout so shutdown never hangs indefinitely."""
+    try:
+        await asyncio.wait_for(coro, timeout=timeout)
+        return True
+    except asyncio.TimeoutError:
+        print(f"WARNING: Shutdown step '{label}' timed out after {timeout:.1f}s", flush=True)
+        return False
+    except Exception as exc:
+        print(f"WARNING: Shutdown step '{label}' failed: {exc}", flush=True)
+        return False
+
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -305,31 +379,77 @@ async def lifespan(app: FastAPI):
             )
     except Exception:
         pass
-    # Stop file cache cleanup task & close pooled sessions/connections
-    await generation_handler.file_cache.stop_cleanup_task()
-    await generation_handler.file_cache.close()
-    await routes.close_http_sessions()
+    # Stop file cache cleanup task & close pooled sessions/connections (bounded timeouts)
+    await _shutdown_step(
+        "file_cache.stop_cleanup_task",
+        generation_handler.file_cache.stop_cleanup_task(),
+        timeout=15.0,
+    )
+    await _shutdown_step(
+        "file_cache.close",
+        generation_handler.file_cache.close(),
+        timeout=15.0,
+    )
+    await _shutdown_step(
+        "routes.close_http_sessions",
+        routes.close_http_sessions(),
+        timeout=15.0,
+    )
     # Stop auto-unban, DB prune & WAL checkpoint tasks
     auto_unban_task_handle.cancel()
     db_prune_task_handle.cancel()
     db_wal_task_handle.cancel()
-    for handle in (auto_unban_task_handle, db_prune_task_handle, db_wal_task_handle):
+    for name, handle in (
+        ("auto_unban_task", auto_unban_task_handle),
+        ("db_prune_task", db_prune_task_handle),
+        ("db_wal_task", db_wal_task_handle),
+    ):
         try:
-            await handle
+            await asyncio.wait_for(handle, timeout=5.0)
         except asyncio.CancelledError:
             pass
-    await token_manager.stop_protocol_refresher()
-    await egress_failover_manager.stop()
-    await model_catalog_sync_manager.stop()
-    await alert_notifier.flush()
-    # Close browser if initialized (bounded timeout so wedged Chromium cannot trigger SIGKILL)
+        except asyncio.TimeoutError:
+            print(f"WARNING: Shutdown task '{name}' cancel timed out after 5.0s", flush=True)
+    await _shutdown_step(
+        "token_manager.stop_protocol_refresher",
+        token_manager.stop_protocol_refresher(),
+        timeout=15.0,
+    )
+    await _shutdown_step(
+        "egress_failover_manager.stop",
+        egress_failover_manager.stop(),
+        timeout=15.0,
+    )
+    await _shutdown_step(
+        "model_catalog_sync_manager.stop",
+        model_catalog_sync_manager.stop(),
+        timeout=15.0,
+    )
+    await _shutdown_step(
+        "alert_notifier.flush",
+        alert_notifier.flush(),
+        timeout=15.0,
+    )
+    # Close browser if initialized (bounded timeout + force-kill leftover browser PIDs so shutdown never hangs)
     if browser_service:
         try:
-            await asyncio.wait_for(browser_service.close(), timeout=10.0)
+            await asyncio.wait_for(browser_service.close(), timeout=15.0)
             print("Browser captcha service closed", flush=True)
         except asyncio.TimeoutError:
-            print("Browser captcha service close timed out after 10s", flush=True)
-    await db.close()
+            killed = _force_kill_child_browser_pids()
+            print(
+                f"WARNING: Browser captcha service close timed out after 15.0s; "
+                f"force-killed leftover browser PIDs={killed}",
+                flush=True,
+            )
+        except Exception as exc:
+            killed = _force_kill_child_browser_pids()
+            print(
+                f"WARNING: Browser captcha service close failed ({exc}); "
+                f"force-killed leftover browser PIDs={killed}",
+                flush=True,
+            )
+    await _shutdown_step("db.close", db.close(), timeout=15.0)
     print("File cache cleanup task stopped", flush=True)
     print("429 auto-unban task stopped", flush=True)
     print("Protocol token refresher stopped", flush=True)

@@ -115,9 +115,9 @@ class TokenQuotaFailoverTests(unittest.IsolatedAsyncioTestCase):
         error = json.loads(chunks[-1])["error"]
         self.assertIn("PUBLIC_ERROR_USER_QUOTA_REACHED", error["message"])
         self.assertIn(f"已尝试 {MAX_TOKEN_FAILOVER_ATTEMPTS} 个账号均失败", error["message"])
-        self.assertEqual(error["status_code"], 503)
+        self.assertEqual(error["status_code"], 429)
         self.assertEqual(error["retry_after"], 30)
-        self.assertEqual(handler._log_request.await_args.args[4], 503)
+        self.assertEqual(handler._log_request.await_args.args[4], 429)
         # 最后一个失败账号也要记录在性能追踪里
         perf = handler._log_request.await_args.args[3]["performance"]
         self.assertEqual(len(perf["token_failovers"]), MAX_TOKEN_FAILOVER_ATTEMPTS)
@@ -545,7 +545,7 @@ class ModelScopedQuotaFailFastAndStatsTests(unittest.IsolatedAsyncioTestCase):
             ]
         self.assertEqual(set(seen_tokens), {1, 2})
         err1 = json.loads(chunks1[-1])["error"]
-        self.assertEqual(err1["status_code"], 503)
+        self.assertEqual(err1["status_code"], 429)
         self.assertEqual(err1["retry_after"], QUOTA_EXHAUSTED_RETRY_AFTER_SECONDS)
 
         # Request 2 immediately fails fast without touching either token
@@ -559,7 +559,7 @@ class ModelScopedQuotaFailFastAndStatsTests(unittest.IsolatedAsyncioTestCase):
             ]
         self.assertEqual(seen_tokens, [])
         err2 = json.loads(chunks2[-1])["error"]
-        self.assertEqual(err2["status_code"], 503)
+        self.assertEqual(err2["status_code"], 429)
         self.assertEqual(err2["retry_after"], QUOTA_EXHAUSTED_RETRY_AFTER_SECONDS)
         self.assertIn("nano-banana-3", err2["message"])
 
@@ -679,7 +679,7 @@ class ModelScopedQuotaFailFastAndStatsTests(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         self.assertEqual(set(seen_tokens), {1, 2})
-        self.assertEqual(json.loads(chunks1[-1])["error"]["status_code"], 503)
+        self.assertEqual(json.loads(chunks1[-1])["error"]["status_code"], 429)
 
         lb = handler.load_balancer
         for same_family_variant in (
@@ -715,7 +715,7 @@ class ModelScopedQuotaFailFastAndStatsTests(unittest.IsolatedAsyncioTestCase):
             ]
         self.assertEqual(seen_tokens, [])
         err2 = json.loads(chunks2[-1])["error"]
-        self.assertEqual(err2["status_code"], 503)
+        self.assertEqual(err2["status_code"], 429)
         self.assertEqual(err2["retry_after"], QUOTA_EXHAUSTED_RETRY_AFTER_SECONDS)
 
     async def test_quota_cooldown_persists_across_load_balancer_restart(self):

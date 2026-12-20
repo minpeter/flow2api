@@ -12,11 +12,11 @@ if __name__ == "__main__":
             5,
             min(
                 120,
-                int(os.environ.get("FLOW2API_GRACEFUL_SHUTDOWN_TIMEOUT", "20") or 20),
+                int(os.environ.get("FLOW2API_GRACEFUL_SHUTDOWN_TIMEOUT", "10") or 10),
             ),
         )
     except Exception:
-        graceful_timeout = 20
+        graceful_timeout = 10
 
     uvicorn.run(
         "src.main:app",

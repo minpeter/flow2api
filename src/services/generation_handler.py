@@ -3139,7 +3139,7 @@ class GenerationHandler:
                     operation=request_operation,
                     request_data=request_payload,
                     response_data={"error": fast_fail_msg, "performance": perf_trace},
-                    status_code=503,
+                    status_code=429,
                     duration=duration,
                     log_id=request_log_state.get("id"),
                     status_text="failed",
@@ -3149,7 +3149,7 @@ class GenerationHandler:
                     yield self._create_stream_chunk(f"错误: {fast_fail_msg}\n")
                 yield self._create_error_response(
                     fast_fail_msg,
-                    status_code=503,
+                    status_code=429,
                     retry_after=fast_fail_retry,
                     next_recovery_at=next_rec_at,
                     next_recovery_seconds=next_rec_sec,
@@ -3196,7 +3196,24 @@ class GenerationHandler:
                             )
                         except Exception:
                             per_tok_safe = 2
-                        effective_concurrency = max(1, eligible_token_count * per_tok_safe)
+                        if eligible_token_count == 1:
+                            try:
+                                single_cap = max(
+                                    1,
+                                    int(
+                                        os.environ.get(
+                                            "FLOW2API_SINGLE_TOKEN_MAX_CONCURRENCY", "1"
+                                        )
+                                        or 1
+                                    ),
+                                )
+                            except Exception:
+                                single_cap = 1
+                            effective_concurrency = min(per_tok_safe, single_cap)
+                        else:
+                            effective_concurrency = max(
+                                1, eligible_token_count * per_tok_safe
+                            )
                         perf_trace["effective_queue_concurrency"] = effective_concurrency
                 except Exception:
                     eligible_token_count = None
@@ -3526,7 +3543,7 @@ class GenerationHandler:
                     operation=request_operation,
                     request_data=request_payload,
                     response_data={"error": error_msg, "performance": perf_trace},
-                    status_code=503,
+                    status_code=429,
                     duration=time.time() - start_time,
                     log_id=request_log_state.get("id"),
                     status_text="failed",
@@ -3536,7 +3553,7 @@ class GenerationHandler:
                     yield self._create_stream_chunk(f"错误: {error_msg}\n")
                 yield self._create_error_response(
                     error_msg,
-                    status_code=503,
+                    status_code=429,
                     retry_after=no_token_retry_after,
                     next_recovery_at=next_rec_at,
                     next_recovery_seconds=next_rec_sec,
@@ -3873,6 +3890,9 @@ class GenerationHandler:
                 record_generation_result(generation_type, "success", duration)
                 perf_trace["status"] = "success"
                 perf_trace["total_ms"] = int(duration * 1000)
+                captcha_ms = self._extract_total_captcha_ms(perf_trace)
+                if captcha_ms is not None:
+                    perf_trace["captcha_ms"] = captcha_ms
                 # 日志中保留更完整的 prompt，避免管理页只看到过短内容
                 prompt_for_log = (
                     prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
@@ -3907,6 +3927,7 @@ class GenerationHandler:
                     f"ensure_at={perf_trace.get('ensure_at_ms', 0)}ms, "
                     f"project={perf_trace.get('ensure_project_ms', 0)}ms, "
                     f"pipeline={perf_trace.get('generation_pipeline_ms', 0)}ms, "
+                    f"captcha={perf_trace.get('captcha_ms', 0)}ms, "
                     f"slot_wait={image_perf.get('slot_wait_ms', 0)}ms, "
                     f"launch_queue={image_perf.get('launch_queue_wait_ms', 0)}ms, "
                     f"launch_stagger={image_perf.get('launch_stagger_wait_ms', 0)}ms, "
@@ -3957,6 +3978,9 @@ class GenerationHandler:
                 is_soft_throttle = self._is_soft_throttle_error(e)
                 is_risk_error = self._is_unusual_activity_error(e)
                 is_proxy_err = is_proxy_transport_error(e)
+                exc_captcha_ms = self._extract_total_captcha_ms(None, exc=e)
+                if exc_captcha_ms is not None:
+                    perf_trace['captcha_ms'] = int(perf_trace.get('captcha_ms') or 0) + exc_captcha_ms
                 is_captcha_queue_err = self._is_captcha_queue_timeout_error(e)
                 err_low_for_cat = str(e or "").lower()
                 is_captcha_err = (
@@ -4238,17 +4262,27 @@ class GenerationHandler:
                         or is_terminal_auth_error
                     )
                 )
-                final_status_code = 503 if is_overload_or_transient else 500
-                final_retry_after = (
-                    30
-                    if (is_quota_error or is_terminal_auth_error)
-                    else (10 if is_overload_or_transient else None)
-                )
+                if not is_submission_uncertain and is_quota_error:
+                    final_status_code = 429
+                    final_retry_after = 30
+                elif not is_submission_uncertain and is_captcha_err:
+                    final_status_code = 503
+                    final_retry_after = 5
+                elif is_overload_or_transient:
+                    final_status_code = 503
+                    final_retry_after = 30 if is_terminal_auth_error else 10
+                else:
+                    final_status_code = 500
+                    final_retry_after = None
                 duration = time.time() - start_time
                 record_generation_result(generation_type or "unknown", "failed", duration)
                 perf_trace["status"] = "failed"
                 perf_trace["total_ms"] = int(duration * 1000)
                 perf_trace["error"] = error_msg
+                if "captcha_ms" not in perf_trace:
+                    captcha_ms = self._extract_total_captcha_ms(perf_trace, exc=e)
+                    if captcha_ms is not None:
+                        perf_trace["captcha_ms"] = captcha_ms
                 fail_cat = self._classify_failure_category(
                     final_status_code, {"error": error_msg}
                 )
@@ -4658,6 +4692,51 @@ class GenerationHandler:
                 )
 
     @staticmethod
+    def _extract_total_captcha_ms(
+        perf_trace: Optional[Dict[str, Any]], exc: Optional[Exception] = None
+    ) -> Optional[int]:
+        """Sum reCAPTCHA solving durations (ms) across recorded generation attempts."""
+        if not isinstance(perf_trace, dict):
+            perf_trace = {}
+        total = 0
+        found = False
+        seen_attempt_lists: list[list] = []
+
+        def _scan_attempts(attempts: Any) -> None:
+            nonlocal total, found
+            if not isinstance(attempts, list):
+                return
+            for existing in seen_attempt_lists:
+                if existing is attempts:
+                    return
+            seen_attempt_lists.append(attempts)
+            for item in attempts:
+                if not isinstance(item, dict):
+                    continue
+                val = item.get("recaptcha_ms")
+                if isinstance(val, (int, float)) and val >= 0:
+                    total += int(val)
+                    found = True
+
+        for sub_key in ("image_generation", "video_generation"):
+            sub = perf_trace.get(sub_key)
+            if isinstance(sub, dict):
+                up = sub.get("upstream_trace")
+                if isinstance(up, dict):
+                    _scan_attempts(up.get("generation_attempts"))
+                _scan_attempts(sub.get("native_2k_attempts"))
+                if isinstance(sub.get("captcha_ms"), (int, float)) and not found:
+                    total += int(sub["captcha_ms"])
+                    found = True
+
+        if exc is not None:
+            exc_trace = getattr(exc, "_upstream_trace", None)
+            if isinstance(exc_trace, dict):
+                _scan_attempts(exc_trace.get("generation_attempts"))
+
+        return total if found else None
+
+    @staticmethod
     def _classify_failure_category(
         status_code: int,
         response_data: Any,
@@ -4706,6 +4785,8 @@ class GenerationHandler:
             or "at无效" in lower
         ):
             return "auth_expired"
+        if status_code == 429:
+            return "pool_exhausted"
         if status_code == 503:
             return "pool_unavailable"
         return "upstream_error"
@@ -5314,7 +5395,17 @@ class GenerationHandler:
                 await self._refresh_token_credentials_snapshot(token)
                 lb = getattr(self, "load_balancer", None)
                 if lb is not None and hasattr(lb, "pace_account_start"):
-                    pace_ms = await lb.pace_account_start(token.id)
+                    _elig_for_pace = (
+                        perf_trace.get("eligible_tokens")
+                        if isinstance(perf_trace, dict)
+                        else None
+                    )
+                    try:
+                        pace_ms = await lb.pace_account_start(
+                            token.id, eligible_tokens=_elig_for_pace
+                        )
+                    except TypeError:
+                        pace_ms = await lb.pace_account_start(token.id)
                     if image_trace is not None and pace_ms:
                         image_trace["account_pace_ms"] = (
                             int(image_trace.get("account_pace_ms") or 0) + pace_ms
