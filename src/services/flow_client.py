@@ -4745,12 +4745,18 @@ class _FlowClientBase(FlowFrontendMixin):
     def _get_retry_reason(self, error_str: str) -> Optional[str]:
         """判断是否需要重试，返回日志提示内容"""
         error_lower = error_str.lower()
-        # Hard proxy tunnel errors (CONNECT tunnel failed 502/503/504/407) indicate a dead
-        # egress slot; fail fast so generation_handler trips the slot breaker and promotes
-        # a healthy backup slot immediately instead of retrying the dead slot for 60-80s.
+        # Hard proxy transport errors (CONNECT tunnel 502/503/504/407, DNS resolution failure
+        # curl (5), or refused proxy connection curl (7)/(97)) indicate a dead egress slot;
+        # fail fast so generation_handler trips the slot breaker and promotes a healthy backup
+        # slot immediately instead of retrying the dead slot for 50-80s.
         if (
             ("connect tunnel failed" in error_lower and any(c in error_lower for c in ("502", "503", "504", "407")))
             or ("curl: (56)" in error_lower and any(m in error_lower for m in ("response 502", "response 503", "response 504", "response 407")))
+            or "could not resolve proxy" in error_lower
+            or "failed to connect to proxy" in error_lower
+            or "curl: (5)" in error_lower
+            or "curl: (7)" in error_lower
+            or "curl: (97)" in error_lower
         ):
             return None
         if "browser captcha queue wait timeout" in error_lower:

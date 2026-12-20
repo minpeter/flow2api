@@ -804,6 +804,132 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
             finally:
                 await db.close()
 
+    async def test_l2_upload_cache_startup_preload_and_l2_affinity_fallback(self):
+        from src.services import generation_handler as gh
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Database(db_path=os.path.join(tmpdir, "test.db"))
+            await db.init_db()
+            gh._UPLOADED_IMAGE_CACHE.clear()
+            try:
+                await db.upsert_uploaded_image_media_id(1, "proj-old", "sha-a", "m-1")
+                await db.upsert_uploaded_image_media_id(2, "proj-hot", "sha-a", "m-2")
+                await db.upsert_uploaded_image_media_id(2, "proj-hot", "sha-b", "m-3")
+
+                handler = GenerationHandler.__new__(GenerationHandler)
+                handler.db = db
+
+                # Startup preload hydrates L1 from SQLite
+                loaded = await handler.preload_uploaded_image_cache()
+                self.assertEqual(loaded, 3)
+                self.assertEqual(
+                    GenerationHandler._find_upload_cache_affinity_token_id({"sha-a", "sha-b"}),
+                    2,
+                )
+                self.assertEqual(
+                    GenerationHandler._find_upload_cache_affinity_project_id(2, {"sha-a", "sha-b"}),
+                    "proj-hot",
+                )
+
+                # Clearing L1 still resolves affinity via indexed L2 SQLite fallback
+                gh._UPLOADED_IMAGE_CACHE.clear()
+                tok_hit = await handler._find_upload_cache_affinity_token_id_async({"sha-a", "sha-b"})
+                self.assertEqual(tok_hit, 2)
+                proj_hit = await handler._find_upload_cache_affinity_project_id_async(
+                    2, {"sha-a", "sha-b"}
+                )
+                self.assertEqual(proj_hit, "proj-hot")
+            finally:
+                gh._UPLOADED_IMAGE_CACHE.clear()
+                await db.close()
+
+    def test_warm_tab_max_solves_default_and_proxy_dns_fast_fail(self):
+        from src.services.flow_client import FlowClient
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FLOW2API_BROWSER_WARM_TAB_MAX_SOLVES", None)
+            self.assertEqual(TokenBrowser._get_warm_tab_max_solves(), 36)
+
+        client = FlowClient.__new__(FlowClient)
+        for err in (
+            "Failed to perform, curl: (5) Could not resolve proxy: egress.minpeter.internal",
+            "curl: (7) Failed to connect to proxy port 1080",
+            "curl: (97) Can't complete SOCKS5 connection",
+            "CONNECT tunnel failed, response 502",
+        ):
+            self.assertIsNone(client._get_retry_reason(err), f"Should fast-fail on: {err}")
+
+    async def test_staggered_warm_tab_prewarm_skips_busy_slots_and_warms_idle(self):
+        t1 = Token(id=1, st="st-1", email="a@test.com", is_active=True, current_project_id="proj-1", google_cookies="SID=1")
+        t2 = Token(id=2, st="st-2", email="b@test.com", is_active=True, current_project_id="proj-2", google_cookies="SID=2")
+        fake_db = SimpleNamespace(get_active_tokens=AsyncMock(return_value=[t1, t2]))
+        svc = BrowserCaptchaService(db=fake_db)
+        svc._browser_count = 2
+
+        b0 = SimpleNamespace(
+            is_busy=lambda: False,
+            has_shared_browser=lambda: True,
+            _shared_bound_token_id=1,
+            has_warm_page=lambda: False,
+            prewarm_warm_tab=AsyncMock(return_value=True),
+        )
+        b1 = SimpleNamespace(
+            is_busy=lambda: False,
+            has_shared_browser=lambda: True,
+            _shared_bound_token_id=2,
+            has_warm_page=lambda: False,
+            prewarm_warm_tab=AsyncMock(return_value=True),
+        )
+        svc._browsers = {0: b0, 1: b1}
+        # Occupy slot 0 (token 1) so prewarm MUST skip slot 0 and warm only slot 1
+        svc._reserve_slot_locked(0, token_id=1)
+        try:
+            warmed = await svc._prewarm_warm_tabs_background(stagger_seconds=0.0)
+            self.assertEqual(warmed, 1)
+            b0.prewarm_warm_tab.assert_not_awaited()
+            b1.prewarm_warm_tab.assert_awaited_once()
+            self.assertEqual(svc._slot_reservations.get(1, 0), 0)
+        finally:
+            await svc._release_slot_reservation(0)
+
+    def test_pr217_number_of_images_extraction_and_pr220_pro_image_tier(self):
+        from src.api.routes import _extract_request_count_and_seed
+        from src.core.account_tiers import PAYGATE_TIER_TWO, get_required_paygate_tier_for_model
+        from src.core.models import (
+            ChatCompletionRequest,
+            GeminiContent,
+            GeminiGenerateContentRequest,
+            GeminiPart,
+            GenerationConfigParam,
+            ImageConfig,
+        )
+
+        req_oai = ChatCompletionRequest(model="gemini-3.1-flash-image", n=3)
+        self.assertEqual(_extract_request_count_and_seed(req_oai)[0], 3)
+
+        req_gem_cand = GeminiGenerateContentRequest(
+            contents=[GeminiContent(parts=[GeminiPart(text="hi")])],
+            generationConfig=GenerationConfigParam(candidateCount=4),
+        )
+        self.assertEqual(_extract_request_count_and_seed(req_gem_cand)[0], 4)
+
+        req_gem_imgcfg = GeminiGenerateContentRequest(
+            contents=[GeminiContent(parts=[GeminiPart(text="hi")])],
+            generationConfig=GenerationConfigParam(
+                imageConfig=ImageConfig(numberOfImages=2)
+            ),
+        )
+        self.assertEqual(_extract_request_count_and_seed(req_gem_imgcfg)[0], 2)
+
+        self.assertEqual(
+            get_required_paygate_tier_for_model("gemini-3.0-pro-image-landscape"),
+            PAYGATE_TIER_TWO,
+        )
+        self.assertEqual(
+            get_required_paygate_tier_for_model("nano-banana-pro"),
+            PAYGATE_TIER_TWO,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -274,7 +274,18 @@ async def lifespan(app: FastAPI):
 
         browser_service = await BrowserCaptchaService.get_instance(db)
         await browser_service.warmup_browser_slots()
+        browser_service.schedule_warm_tab_prewarm()
         print("Browser captcha service initialized (headed mode)")
+
+    # Hydrate L1 upload cache from L2 SQLite so token/project upload affinity survives restarts
+    try:
+        preloaded_uploads = await generation_handler.preload_uploaded_image_cache()
+        if preloaded_uploads > 0:
+            print(
+                f"Upload cache hydrated from SQLite ({preloaded_uploads} recent entries)"
+            )
+    except Exception as e:
+        print(f"Upload cache hydration failed: {e}")
 
     # Initialize concurrency manager
     await concurrency_manager.initialize(tokens)

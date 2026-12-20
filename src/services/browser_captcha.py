@@ -572,9 +572,9 @@ class TokenBrowser:
     @staticmethod
     def _get_warm_tab_max_solves() -> int:
         try:
-            return max(1, int(os.environ.get("FLOW2API_BROWSER_WARM_TAB_MAX_SOLVES", "12")))
+            return max(1, int(os.environ.get("FLOW2API_BROWSER_WARM_TAB_MAX_SOLVES", "36")))
         except Exception:
-            return 12
+            return 36
 
     @staticmethod
     def _get_burst_jitter_ms() -> int:
@@ -2487,6 +2487,75 @@ class TokenBrowser:
                 except:
                     pass
 
+    async def prewarm_warm_tab(
+        self,
+        project_id: str,
+        website_key: str,
+        *,
+        token_id: Optional[int] = None,
+        token_proxy_url: Optional[str] = None,
+    ) -> bool:
+        """Pre-open and warm a Flow runtime page on this browser slot without executing a solve."""
+        if not self._is_warm_tab_enabled() or self._get_warm_tab_max_solves() <= 1:
+            return False
+        async with self._lock:
+            if self.has_warm_page():
+                return True
+            effective_token_id = (
+                self._normalize_token_key(token_id)
+                if token_id is not None
+                else getattr(self, "_shared_bound_token_id", None)
+            )
+            context = await self._get_or_create_shared_browser(
+                token_proxy_url=token_proxy_url,
+                token_id=effective_token_id,
+            )
+            if not context:
+                return False
+            page = None
+            keep_page_warm = False
+            try:
+                page = await context.new_page()
+                await self._apply_browser_environment_patch(page, label="prewarm_page")
+                await page.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                )
+                await page.add_init_script(TRUSTED_RECAPTCHA_HOOK_SOURCE)
+                ready = await self._prepare_flow_runtime_page(
+                    page,
+                    project_id,
+                    website_key,
+                    "IMAGE_GENERATION",
+                    context_label="预热",
+                )
+                if not ready:
+                    return False
+                now_mono = time.monotonic()
+                self._warm_page = page
+                self._warm_page_project_id = str(project_id or "")
+                self._warm_page_token_id = effective_token_id
+                self._warm_page_created_at = now_mono
+                self._warm_page_last_used_at = now_mono
+                self._warm_page_solve_count = 0
+                keep_page_warm = True
+                debug_logger.log_info(
+                    f"[BrowserCaptcha] Token-{self.token_id} Warm Tab 预热就绪 "
+                    f"(token_id={effective_token_id}, project={str(project_id or '')[:16]})"
+                )
+                return True
+            except Exception as e:
+                debug_logger.log_warning(
+                    f"[BrowserCaptcha] Token-{self.token_id} Warm Tab 预热失败: "
+                    f"{type(e).__name__}: {str(e)[:160]}"
+                )
+                return False
+            finally:
+                if page and not keep_page_warm:
+                    try:
+                        await page.close()
+                    except Exception:
+                        pass
+
     HARVEST_PROMPT_POOL = (
         "a red apple on a wooden table",
         "a blue ceramic vase with sunflowers",
@@ -3626,6 +3695,7 @@ class BrowserCaptchaService:
         self._slot_recovery: Dict[int, _SlotRecovery] = {}
         self._requests: Dict[str, _BrowserRequest] = {}
         self._cleanup_tasks: set[asyncio.Task] = set()
+        self._prewarm_task: Optional[asyncio.Task] = None
         self._closed = False
         self._queue_timeouts = 0
         self._queue_wait_total_seconds = 0.0
@@ -3920,6 +3990,125 @@ class BrowserCaptchaService:
         ]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    @staticmethod
+    def _is_warm_tab_prewarm_enabled() -> bool:
+        raw = os.environ.get("FLOW2API_BROWSER_WARM_TAB_PREWARM", "true")
+        return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+    def schedule_warm_tab_prewarm(
+        self, *, stagger_seconds: Optional[float] = None
+    ) -> Optional[asyncio.Task]:
+        """Non-blocking background staggered Warm Tab prewarmer for active tokens."""
+        if (
+            self._closed
+            or not self._is_warm_tab_prewarm_enabled()
+            or not TokenBrowser._is_warm_tab_enabled()
+        ):
+            return None
+        if self._prewarm_task and not self._prewarm_task.done():
+            return self._prewarm_task
+        if stagger_seconds is None:
+            try:
+                stagger_seconds = max(
+                    0.0,
+                    float(
+                        os.environ.get(
+                            "FLOW2API_BROWSER_WARM_TAB_PREWARM_STAGGER_SECONDS", "3.0"
+                        )
+                    ),
+                )
+            except Exception:
+                stagger_seconds = 3.0
+        task = asyncio.create_task(
+            self._prewarm_warm_tabs_background(stagger_seconds=stagger_seconds)
+        )
+        self._prewarm_task = task
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
+        return task
+
+    async def _prewarm_warm_tabs_background(self, *, stagger_seconds: float = 3.0) -> int:
+        if not self.db or not hasattr(self.db, "get_active_tokens"):
+            return 0
+        try:
+            tokens = await self.db.get_active_tokens()
+        except Exception:
+            return 0
+
+        targets: List[Tuple[int, str, Optional[str]]] = []
+        for token in tokens:
+            if getattr(token, "ban_reason", None):
+                continue
+            token_key = getattr(token, "id", None)
+            project_id = str(getattr(token, "current_project_id", "") or "").strip()
+            google_cookies = str(getattr(token, "google_cookies", "") or "").strip()
+            session_token = str(getattr(token, "st", "") or "").strip()
+            if token_key is None or not project_id or not (google_cookies or session_token):
+                continue
+            proxy_url = str(getattr(token, "captcha_proxy_url", "") or "").strip() or None
+            targets.append((int(token_key), project_id, proxy_url))
+            if len(targets) >= self._browser_count:
+                break
+
+        warmed = 0
+        for idx, (token_id, project_id, proxy_url) in enumerate(targets):
+            if self._closed:
+                break
+            if idx > 0 and stagger_seconds > 0:
+                await asyncio.sleep(stagger_seconds)
+            if self._closed:
+                break
+
+            chosen_slot: Optional[int] = None
+            async with self._slot_condition:
+                # Prefer already-bound slot for this token; otherwise an unbound/cold idle slot.
+                fallback_slot: Optional[int] = None
+                for slot_id in range(self._browser_count):
+                    bound_tid = self._slot_bound_token_id(slot_id)
+                    if bound_tid == token_id:
+                        if (
+                            not self._is_slot_busy_for_allocation(slot_id)
+                            and not self._slot_has_warm_page(slot_id)
+                        ):
+                            chosen_slot = slot_id
+                        else:
+                            chosen_slot = None
+                            fallback_slot = None
+                        break
+                    if (
+                        bound_tid is None
+                        and fallback_slot is None
+                        and not self._is_slot_busy_for_allocation(slot_id)
+                    ):
+                        fallback_slot = slot_id
+                if chosen_slot is None:
+                    chosen_slot = fallback_slot
+                if chosen_slot is not None:
+                    self._reserve_slot_locked(chosen_slot, token_id=token_id)
+
+            if chosen_slot is None:
+                continue
+
+            try:
+                browser = await self._get_or_create_browser(chosen_slot)
+                ok = await browser.prewarm_warm_tab(
+                    project_id,
+                    self.website_key,
+                    token_id=token_id,
+                    token_proxy_url=proxy_url,
+                )
+                if ok:
+                    warmed += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                debug_logger.log_warning(
+                    f"[BrowserCaptcha] slot={chosen_slot} Warm Tab 后台预热异常: {e}"
+                )
+            finally:
+                await self._release_slot_reservation(chosen_slot)
+        return warmed
 
     def _is_slot_busy_for_allocation(self, slot_id: int) -> bool:
         state = self._slot_recovery.get(slot_id)

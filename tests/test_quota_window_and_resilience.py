@@ -112,11 +112,11 @@ class TestQuotaModelsAndChainingWindow(unittest.TestCase):
     def test_nb_pro_requires_paid_tier(self):
         self.assertEqual(
             get_required_paygate_tier_for_model("gemini-3.0-pro-image-landscape"),
-            "PAYGATE_TIER_ONE",
+            "PAYGATE_TIER_TWO",
         )
         self.assertEqual(
             get_required_paygate_tier_for_model("nano-banana-pro"),
-            "PAYGATE_TIER_ONE",
+            "PAYGATE_TIER_TWO",
         )
         self.assertEqual(
             get_required_paygate_tier_for_model("gemini-3.0-pro-image-landscape-4k"),

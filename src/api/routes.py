@@ -955,12 +955,24 @@ def _get_request_base_url(request: Request) -> Optional[str]:
 
 
 def _extract_request_count_and_seed(request: Any) -> tuple[int, Optional[int]]:
-    """Extract optional batch count (`n` / `candidateCount`) and `seed` from OpenAI/Gemini requests."""
+    """Extract optional batch count (`n` / `candidateCount` / `numberOfImages`) and `seed` from OpenAI/Gemini requests."""
     raw_count: Any = None
     raw_seed: Any = None
     extra = getattr(request, "__pydantic_extra__", None) or {}
     if isinstance(extra, dict):
-        raw_count = extra.get("n")
+        for key in (
+            "n",
+            "candidateCount",
+            "candidate_count",
+            "numberOfImages",
+            "number_of_images",
+            "imageCount",
+            "image_count",
+            "count",
+        ):
+            if extra.get(key) is not None:
+                raw_count = extra.get(key)
+                break
         raw_seed = extra.get("seed")
     if raw_count is None:
         raw_count = getattr(request, "n", None)
@@ -972,8 +984,20 @@ def _extract_request_count_and_seed(request: Any) -> tuple[int, Optional[int]]:
         gen_cfg = extra.get("generationConfig")
     if gen_cfg is not None:
         if isinstance(gen_cfg, dict):
+            image_cfg = gen_cfg.get("imageConfig") or gen_cfg.get("image_config")
             if raw_count is None:
                 raw_count = gen_cfg.get("candidateCount") or gen_cfg.get("candidate_count")
+            if raw_count is None and isinstance(image_cfg, dict):
+                for key in (
+                    "numberOfImages",
+                    "number_of_images",
+                    "imageCount",
+                    "image_count",
+                    "count",
+                ):
+                    if image_cfg.get(key) is not None:
+                        raw_count = image_cfg.get(key)
+                        break
             if raw_seed is None:
                 raw_seed = gen_cfg.get("seed")
         else:
@@ -984,18 +1008,46 @@ def _extract_request_count_and_seed(request: Any) -> tuple[int, Optional[int]]:
                     or gen_extra.get("candidateCount")
                     or gen_extra.get("candidate_count")
                 )
+            image_cfg = getattr(gen_cfg, "imageConfig", None) or gen_extra.get("imageConfig")
+            if raw_count is None and image_cfg is not None:
+                if isinstance(image_cfg, dict):
+                    for key in (
+                        "numberOfImages",
+                        "number_of_images",
+                        "imageCount",
+                        "image_count",
+                        "count",
+                    ):
+                        if image_cfg.get(key) is not None:
+                            raw_count = image_cfg.get(key)
+                            break
+                else:
+                    img_extra = getattr(image_cfg, "__pydantic_extra__", None) or {}
+                    for key in (
+                        "numberOfImages",
+                        "number_of_images",
+                        "imageCount",
+                        "image_count",
+                        "count",
+                    ):
+                        val = getattr(image_cfg, key, None)
+                        if val is None and isinstance(img_extra, dict):
+                            val = img_extra.get(key)
+                        if val is not None:
+                            raw_count = val
+                            break
             if raw_seed is None:
                 raw_seed = getattr(gen_cfg, "seed", None) or gen_extra.get("seed")
 
     count = 1
-    if raw_count is not None:
+    if raw_count is not None and not isinstance(raw_count, bool):
         try:
             count = max(1, min(4, int(raw_count)))
         except (TypeError, ValueError):
             count = 1
 
     seed: Optional[int] = None
-    if raw_seed is not None:
+    if raw_seed is not None and not isinstance(raw_seed, bool):
         try:
             seed = int(raw_seed)
         except (TypeError, ValueError):

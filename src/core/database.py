@@ -1313,6 +1313,10 @@ class Database:
                 "ON uploaded_image_cache(updated_at, token_id, project_id, image_sha256)"
             )
             await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_uploaded_image_cache_sha256 "
+                "ON uploaded_image_cache(image_sha256, updated_at DESC)"
+            )
+            await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_quota_usage_token_family_created "
                 "ON quota_usage_events(token_id, model_family, created_at DESC)"
             )
@@ -2373,6 +2377,141 @@ class Database:
                     (normalized_token_id, normalized_project_id, *chunk),
                 )
             await db.commit()
+
+    async def load_recent_uploaded_image_cache(
+        self,
+        *,
+        max_age_seconds: Optional[int] = None,
+        limit: int = 4000,
+    ) -> List[tuple[int, str, str, str, float]]:
+        """Load recent unexpired L2 upload cache entries ordered oldest-to-newest for L1 LRU hydration."""
+        cap = max(1, min(int(limit or 4000), 20000))
+        if max_age_seconds is not None and max_age_seconds <= 0:
+            return []
+        cutoff = (
+            time.time() - float(max_age_seconds)
+            if max_age_seconds is not None
+            else 0.0
+        )
+        async with self._connect() as db:
+            cursor = await db.execute(
+                """
+                SELECT token_id, project_id, image_sha256, media_id, updated_at
+                FROM uploaded_image_cache
+                WHERE updated_at >= ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (cutoff, cap),
+            )
+            rows = await cursor.fetchall()
+        entries: List[tuple[int, str, str, str, float]] = []
+        for row in reversed(rows):
+            try:
+                tid = int(row[0])
+                pid = str(row[1] or "").strip()
+                sha = str(row[2] or "").strip().lower()
+                mid = str(row[3] or "").strip()
+                ts = float(row[4]) if row[4] is not None else 0.0
+                if pid and sha and mid:
+                    entries.append((tid, pid, sha, mid, ts))
+            except Exception:
+                continue
+        return entries
+
+    async def find_uploaded_image_cache_affinity(
+        self,
+        image_sha256s: Iterable[str],
+        *,
+        token_id: Optional[int] = None,
+        exclude_token_ids: Optional[Iterable[int]] = None,
+        max_age_seconds: Optional[int] = None,
+    ) -> tuple[Optional[int], Optional[str]]:
+        """Indexed L2 lookup for the warmest (token_id, project_id) matching the given SHA-256 hashes."""
+        hashes = list(
+            dict.fromkeys(
+                str(item or "").strip().lower()
+                for item in (image_sha256s or ())
+                if str(item or "").strip()
+            )
+        )
+        if not hashes:
+            return (None, None)
+        if max_age_seconds is not None and max_age_seconds <= 0:
+            return (None, None)
+        cutoff = (
+            time.time() - float(max_age_seconds)
+            if max_age_seconds is not None
+            else 0.0
+        )
+        excluded = {int(tid) for tid in (exclude_token_ids or ()) if tid is not None}
+        placeholders = ",".join("?" for _ in hashes[:64])
+        params: List[Any] = [*hashes[:64], cutoff]
+        where_extra = ""
+        if token_id is not None:
+            where_extra = " AND token_id = ?"
+            params.append(int(token_id))
+        async with self._connect() as db:
+            cursor = await db.execute(
+                f"""
+                SELECT token_id, project_id, image_sha256, updated_at
+                FROM uploaded_image_cache
+                WHERE image_sha256 IN ({placeholders}) AND updated_at >= ?{where_extra}
+                """,
+                tuple(params),
+            )
+            rows = await cursor.fetchall()
+        if not rows:
+            return (None, None)
+
+        if token_id is not None:
+            by_project: Dict[str, tuple[set[str], float]] = {}
+            for row in rows:
+                pid = str(row[1] or "").strip()
+                sha = str(row[2] or "").strip().lower()
+                ts = float(row[3]) if row[3] is not None else 0.0
+                if not pid or not sha:
+                    continue
+                entry = by_project.get(pid)
+                if entry is None:
+                    by_project[pid] = ({sha}, ts)
+                else:
+                    entry[0].add(sha)
+                    if ts > entry[1]:
+                        by_project[pid] = (entry[0], ts)
+            if not by_project:
+                return (int(token_id), None)
+            best_pid = max(
+                by_project.items(),
+                key=lambda kv: (len(kv[1][0]), kv[1][1]),
+            )[0]
+            return (int(token_id), best_pid)
+
+        by_token_project: Dict[tuple[int, str], tuple[set[str], float]] = {}
+        for row in rows:
+            tid = int(row[0])
+            if tid in excluded:
+                continue
+            pid = str(row[1] or "").strip()
+            sha = str(row[2] or "").strip().lower()
+            ts = float(row[3]) if row[3] is not None else 0.0
+            if not pid or not sha:
+                continue
+            key = (tid, pid)
+            entry = by_token_project.get(key)
+            if entry is None:
+                by_token_project[key] = ({sha}, ts)
+            else:
+                entry[0].add(sha)
+                if ts > entry[1]:
+                    by_token_project[key] = (entry[0], ts)
+        if not by_token_project:
+            return (None, None)
+        best_key = max(
+            by_token_project.items(),
+            key=lambda kv: (len(kv[1][0]), kv[1][1], -kv[0][0]),
+        )[0]
+        return best_key
 
     # Persisted quota cooldown & telemetry operations
     async def upsert_token_quota_cooldown(

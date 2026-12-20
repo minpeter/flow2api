@@ -112,7 +112,7 @@ _ACTIVE_PROMPT_TOKENS: ContextVar[int] = ContextVar(
 _UPLOADED_IMAGE_CACHE: "OrderedDict[Tuple[int, str, str], Tuple[str, float]]" = (
     OrderedDict()
 )
-_UPLOADED_IMAGE_CACHE_MAX = 2000
+_UPLOADED_IMAGE_CACHE_MAX = 4000
 _UPLOADED_IMAGE_CACHE_DEFAULT_TTL_SECONDS = 86400
 _UPLOADED_IMAGE_INFLIGHT: Dict[Tuple[int, str, str], asyncio.Future] = {}
 
@@ -3427,7 +3427,7 @@ class GenerationHandler:
 
             if generation_type != "video":
                 preferred_tiebreak_token_id = (
-                    self._find_upload_cache_affinity_token_id(
+                    await self._find_upload_cache_affinity_token_id_async(
                         image_sha256s, exclude_token_ids=failed_token_ids
                     )
                     if image_sha256s
@@ -3450,7 +3450,7 @@ class GenerationHandler:
                 token = await self.load_balancer.select_token(**select_kwargs)
             else:
                 video_preferred_tiebreak_id = (
-                    self._find_upload_cache_affinity_token_id(
+                    await self._find_upload_cache_affinity_token_id_async(
                         image_sha256s, exclude_token_ids=failed_token_ids
                     )
                     if (image_sha256s and not extend_origin)
@@ -3686,7 +3686,7 @@ class GenerationHandler:
                         )
                 else:
                     affinity_project_id = (
-                        self._find_upload_cache_affinity_project_id(
+                        await self._find_upload_cache_affinity_project_id_async(
                             token.id, image_sha256s
                         )
                         if (image_sha256s and not extend_origin)
@@ -4971,6 +4971,90 @@ class GenerationHandler:
             hits_by_project.items(),
             key=lambda kv: (len(kv[1][0]), kv[1][1]),
         )[0]
+
+    async def preload_uploaded_image_cache(self) -> int:
+        """Hydrate L1 _UPLOADED_IMAGE_CACHE from L2 SQLite on startup so upload affinity survives restarts."""
+        if not self.db or not hasattr(self.db, "load_recent_uploaded_image_cache"):
+            return 0
+        ttl_seconds = _get_upload_cache_ttl_seconds()
+        if ttl_seconds <= 0:
+            return 0
+        try:
+            entries = await self.db.load_recent_uploaded_image_cache(
+                max_age_seconds=ttl_seconds,
+                limit=_UPLOADED_IMAGE_CACHE_MAX,
+            )
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[UPLOAD_CACHE] Startup L2->L1 preload failed: {exc}"
+            )
+            return 0
+        loaded = 0
+        for tid, pid, sha, mid, ts in entries:
+            key = (tid, pid, sha)
+            _UPLOADED_IMAGE_CACHE[key] = (mid, ts)
+            _UPLOADED_IMAGE_CACHE.move_to_end(key)
+            loaded += 1
+        while len(_UPLOADED_IMAGE_CACHE) > _UPLOADED_IMAGE_CACHE_MAX:
+            _UPLOADED_IMAGE_CACHE.popitem(last=False)
+        return loaded
+
+    async def _find_upload_cache_affinity_token_id_async(
+        self,
+        image_sha256s: Optional[Iterable[str]],
+        exclude_token_ids: Optional[Iterable[int]] = None,
+    ) -> Optional[int]:
+        hit = self._find_upload_cache_affinity_token_id(
+            image_sha256s, exclude_token_ids=exclude_token_ids
+        )
+        if hit is not None:
+            return hit
+        if (
+            not image_sha256s
+            or not self.db
+            or not hasattr(self.db, "find_uploaded_image_cache_affinity")
+        ):
+            return None
+        ttl_seconds = _get_upload_cache_ttl_seconds()
+        if ttl_seconds <= 0:
+            return None
+        try:
+            tid, _ = await self.db.find_uploaded_image_cache_affinity(
+                image_sha256s,
+                exclude_token_ids=exclude_token_ids,
+                max_age_seconds=ttl_seconds,
+            )
+            return tid
+        except Exception:
+            return None
+
+    async def _find_upload_cache_affinity_project_id_async(
+        self,
+        token_id: Optional[int],
+        image_sha256s: Optional[Iterable[str]],
+    ) -> Optional[str]:
+        hit = self._find_upload_cache_affinity_project_id(token_id, image_sha256s)
+        if hit is not None:
+            return hit
+        if (
+            token_id is None
+            or not image_sha256s
+            or not self.db
+            or not hasattr(self.db, "find_uploaded_image_cache_affinity")
+        ):
+            return None
+        ttl_seconds = _get_upload_cache_ttl_seconds()
+        if ttl_seconds <= 0:
+            return None
+        try:
+            _, pid = await self.db.find_uploaded_image_cache_affinity(
+                image_sha256s,
+                token_id=int(token_id),
+                max_age_seconds=ttl_seconds,
+            )
+            return pid
+        except Exception:
+            return None
 
     async def _maybe_quarantine_expired_token(self, token: Any, error: Any) -> bool:
         """Quarantine a token immediately when a live request hits a fatal session auth error."""
