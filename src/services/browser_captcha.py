@@ -1422,10 +1422,11 @@ class TokenBrowser:
             )
             return False
 
-        if (
-            self._shared_bound_token_id == token_key
-            and self._shared_bound_cookie_signature == cookie_signature
-        ):
+        same_account = (
+            self._shared_bound_token_id is not None
+            and self._shared_bound_token_id == token_key
+        )
+        if same_account and self._shared_bound_cookie_signature == cookie_signature:
             return True
 
         if google_cookies:
@@ -1439,8 +1440,9 @@ class TokenBrowser:
             return False
 
         try:
-            await self._close_warm_page("token_binding_changed")
-            await context.clear_cookies()
+            if not same_account:
+                await self._close_warm_page("token_binding_changed")
+                await context.clear_cookies()
             scoped_cookies = []
             regular_cookies = []
             for cookie in browser_cookies:
@@ -1464,10 +1466,16 @@ class TokenBrowser:
                         await page.close()
             self._shared_bound_token_id = token_key
             self._shared_bound_cookie_signature = cookie_signature
-            debug_logger.log_info(
-                f"[BrowserCaptcha] Token-{self.token_id} 已绑定业务 token 登录态到共享 context "
-                f"(token_id={token_key}, cookies={len(browser_cookies)})"
-            )
+            if same_account:
+                debug_logger.log_info(
+                    f"[BrowserCaptcha] Token-{self.token_id} 原地刷新同账号轮换 cookies（保留 Warm Tab）"
+                    f"(token_id={token_key}, cookies={len(browser_cookies)})"
+                )
+            else:
+                debug_logger.log_info(
+                    f"[BrowserCaptcha] Token-{self.token_id} 已绑定业务 token 登录态到共享 context "
+                    f"(token_id={token_key}, cookies={len(browser_cookies)})"
+                )
             return True
         except Exception as e:
             debug_logger.log_warning(
@@ -4280,32 +4288,39 @@ class BrowserCaptchaService:
                         if matching_idle_slot is not None:
                             selected_slot = matching_idle_slot
                         elif is_head:
-                            if expected_token_id is None and unbound_warm_idle_slot is not None:
-                                selected_slot = unbound_warm_idle_slot
-                            elif unbound_idle_slot is not None:
-                                selected_slot = unbound_idle_slot
-                            elif cold_idle_slot is not None:
-                                selected_slot = cold_idle_slot
-                            elif foreign_cold_tab_idle_slot is not None:
-                                selected_slot = foreign_cold_tab_idle_slot
-                            elif foreign_warm_idle_candidates:
-                                # Only foreign-bound warm slots are idle. If our own token already
-                                # owns a busy healthy slot, wait briefly for it to finish (~1s)
-                                # rather than stealing another token's warm tab (~35s cold reload).
-                                grace = (
-                                    self._resolve_warm_affinity_wait_seconds()
-                                    if (
-                                        expected_token_id is not None
-                                        and matching_busy_healthy_slot is not None
-                                    )
-                                    else 0.0
-                                )
+                            has_any_nonmatching_idle = (
+                                (expected_token_id is None and unbound_warm_idle_slot is not None)
+                                or unbound_idle_slot is not None
+                                or cold_idle_slot is not None
+                                or foreign_cold_tab_idle_slot is not None
+                                or bool(foreign_warm_idle_candidates)
+                            )
+                            # If our own token already owns a busy healthy slot (e.g., pipelined
+                            # parallel uploads releasing the warm tab after ~0.8s), wait briefly
+                            # for our own slot rather than spawning/stealing another slot and paying
+                            # a 10-35s cold Flow SPA reload.
+                            if (
+                                has_any_nonmatching_idle
+                                and expected_token_id is not None
+                                and matching_busy_healthy_slot is not None
+                            ):
+                                grace = self._resolve_warm_affinity_wait_seconds()
                                 if grace > 0.0:
                                     if affinity_deadline is None:
                                         affinity_deadline = min(deadline, queued_at + grace)
                                     if now < affinity_deadline:
                                         waiting_for_affinity = True
-                                if not waiting_for_affinity:
+
+                            if not waiting_for_affinity:
+                                if expected_token_id is None and unbound_warm_idle_slot is not None:
+                                    selected_slot = unbound_warm_idle_slot
+                                elif unbound_idle_slot is not None:
+                                    selected_slot = unbound_idle_slot
+                                elif cold_idle_slot is not None:
+                                    selected_slot = cold_idle_slot
+                                elif foreign_cold_tab_idle_slot is not None:
+                                    selected_slot = foreign_cold_tab_idle_slot
+                                elif foreign_warm_idle_candidates:
                                     # Evict the least-recently-used foreign warm tab last.
                                     foreign_warm_idle_candidates.sort()
                                     selected_slot = foreign_warm_idle_candidates[0][2]

@@ -17,6 +17,7 @@ from urllib.parse import quote, urljoin, urlparse
 from curl_cffi import CurlInfo, CurlOpt
 from curl_cffi.requests import AsyncSession
 
+from ..core.config import config
 from ..core.logger import debug_logger
 from .browser_cookie_utils import (
     serialize_cookie_header_for_url,
@@ -582,7 +583,24 @@ class CurrentFlowClientMixin:
         except Exception:
             pass
         if not recaptcha_token:
+            try:
+                await self._notify_browser_captcha_request_finished(browser_id)
+            except Exception:
+                pass
             raise RuntimeError("Failed to obtain reCAPTCHA token for image upload")
+        # Release the browser captcha slot immediately BEFORE the 10-15s curl_cffi HTTP upload
+        # so parallel image uploads for the same token can pipeline their ~0.8s warm-tab solves
+        # on that token's single browser slot while HTTP bodies upload concurrently over the proxy.
+        upload_slot_id: Optional[int] = None
+        if browser_id is not None:
+            try:
+                from .browser_captcha import BrowserCaptchaService
+
+                upload_slot_id, _ = BrowserCaptchaService._parse_browser_ref(browser_id)
+            except Exception:
+                upload_slot_id = None
+            await self._notify_browser_captcha_request_finished(browser_id)
+            browser_id = None
         try:
             context = self._frontend_project_context(
                 normalized_project_id,
@@ -621,8 +639,22 @@ class CurrentFlowClientMixin:
             if not media_id:
                 raise RuntimeError("Flow frontend upload response missing mediaId")
             return media_id
+        except Exception as upload_err:
+            if upload_slot_id is not None and config.captcha_method == "browser":
+                try:
+                    from .browser_captcha import BrowserCaptchaService
+
+                    if BrowserCaptchaService._is_recaptcha_rejection(str(upload_err)):
+                        service = await BrowserCaptchaService.get_instance(self.db)
+                        await service.report_error(
+                            upload_slot_id, error_reason=str(upload_err)
+                        )
+                except Exception:
+                    pass
+            raise
         finally:
-            await self._notify_browser_captcha_request_finished(browser_id)
+            if browser_id is not None:
+                await self._notify_browser_captcha_request_finished(browser_id)
 
     async def generate_image(
         self,

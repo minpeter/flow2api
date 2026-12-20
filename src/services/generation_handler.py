@@ -173,18 +173,10 @@ def _get_upload_concurrency() -> int:
         except ValueError:
             return 4
         return max(1, min(8, value))
-    # In local browser captcha mode with resident warm tabs enabled, issuing 4 concurrent
-    # UPLOAD_IMAGE solves for the same token forces calls #2-#4 to steal other tokens'
-    # warm browser slots (triggering 35s cold page reloads and destroying warm tabs).
-    # Serializing uploads to 1 per request lets all images reuse the token's single warm tab (~1.5s each).
-    try:
-        if str(getattr(config, "captcha_method", "") or "").strip().lower() == "browser":
-            from .browser_captcha import TokenBrowser
-
-            if TokenBrowser._is_warm_tab_enabled():
-                return 1
-    except Exception:
-        pass
+    # Default 4 concurrent HTTP uploads per request. In browser warm-tab mode,
+    # flow_current.upload_image() releases the browser slot right after the ~0.8s
+    # reCAPTCHA solve (before the 10-15s curl_cffi HTTP upload) and _select_browser_id()
+    # waits on the token's own busy slot, pipelining warm-tab solves + parallel HTTP uploads.
     return 4
 
 

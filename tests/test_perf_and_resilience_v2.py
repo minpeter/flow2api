@@ -140,13 +140,60 @@ class TestBrowserWarmTabAndWafIsolation(unittest.IsolatedAsyncioTestCase):
         svc._resume_recovery_locked = MagicMock()
 
         await svc.report_error(0, error_reason="PUBLIC_ERROR_UNUSUAL_ACTIVITY")
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
         state = svc._slot_recovery.get(0)
         self.assertIsNotNone(state)
         self.assertTrue(state.needs_recycle)
         self.assertEqual(state.reason, "waf_unusual_activity")
         self.assertTrue(warm_page.closed)
         self.assertIsNone(tb._warm_page)
+
+    async def test_same_token_cookie_rotation_preserves_warm_tab_while_token_switch_closes_it(self):
+        tb = TokenBrowser(token_id=0, user_data_dir=tempfile.mkdtemp())
+        warm_page = _FakePage([])
+        tb._warm_page = warm_page
+        tb._shared_bound_token_id = 7
+        tb._shared_bound_cookie_signature = "sig-v1"
+
+        ctx = SimpleNamespace(
+            clear_cookies=AsyncMock(),
+            add_cookies=AsyncMock(),
+            new_page=AsyncMock(),
+        )
+        tb._load_token_session_binding = AsyncMock(
+            return_value=(7, "st-7", "SID=rotated-v2", "sig-v2")
+        )
+        tb._build_google_cookie_targets = MagicMock(
+            return_value=[{"name": "SID", "value": "rotated-v2", "domain": ".google.com", "path": "/"}]
+        )
+
+        ok = await tb._ensure_shared_token_binding(ctx, 7)
+        self.assertTrue(ok)
+        # Same token_id rotation MUST preserve warm_page and skip clear_cookies
+        ctx.clear_cookies.assert_not_awaited()
+        ctx.add_cookies.assert_awaited_once()
+        self.assertFalse(warm_page.closed)
+        self.assertIs(tb._warm_page, warm_page)
+        self.assertEqual(tb._shared_bound_token_id, 7)
+        self.assertEqual(tb._shared_bound_cookie_signature, "sig-v2")
+
+        # Switching to a DIFFERENT token_id MUST close warm_page and clear_cookies
+        ctx.clear_cookies.reset_mock()
+        ctx.add_cookies.reset_mock()
+        tb._load_token_session_binding = AsyncMock(
+            return_value=(8, "st-8", "SID=other-user", "sig-other")
+        )
+        tb._build_google_cookie_targets = MagicMock(
+            return_value=[{"name": "SID", "value": "other-user", "domain": ".google.com", "path": "/"}]
+        )
+        ok2 = await tb._ensure_shared_token_binding(ctx, 8)
+        self.assertTrue(ok2)
+        ctx.clear_cookies.assert_awaited_once()
+        ctx.add_cookies.assert_awaited_once()
+        self.assertTrue(warm_page.closed)
+        self.assertIsNone(tb._warm_page)
+        self.assertEqual(tb._shared_bound_token_id, 8)
+        self.assertEqual(tb._shared_bound_cookie_signature, "sig-other")
 
 
 class TestPoolRecoveryHeadersFallbackAndErrors(unittest.IsolatedAsyncioTestCase):
@@ -467,7 +514,7 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
         await svc._release_slot_reservation(0)
         await svc._release_slot_reservation(2)
 
-    def test_upload_concurrency_serializes_in_browser_warm_tab_mode_and_project_affinity(self):
+    def test_upload_concurrency_defaults_to_pipelined_parallel_and_project_affinity(self):
         import time as _time
         from src.services import generation_handler as gh
 
@@ -475,9 +522,11 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
             os.environ.pop("FLOW2API_UPLOAD_CONCURRENCY", None)
             with patch.object(gh.config, "_config", {"captcha": {"captcha_method": "browser"}}):
                 with patch.dict(os.environ, {"FLOW2API_BROWSER_WARM_TAB_ENABLED": "true"}):
-                    self.assertEqual(gh._get_upload_concurrency(), 1)
+                    self.assertEqual(gh._get_upload_concurrency(), 4)
                 with patch.dict(os.environ, {"FLOW2API_BROWSER_WARM_TAB_ENABLED": "false"}):
                     self.assertEqual(gh._get_upload_concurrency(), 4)
+                with patch.dict(os.environ, {"FLOW2API_UPLOAD_CONCURRENCY": "2"}):
+                    self.assertEqual(gh._get_upload_concurrency(), 2)
             with patch.object(gh.config, "_config", {"captcha": {"captcha_method": "yescaptcha"}}):
                 self.assertEqual(gh._get_upload_concurrency(), 4)
 
@@ -499,6 +548,110 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
             )
         finally:
             gh._UPLOADED_IMAGE_CACHE.clear()
+
+    async def test_select_browser_id_waits_for_own_busy_slot_even_with_cold_idle_slot(self):
+        import time as _time
+
+        svc = BrowserCaptchaService(db=None)
+        svc._browser_count = 2
+        now = _time.monotonic()
+        # Slot 0 is bound to Token 1 with warm tab; Slot 1 is a completely cold/unbound idle slot
+        b0 = SimpleNamespace(
+            is_busy=lambda: False,
+            has_shared_browser=lambda: True,
+            _shared_bound_token_id=1,
+            _warm_page=_FakePage([]),
+            _warm_page_last_used_at=now,
+            has_warm_page=lambda: True,
+        )
+        svc._browsers = {0: b0}
+
+        # Token 1 reserves slot 0
+        self.assertEqual(await svc._select_browser_id("p1", token_id=1), 0)
+
+        with patch.dict(os.environ, {"FLOW2API_BROWSER_AFFINITY_WAIT_SECONDS": "0.5"}):
+            # Concurrent upload for Token 1 waits for slot 0 rather than cold-launching slot 1
+            t1_second = asyncio.create_task(
+                svc._select_browser_id("p1", token_id=1, timeout_seconds=2.0)
+            )
+            await asyncio.sleep(0.02)
+            self.assertFalse(t1_second.done())
+
+            # Releasing slot 0 immediately wakes t1_second onto slot 0
+            await svc._release_slot_reservation(0)
+            self.assertEqual(await asyncio.wait_for(t1_second, timeout=0.2), 0)
+            await svc._release_slot_reservation(0)
+
+    async def test_flow_current_upload_image_releases_browser_slot_before_http_upload(self):
+        from src.services.flow_client import FlowClient
+
+        events = []
+        client = FlowClient.__new__(FlowClient)
+        client.db = None
+        client.timeout = 120
+
+        async def _fake_recaptcha(project_id, action, **kwargs):
+            events.append("recaptcha_done")
+            return ("recap-tok-123", "2:req-abc")
+
+        async def _fake_release(browser_id):
+            events.append(f"slot_released:{browser_id}")
+
+        async def _fake_rpc(**kwargs):
+            events.append(f"rpc_start:{kwargs.get('rpc_id')}")
+            return ["https://flow.google.com/image/11111111-2222-3333-4444-555555555555"]
+
+        client._get_recaptcha_token = _fake_recaptcha
+        client._notify_browser_captcha_request_finished = _fake_release
+        client._current_rpc = _fake_rpc
+
+        media_id = await client.upload_image(
+            at="at",
+            image_bytes=b"\x89PNG\r\n\x1a\n" + b"0" * 32,
+            aspect_ratio="IMAGE_ASPECT_RATIO_SQUARE",
+            project_id="proj-1",
+            token_id=7,
+            google_cookies="SID=1",
+        )
+        self.assertEqual(media_id, "11111111-2222-3333-4444-555555555555")
+        # Browser slot MUST be released BEFORE maseQ HTTP upload starts, and only once
+        self.assertEqual(
+            events,
+            ["recaptcha_done", "slot_released:2:req-abc", "rpc_start:maseQ"],
+        )
+
+    async def test_flow_current_upload_image_reports_waf_error_on_released_slot(self):
+        from src.services import flow_current as fc_mod
+        from src.services.flow_client import FlowClient
+
+        client = FlowClient.__new__(FlowClient)
+        client.db = None
+        client.timeout = 120
+        client._get_recaptcha_token = AsyncMock(return_value=("recap-tok-123", "1:req-def"))
+        client._notify_browser_captcha_request_finished = AsyncMock()
+        client._current_rpc = AsyncMock(
+            side_effect=RuntimeError("Flow frontend RPC rejected: PUBLIC_ERROR_UNUSUAL_ACTIVITY")
+        )
+
+        fake_svc = SimpleNamespace(report_error=AsyncMock())
+        with patch.object(fc_mod.config, "_config", {"captcha": {"captcha_method": "browser"}}):
+            with patch(
+                "src.services.browser_captcha.BrowserCaptchaService.get_instance",
+                new=AsyncMock(return_value=fake_svc),
+            ):
+                with self.assertRaises(RuntimeError):
+                    await client.upload_image(
+                        at="at",
+                        image_bytes=b"\x89PNG\r\n\x1a\n" + b"0" * 32,
+                        aspect_ratio="IMAGE_ASPECT_RATIO_SQUARE",
+                        project_id="proj-1",
+                        token_id=7,
+                        google_cookies="SID=1",
+                    )
+        fake_svc.report_error.assert_awaited_once()
+        args, kwargs = fake_svc.report_error.await_args
+        self.assertEqual(args[0], 1)
+        self.assertIn("PUBLIC_ERROR_UNUSUAL_ACTIVITY", kwargs["error_reason"])
 
     async def test_at_validation_ttl_and_background_prewarm_preserve_hot_cache(self):
         import time as _time
