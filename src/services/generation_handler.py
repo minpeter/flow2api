@@ -3091,6 +3091,7 @@ class GenerationHandler:
                 duration=duration,
                 status_text="invalid_request",
                 progress=0,
+                request_id=request_id,
             )
             if stream:
                 yield self._create_stream_chunk(f"{early_validation_error}\n")
@@ -8111,6 +8112,7 @@ class GenerationHandler:
         log_id: Optional[int] = None,
         status_text: Optional[str] = None,
         progress: Optional[int] = None,
+        request_id: Optional[str] = None,
     ):
         """???????????? log_id ????????"""
         try:
@@ -8128,6 +8130,18 @@ class GenerationHandler:
                 )
             effective_progress = max(0, min(100, int(effective_progress)))
 
+            effective_request_id = str(request_id or "").strip()
+            if not effective_request_id and isinstance(response_data, dict):
+                raw_rid = response_data.get("request_id")
+                if not raw_rid and isinstance(response_data.get("performance"), dict):
+                    raw_rid = response_data["performance"].get("request_id")
+                if isinstance(raw_rid, str):
+                    effective_request_id = raw_rid.strip()
+            if not effective_request_id and isinstance(request_data, dict):
+                raw_rid = request_data.get("request_id")
+                if isinstance(raw_rid, str):
+                    effective_request_id = raw_rid.strip()
+
             request_body = json.dumps(request_data, ensure_ascii=False)
             response_body = json.dumps(response_data, ensure_ascii=False)
             media_meta = classify_request_media_type(
@@ -8140,26 +8154,29 @@ class GenerationHandler:
             )
 
             if log_id:
-                await self.db.update_request_log(
-                    log_id,
-                    token_id=token_id,
-                    operation=operation,
-                    model_name=media_meta["model_name"],
-                    image_type=media_meta["image_type"],
-                    quota_scope=media_meta["quota_scope"],
-                    failure_category=failure_category,
-                    request_body=request_body,
-                    response_body=response_body,
-                    status_code=status_code,
-                    duration=duration,
-                    status_text=effective_status_text,
-                    progress=effective_progress,
-                )
+                update_kwargs: Dict[str, Any] = {
+                    "token_id": token_id,
+                    "operation": operation,
+                    "model_name": media_meta["model_name"],
+                    "image_type": media_meta["image_type"],
+                    "quota_scope": media_meta["quota_scope"],
+                    "failure_category": failure_category,
+                    "request_body": request_body,
+                    "response_body": response_body,
+                    "status_code": status_code,
+                    "duration": duration,
+                    "status_text": effective_status_text,
+                    "progress": effective_progress,
+                }
+                if effective_request_id:
+                    update_kwargs["request_id"] = effective_request_id
+                await self.db.update_request_log(log_id, **update_kwargs)
                 return log_id
 
             log = RequestLog(
                 token_id=token_id,
                 operation=operation,
+                request_id=effective_request_id or None,
                 model_name=media_meta["model_name"],
                 image_type=media_meta["image_type"],
                 quota_scope=media_meta["quota_scope"],

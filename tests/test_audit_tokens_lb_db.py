@@ -874,6 +874,105 @@ class DatabaseAuditFixTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await db.close()
 
+    async def test_nested_performance_request_id_and_handler_log_request(self):
+        from src.services.generation_handler import GenerationHandler
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Database(db_path=os.path.join(tmpdir, "nested_rid.db"))
+            await db.init_db()
+            try:
+                handler = GenerationHandler.__new__(GenerationHandler)
+                handler.db = db
+
+                # 1. Production generate_image / generate_video non-streaming shape:
+                # request_id lives under response_data["performance"]["request_id"]
+                log_id_perf = await handler._log_request(
+                    token_id=None,
+                    operation="generate_video",
+                    request_data={"model": "omni-1.2-flash-8s-portrait", "prompt": "test"},
+                    response_data={
+                        "status": "success",
+                        "model": "omni-1.2-flash-8s-portrait",
+                        "performance": {"request_id": "gen-1797808207876-nested"},
+                    },
+                    status_code=200,
+                    duration=54.2,
+                )
+                self.assertIsNotNone(log_id_perf)
+
+                # 1b. Direct Database.add_request_log without RequestLog.request_id still extracts nested performance.request_id
+                log_id_db_nested = await db.add_request_log(
+                    RequestLog(
+                        token_id=None,
+                        operation="generate_image",
+                        request_body=json.dumps({"model": "nano-banana-3"}),
+                        response_body=json.dumps(
+                            {
+                                "status": "success",
+                                "performance": {"request_id": "gen-1797808208888-db-nested"},
+                            }
+                        ),
+                        status_code=200,
+                        duration=32.1,
+                    )
+                )
+                self.assertIsNotNone(log_id_db_nested)
+
+                # 2. Early validation failure with explicit request_id kwarg and no performance dict
+                log_id_explicit = await handler._log_request(
+                    token_id=None,
+                    operation="generate_image",
+                    request_data={"model": "gemini-3.1-flash-image-thinking-medium-portrait-2k"},
+                    response_data={"error": "invalid prompt"},
+                    status_code=400,
+                    duration=0.05,
+                    request_id="gen-1797808209999-explicit",
+                )
+                self.assertIsNotNone(log_id_explicit)
+
+                # 3. Updating a row with empty request_id must NOT erase its indexed request_id
+                await db.update_request_log(
+                    log_id_perf,
+                    request_id="",
+                    status_text="completed",
+                )
+
+                # Add filler rows so fallback_scan_limit=1 cannot match without the index
+                for idx in range(5):
+                    await db.add_request_log(
+                        RequestLog(
+                            token_id=None,
+                            operation="filler",
+                            request_body="{}",
+                            response_body=json.dumps({"n": idx}),
+                            status_code=200,
+                            duration=0.1,
+                        )
+                    )
+
+                found_perf = await db.get_request_log_by_request_id(
+                    "gen-1797808207876-nested", fallback_scan_limit=1
+                )
+                self.assertIsNotNone(found_perf)
+                self.assertEqual(found_perf["id"], log_id_perf)
+                self.assertEqual(found_perf["request_id"], "gen-1797808207876-nested")
+
+                found_db_nested = await db.get_request_log_by_request_id(
+                    "gen-1797808208888-db-nested", fallback_scan_limit=1
+                )
+                self.assertIsNotNone(found_db_nested)
+                self.assertEqual(found_db_nested["id"], log_id_db_nested)
+                self.assertEqual(found_db_nested["request_id"], "gen-1797808208888-db-nested")
+
+                found_explicit = await db.get_request_log_by_request_id(
+                    "gen-1797808209999-explicit", fallback_scan_limit=1
+                )
+                self.assertIsNotNone(found_explicit)
+                self.assertEqual(found_explicit["id"], log_id_explicit)
+                self.assertEqual(found_explicit["request_id"], "gen-1797808209999-explicit")
+            finally:
+                await db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

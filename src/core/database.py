@@ -2393,6 +2393,14 @@ class Database:
                     cleaned = val.strip()
                     if cleaned and len(cleaned) <= 128:
                         return cleaned
+            perf = parsed.get("performance")
+            if isinstance(perf, dict):
+                for key in ("request_id", "id", "task_id", "generation_id"):
+                    val = perf.get(key)
+                    if isinstance(val, str):
+                        cleaned = val.strip()
+                        if cleaned and len(cleaned) <= 128:
+                            return cleaned
         return ""
 
     async def get_request_log_by_request_id(
@@ -4141,6 +4149,13 @@ class Database:
         if not update_fields:
             return
 
+        if "request_id" in update_fields:
+            cleaned_rid = str(update_fields.get("request_id") or "").strip()
+            if cleaned_rid:
+                update_fields["request_id"] = cleaned_rid
+            else:
+                update_fields.pop("request_id", None)
+
         if "request_id" not in update_fields and (
             "response_body" in update_fields or "request_body" in update_fields
         ):
@@ -4150,6 +4165,9 @@ class Database:
             )
             if extracted_rid:
                 update_fields["request_id"] = extracted_rid
+
+        if not update_fields:
+            return
 
         clauses = []
         values = []
