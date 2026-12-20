@@ -1169,6 +1169,11 @@ async def get_tokens(token: str = Depends(verify_admin_token)):
             else None,
         "use_count": row.get("use_count"),
         "credits": row.get("credits"),  # 🆕 余额
+        "credits_reset_at": (
+            normalize_dt(row.get("credits_reset_at")).isoformat()
+            if normalize_dt(row.get("credits_reset_at"))
+            else None
+        ),
         "user_paygate_tier": row.get("user_paygate_tier"),
         "current_project_id": row.get("current_project_id"),  # 🆕 项目ID
         "current_project_name": row.get("current_project_name"),  # 🆕 项目名称
@@ -1252,6 +1257,16 @@ async def add_token(request: AddTokenRequest, token: str = Depends(verify_admin_
                 "id": new_token.id,
                 "email": new_token.email,
                 "credits": new_token.credits,
+                "credits_reset_at": (
+                    new_token.credits_reset_at.astimezone(timezone.utc).isoformat()
+                    if new_token.credits_reset_at is not None
+                    and new_token.credits_reset_at.tzinfo is not None
+                    else (
+                        new_token.credits_reset_at.replace(tzinfo=timezone.utc).isoformat()
+                        if new_token.credits_reset_at is not None
+                        else None
+                    )
+                ),
                 "project_id": new_token.current_project_id,
                 "project_name": new_token.current_project_name,
             },
@@ -1402,7 +1417,21 @@ async def refresh_credits(token_id: int, token: str = Depends(verify_admin_token
     """刷新Token余额 🆕"""
     try:
         credits = await token_manager.refresh_credits(token_id)
-        return {"success": True, "message": "余额刷新成功", "credits": credits}
+        updated_token = await token_manager.get_token(token_id)
+        reset_at = None
+        if updated_token and updated_token.credits_reset_at is not None:
+            dt = updated_token.credits_reset_at
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            else:
+                dt = dt.astimezone(timezone.utc)
+            reset_at = dt.isoformat()
+        return {
+            "success": True,
+            "message": "余额刷新成功",
+            "credits": credits,
+            "credits_reset_at": reset_at,
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"刷新余额失败: {str(e)}")
 

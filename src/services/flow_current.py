@@ -226,6 +226,7 @@ class CurrentFlowClientMixin:
             "user": {},
             "credits": credits.get("credits", 0),
             "userPaygateTier": credits.get("userPaygateTier"),
+            "nextRefreshAt": credits.get("nextRefreshAt"),
             "google_cookies": _safe_updated_flow_cookies(self, google_cookies),
         }
 

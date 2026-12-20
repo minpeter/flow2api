@@ -695,9 +695,13 @@ class TokenManager:
             )
             credits = credits_result.get("credits", 0)
             user_paygate_tier = credits_result.get("userPaygateTier")
+            credits_reset_at = self._parse_credits_reset_at(
+                credits_result.get("nextRefreshAt")
+            )
         except Exception:
             credits = 0
             user_paygate_tier = None
+            credits_reset_at = None
 
         base_project_name = self._normalize_project_name_base(project_name)
         project_pool_size = self._get_project_pool_size()
@@ -758,6 +762,7 @@ class TokenManager:
             remark=remark,
             is_active=True,
             credits=credits,
+            credits_reset_at=credits_reset_at,
             user_paygate_tier=user_paygate_tier,
             current_project_id=pooled_projects[0].project_id,
             current_project_name=pooled_projects[0].project_name,
@@ -917,6 +922,7 @@ class TokenManager:
             identity_changed = email_changed or login_account_changed
             if identity_changed:
                 update_fields["user_paygate_tier"] = None
+                update_fields["credits_reset_at"] = None
 
         normalized_new_cookies = (
             normalize_cookie_storage_text(google_cookies)
@@ -1062,14 +1068,54 @@ class TokenManager:
         method = getattr(self.db, method_name, None)
         return method is not None and inspect.iscoroutinefunction(method)
 
+    @staticmethod
+    def _parse_credits_reset_at(raw_value: Any) -> Optional[datetime]:
+        """Parse Flow `nextRefreshAt` (Unix seconds/ms or ISO string) into a UTC datetime."""
+        if raw_value is None or isinstance(raw_value, bool):
+            return None
+        if isinstance(raw_value, datetime):
+            if raw_value.tzinfo is None:
+                return raw_value.replace(tzinfo=timezone.utc)
+            return raw_value.astimezone(timezone.utc)
+        if isinstance(raw_value, (int, float)):
+            ts = float(raw_value)
+            if ts > 1_000_000_000_000:
+                ts /= 1000.0
+            if ts <= 0:
+                return None
+            try:
+                return datetime.fromtimestamp(ts, tz=timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                return None
+        if isinstance(raw_value, str):
+            cleaned = raw_value.strip()
+            if not cleaned:
+                return None
+            try:
+                return TokenManager._parse_credits_reset_at(float(cleaned))
+            except ValueError:
+                pass
+            try:
+                dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    return dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(timezone.utc)
+            except ValueError:
+                return None
+        return None
+
     async def _update_token_credits_and_tier(
         self,
         token: Token,
         *,
         credits: int,
         incoming_tier: Optional[str],
+        credits_reset_at: Optional[datetime] = None,
     ) -> bool:
-        """Persist credits/tier atomically with cookie+identity CAS and DB-level tier preservation."""
+        """Persist credits/tier/reset-time atomically with cookie+identity CAS and DB-level tier preservation."""
+        extra_updates: Dict[str, Any] = {}
+        if credits_reset_at is not None:
+            extra_updates["credits_reset_at"] = credits_reset_at
         if self._has_async_db_method("update_token_if_cookie_matches"):
             return await self.db.update_token_if_cookie_matches(
                 token.id,
@@ -1079,6 +1125,7 @@ class TokenManager:
                 preserve_confirmed_paygate_tier=True,
                 expected_email=getattr(token, "email", None),
                 expected_login_account=getattr(token, "login_account", None),
+                **extra_updates,
             )
         preserved_tier = self._preserve_confirmed_paygate_tier(
             token.user_paygate_tier, incoming_tier
@@ -1087,6 +1134,7 @@ class TokenManager:
             token.id,
             credits=credits,
             user_paygate_tier=preserved_tier,
+            **extra_updates,
         )
         return True
 
@@ -1113,6 +1161,9 @@ class TokenManager:
                     token,
                     credits=credits_result.get("credits", 0),
                     incoming_tier=credits_result.get("userPaygateTier"),
+                    credits_reset_at=self._parse_credits_reset_at(
+                        credits_result.get("nextRefreshAt")
+                    ),
                 )
                 if not updated:
                     debug_logger.log_warning(
@@ -1331,6 +1382,11 @@ class TokenManager:
                 validated = credits_result if credits_result is not None else result
                 if "credits" in validated:
                     updates["credits"] = validated["credits"]
+                parsed_reset = self._parse_credits_reset_at(
+                    validated.get("nextRefreshAt")
+                )
+                if parsed_reset is not None:
+                    updates["credits_reset_at"] = parsed_reset
                 preserve_tier_in_db = False
                 if "userPaygateTier" in validated:
                     updates["user_paygate_tier"] = validated["userPaygateTier"]
@@ -1352,11 +1408,15 @@ class TokenManager:
                     email=token.email or token.login_account,
                 )
             elif credits_result is not None:
+                parsed_reset = self._parse_credits_reset_at(
+                    credits_result.get("nextRefreshAt")
+                )
                 if token is not None:
                     updated = await self._update_token_credits_and_tier(
                         token,
                         credits=credits_result.get("credits", 0),
                         incoming_tier=credits_result.get("userPaygateTier"),
+                        credits_reset_at=parsed_reset,
                     )
                     if not updated:
                         credits_persisted = False
@@ -1364,11 +1424,13 @@ class TokenManager:
                             f"[AT_REFRESH] Token {token_id}: 余额/等级回写因并发凭证或账号变更被跳过 (CAS mismatch)"
                         )
                 else:
-                    await self.db.update_token(
-                        token_id,
-                        credits=credits_result.get("credits", 0),
-                        user_paygate_tier=credits_result.get("userPaygateTier"),
-                    )
+                    fallback_updates: Dict[str, Any] = {
+                        "credits": credits_result.get("credits", 0),
+                        "user_paygate_tier": credits_result.get("userPaygateTier"),
+                    }
+                    if parsed_reset is not None:
+                        fallback_updates["credits_reset_at"] = parsed_reset
+                    await self.db.update_token(token_id, **fallback_updates)
 
             if credits_persisted:
                 self._mark_at_valid(token_id)
@@ -1562,6 +1624,13 @@ class TokenManager:
         }
         if "credits" in session:
             updates["credits"] = session["credits"]
+        parsed_session_reset = self._parse_credits_reset_at(
+            session.get("nextRefreshAt")
+        )
+        if parsed_session_reset is not None:
+            updates["credits_reset_at"] = parsed_session_reset
+        elif account_switched:
+            updates["credits_reset_at"] = None
         preserve_tier_in_db = False
         if account_switched:
             updates["user_paygate_tier"] = (
@@ -2249,12 +2318,16 @@ class TokenManager:
             )
             credits = result.get("credits", 0)
             user_paygate_tier = result.get("userPaygateTier")
+            credits_reset_at = self._parse_credits_reset_at(
+                result.get("nextRefreshAt")
+            )
 
             # 更新数据库（带 cookie+账号 CAS 保护，防止并发换号期间旧请求回写）
             updated = await self._update_token_credits_and_tier(
                 token,
                 credits=credits,
                 incoming_tier=user_paygate_tier,
+                credits_reset_at=credits_reset_at,
             )
             if not updated:
                 debug_logger.log_warning(

@@ -313,6 +313,12 @@ TOKEN_CREDITS = Gauge(
     ["token_id"],
     registry=MAIN_REGISTRY,
 )
+TOKEN_CREDITS_RESET_TIMESTAMP = Gauge(
+    "flow2api_token_credit_reset_timestamp_seconds",
+    "Unix timestamp when a token's credits next reset (0 if unknown).",
+    ["token_id"],
+    registry=MAIN_REGISTRY,
+)
 TOKEN_ERROR_TOTAL = Gauge(
     "flow2api_token_error_count",
     "Historical total error count for a token.",
@@ -562,6 +568,7 @@ async def update_main_runtime_metrics(
     TOKEN_MISSING_AT.clear()
     TOKEN_BANNED.clear()
     TOKEN_CREDITS.clear()
+    TOKEN_CREDITS_RESET_TIMESTAMP.clear()
     TOKEN_ERROR_TOTAL.clear()
     TOKEN_TODAY_ERROR_TOTAL.clear()
     TOKEN_CONSECUTIVE_ERROR_TOTAL.clear()
@@ -594,6 +601,7 @@ async def update_main_runtime_metrics(
         at_expires = _to_utc_datetime(row.get("at_expires"))
         ban_reason = str(row.get("ban_reason") or "").strip() or "none"
         credits = int(row.get("credits") or 0)
+        credits_reset_ts = _to_timestamp(row.get("credits_reset_at"))
         error_count = int(row.get("error_count") or 0)
         today_error_count = int(row.get("today_error_count") or 0)
         consecutive_error_count = int(row.get("consecutive_error_count") or 0)
@@ -648,6 +656,7 @@ async def update_main_runtime_metrics(
             1.0 if (not is_active and ban_reason != "none") else 0.0
         )
         TOKEN_CREDITS.labels(token_id=token_id).set(float(credits))
+        TOKEN_CREDITS_RESET_TIMESTAMP.labels(token_id=token_id).set(credits_reset_ts)
         TOKEN_ERROR_TOTAL.labels(token_id=token_id).set(float(error_count))
         TOKEN_TODAY_ERROR_TOTAL.labels(token_id=token_id).set(float(today_error_count))
         TOKEN_CONSECUTIVE_ERROR_TOTAL.labels(token_id=token_id).set(

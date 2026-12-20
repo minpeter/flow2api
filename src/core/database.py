@@ -771,6 +771,7 @@ class Database:
                     ("at", "TEXT"),  # Access Token
                     ("at_expires", "TIMESTAMP"),  # AT expiration time
                     ("credits", "INTEGER DEFAULT 0"),  # Balance
+                    ("credits_reset_at", "TIMESTAMP"),  # Next credit reset time (UTC)
                     ("user_paygate_tier", "TEXT"),  # User tier
                     ("current_project_id", "TEXT"),  # Current project UUID
                     ("current_project_name", "TEXT"),  # Project name
@@ -1009,6 +1010,7 @@ class Database:
                     last_used_at TIMESTAMP,
                     use_count INTEGER DEFAULT 0,
                     credits INTEGER DEFAULT 0,
+                    credits_reset_at TIMESTAMP,
                     user_paygate_tier TEXT,
                     current_project_id TEXT,
                     current_project_name TEXT,
@@ -1545,13 +1547,13 @@ class Database:
             cursor = await db.execute(
                 """
                 INSERT INTO tokens (st, at, at_expires, email, name, remark, is_active,
-                                   credits, user_paygate_tier, current_project_id, current_project_name,
+                                   credits, credits_reset_at, user_paygate_tier, current_project_id, current_project_name,
                                    image_enabled, video_enabled, image_concurrency, video_concurrency,
                                    captcha_proxy_url, extension_route_key,
                                    protocol_mode, google_cookies, login_account, login_password,
                                    proxy_url, auto_refresh_enabled, refresh_interval_minutes,
                                    last_st_refresh_at, last_st_refresh_result)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 (
                     token.st,
@@ -1562,6 +1564,7 @@ class Database:
                     token.remark,
                     token.is_active,
                     token.credits,
+                    token.credits_reset_at,
                     token.user_paygate_tier,
                     token.current_project_id,
                     token.current_project_name,
@@ -1670,7 +1673,7 @@ class Database:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
 
-    async def get_dashboard_stats(self) -> Dict[str, int]:
+    async def get_dashboard_stats(self) -> Dict[str, Any]:
         """Get dashboard counters with aggregated SQL queries"""
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
@@ -1679,10 +1682,37 @@ class Database:
             token_cursor = await db.execute("""
                 SELECT
                     COUNT(*) AS total_tokens,
-                    COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) AS active_tokens
+                    COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) AS active_tokens,
+                    COALESCE(SUM(CASE WHEN is_active = 1 THEN credits ELSE 0 END), 0) AS active_credits,
+                    COALESCE(SUM(credits), 0) AS total_credits
                 FROM tokens
             """)
             token_row = await token_cursor.fetchone()
+
+            reset_cursor = await db.execute("""
+                SELECT credits_reset_at
+                FROM tokens
+                WHERE is_active = 1 AND credits_reset_at IS NOT NULL
+            """)
+            reset_rows = await reset_cursor.fetchall()
+            earliest_reset: Optional[datetime] = None
+            for r in reset_rows:
+                raw_val = r["credits_reset_at"]
+                dt_val: Optional[datetime] = None
+                if isinstance(raw_val, datetime):
+                    dt_val = raw_val
+                elif isinstance(raw_val, str) and raw_val.strip():
+                    try:
+                        dt_val = datetime.fromisoformat(raw_val.strip().replace("Z", "+00:00"))
+                    except ValueError:
+                        dt_val = None
+                if dt_val is not None:
+                    if dt_val.tzinfo is None:
+                        dt_val = dt_val.replace(tzinfo=timezone.utc)
+                    else:
+                        dt_val = dt_val.astimezone(timezone.utc)
+                    if earliest_reset is None or dt_val < earliest_reset:
+                        earliest_reset = dt_val
 
             stats_cursor = await db.execute(
                 """
@@ -1705,6 +1735,11 @@ class Database:
             return {
                 "total_tokens": int(token_data.get("total_tokens") or 0),
                 "active_tokens": int(token_data.get("active_tokens") or 0),
+                "active_credits": int(token_data.get("active_credits") or 0),
+                "total_credits": int(token_data.get("total_credits") or 0),
+                "earliest_credits_reset_at": (
+                    earliest_reset.isoformat() if earliest_reset is not None else None
+                ),
                 "total_images": int(stats_data.get("total_images") or 0),
                 "total_videos": int(stats_data.get("total_videos") or 0),
                 "total_errors": int(stats_data.get("total_errors") or 0),
@@ -1824,7 +1859,8 @@ class Database:
         """Save a refresh without overwriting a newer account Cookie push or identity change."""
         allowed = {
             "google_cookies", "st", "at", "at_expires", "credits",
-            "user_paygate_tier", "last_st_refresh_at", "last_st_refresh_result",
+            "credits_reset_at", "user_paygate_tier",
+            "last_st_refresh_at", "last_st_refresh_result",
             "email", "login_account", "name",
             "is_active", "ban_reason", "banned_at",
         }

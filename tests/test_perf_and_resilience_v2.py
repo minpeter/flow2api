@@ -1097,6 +1097,101 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
             self.assertIn(chain[1], state["proxy_url"])
             self.assertFalse(mgr.is_slot_breaker_open(chain[1]))
 
+    async def test_credits_reset_at_persistence_dashboard_stats_and_metrics(self):
+        import tempfile
+        from datetime import datetime, timezone
+        from pathlib import Path
+        from src.core.database import Database
+        from src.core.models import Token
+        from src.core.monitoring import TOKEN_CREDITS_RESET_TIMESTAMP, _to_timestamp
+        from src.services.token_manager import TokenManager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Database(db_path=str(Path(tmpdir) / "credits_reset.db"), pool_connections=False)
+            await db.init_db()
+            try:
+                t1_reset = datetime(2027, 1, 1, 2, 49, 2, tzinfo=timezone.utc)
+                t2_reset = datetime(2027, 1, 12, 8, 55, 37, tzinfo=timezone.utc)
+
+                tid1 = await db.add_token(
+                    Token(
+                        st="frontend-test-1",
+                        at="frontend-session",
+                        email="u1@example.com",
+                        login_account="u1@example.com",
+                        google_cookies="cookie-1",
+                        credits=22762,
+                        credits_reset_at=t1_reset,
+                        user_paygate_tier="PAYGATE_TIER_TWO",
+                        is_active=True,
+                    )
+                )
+                tid2 = await db.add_token(
+                    Token(
+                        st="frontend-test-2",
+                        at="frontend-session",
+                        email="u2@example.com",
+                        login_account="u2@example.com",
+                        google_cookies="cookie-2",
+                        credits=16730,
+                        credits_reset_at=None,
+                        user_paygate_tier="PAYGATE_TIER_TWO",
+                        is_active=True,
+                    )
+                )
+
+                # Verify TokenManager.refresh_credits persists nextRefreshAt
+                fake_flow = SimpleNamespace(
+                    get_credits=AsyncMock(
+                        return_value={
+                            "credits": 16500,
+                            "userPaygateTier": "PAYGATE_TIER_TWO",
+                            "nextRefreshAt": int(t2_reset.timestamp()),
+                        }
+                    )
+                )
+                tm = TokenManager(db, fake_flow)
+                tm.ensure_valid_token = AsyncMock(side_effect=lambda tok: tok)
+                tm.persist_rotated_cookies = AsyncMock()
+
+                refreshed = await tm.refresh_credits(tid2)
+                self.assertEqual(refreshed, 16500)
+                tok2 = await db.get_token(tid2)
+                self.assertIsNotNone(tok2.credits_reset_at)
+                self.assertEqual(int(_to_timestamp(tok2.credits_reset_at)), int(t2_reset.timestamp()))
+
+                # Partial response omitting nextRefreshAt must preserve existing credits_reset_at
+                fake_flow.get_credits = AsyncMock(
+                    return_value={
+                        "credits": 16400,
+                        "userPaygateTier": "PAYGATE_TIER_TWO",
+                        "nextRefreshAt": None,
+                    }
+                )
+                await tm.refresh_credits(tid2)
+                tok2_after = await db.get_token(tid2)
+                self.assertEqual(tok2_after.credits, 16400)
+                self.assertEqual(
+                    int(_to_timestamp(tok2_after.credits_reset_at)),
+                    int(t2_reset.timestamp()),
+                )
+
+                # Dashboard stats include active_credits & earliest_credits_reset_at
+                stats = await db.get_dashboard_stats()
+                self.assertEqual(stats["active_credits"], 22762 + 16400)
+                self.assertEqual(stats["earliest_credits_reset_at"], t1_reset.isoformat())
+
+                # Metric gauge accepts the parsed timestamp cleanly
+                TOKEN_CREDITS_RESET_TIMESTAMP.labels(token_id=str(tid1)).set(
+                    _to_timestamp(t1_reset)
+                )
+                self.assertEqual(
+                    int(TOKEN_CREDITS_RESET_TIMESTAMP.labels(token_id=str(tid1))._value.get()),
+                    int(t1_reset.timestamp()),
+                )
+            finally:
+                await db.close()
+
 
 if __name__ == "__main__":
     unittest.main()
