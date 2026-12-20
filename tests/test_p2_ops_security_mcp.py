@@ -587,6 +587,76 @@ class TestZzl0zeGetMediaAndPredictMimeFixes(unittest.IsolatedAsyncioTestCase):
             # Default output_format should stay None unless caller asks for outputOptions.mimeType
             self.assertIsNone(mock_exec.call_args.kwargs["output_format"])
 
+    async def test_project_owner_routing_and_get_media_cross_token_fallback(self):
+        app = FastAPI()
+        app.include_router(routes.router)
+        app.dependency_overrides[routes.verify_api_key_flexible] = lambda: "test-key"
+
+        t1 = SimpleNamespace(
+            id=1, at="at-1", st="st-1", google_cookies="SID=1", is_active=True, current_project_id="p1"
+        )
+        t2 = SimpleNamespace(
+            id=2, at="at-2", st="st-2", google_cookies="SID=2", is_active=True, current_project_id="p2"
+        )
+        fake_db = MagicMock()
+        fake_db.get_project_by_id = AsyncMock(return_value=SimpleNamespace(project_id="p2", token_id=2))
+        fake_db.get_active_tokens = AsyncMock(return_value=[t1, t2])
+
+        fake_flow_client = MagicMock()
+        fake_flow_client.clear_request_fingerprint = MagicMock()
+        fake_flow_client.list_project_media = AsyncMock(
+            return_value={"projectId": "p2", "items": [], "count": 0, "totalCount": 0, "frontendRpc": "Zzl0ze"}
+        )
+
+        async def fake_get_media(at, media_id, **kwargs):
+            if kwargs.get("token_id") == 1:
+                raise RuntimeError("Flow frontend RPC rejected: rpc=as29s, code=[5]")
+            return {
+                "name": media_id,
+                "projectId": "p2",
+                "video": {"fifeUrl": ""},
+                "image": {"generatedImage": {"fifeUrl": "https://flow-content.google/image/img-2"}},
+                "audio": {"fifeUrl": ""},
+                "frontendRpc": "as29s",
+            }
+
+        fake_flow_client.get_media = AsyncMock(side_effect=fake_get_media)
+
+        fake_tm = MagicMock()
+        fake_tm.db = fake_db
+        fake_tm.get_token = AsyncMock(side_effect=lambda tid: t2 if tid == 2 else t1)
+        fake_tm.ensure_valid_token = AsyncMock(side_effect=lambda tok: tok)
+        fake_tm.persist_rotated_cookies = AsyncMock()
+
+        fake_lb = MagicMock()
+        fake_lb.select_token = AsyncMock(return_value=t1)
+
+        fake_handler = MagicMock()
+        fake_handler.db = fake_db
+        fake_handler.flow_client = fake_flow_client
+        fake_handler.token_manager = fake_tm
+        fake_handler.load_balancer = fake_lb
+        fake_handler._get_video_media_origin = AsyncMock(return_value=None)
+        fake_handler._refresh_token_credentials_snapshot = AsyncMock()
+
+        orig_handler = routes.generation_handler
+        routes.set_generation_handler(fake_handler)
+        try:
+            client = TestClient(app)
+            # Project listing without token_id resolves owner token #2 via db.get_project_by_id
+            r_list = client.get("/v1/flow/projects/p2/media?pageSize=5")
+            self.assertEqual(r_list.status_code, 200)
+            self.assertEqual(r_list.json()["tokenId"], 2)
+
+            # get_media without token_id falls back from token #1 (code=[5]) to token #2
+            r_media = client.get("/v1/flow/media/img-2")
+            self.assertEqual(r_media.status_code, 200)
+            self.assertEqual(r_media.json()["tokenId"], 2)
+            self.assertEqual(r_media.json()["imageUrl"], "https://flow-content.google/image/img-2")
+            self.assertEqual(r_media.json()["videoUrl"], "")
+        finally:
+            routes.set_generation_handler(orig_handler)
+
 
 class TestP2DeadCodeRemoved(unittest.TestCase):
     def test_no_duplicate_methods_in_generation_handler_or_flow_client(self):

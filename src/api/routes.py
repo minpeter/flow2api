@@ -3188,6 +3188,10 @@ FLOW_RPC_INVALID_ARGUMENT_CODE_RE = re.compile(
     r"\bcode=(?:\[\s*3(?=\s*(?:[,\]\)]|$))|3\b(?!\.\d))",
     re.IGNORECASE,
 )
+FLOW_RPC_NOT_FOUND_CODE_RE = re.compile(
+    r"\bcode=(?:\[\s*5(?=\s*(?:[,\]\)]|$))|5\b(?!\.\d))",
+    re.IGNORECASE,
+)
 FLOW_RPC_PERMISSION_DENIED_CODE_RE = re.compile(
     r"\bcode=(?:\[\s*7(?=\s*(?:[,\]\)]|$))|7\b(?!\.\d))",
     re.IGNORECASE,
@@ -3224,6 +3228,8 @@ def _raise_flow_image_tool_error(exc: Exception) -> None:
         raise HTTPException(status_code=422, detail=msg) from exc
     if "INVALID_ARGUMENT" in upper or FLOW_RPC_INVALID_ARGUMENT_CODE_RE.search(msg):
         raise HTTPException(status_code=400, detail=msg) from exc
+    if "NOT_FOUND" in upper or FLOW_RPC_NOT_FOUND_CODE_RE.search(msg):
+        raise HTTPException(status_code=404, detail=msg) from exc
     if "UNAUTHENTICATED" in upper or "HTTP 401" in upper:
         raise HTTPException(status_code=401, detail=msg) from exc
     if (
@@ -3836,6 +3842,19 @@ async def _select_flow_control_context(
     )
     preferred_token_id = token_id if token_id is not None else (origin[0] if origin else None)
 
+    if preferred_token_id is None and project_id:
+        db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
+        cleaned_pid = str(project_id).strip()
+        if cleaned_pid.startswith("projects/"):
+            cleaned_pid = cleaned_pid[len("projects/"):].strip()
+        if db is not None and cleaned_pid and hasattr(db, "get_project_by_id"):
+            try:
+                proj = await db.get_project_by_id(cleaned_pid)
+                if proj is not None and getattr(proj, "token_id", None) is not None:
+                    preferred_token_id = int(proj.token_id)
+            except Exception:
+                pass
+
     token = None
     if preferred_token_id is not None and hasattr(handler.token_manager, "get_token"):
         try:
@@ -3902,7 +3921,47 @@ async def flow_get_media(
     except HTTPException:
         raise
     except Exception as exc:
-        _raise_flow_image_tool_error(exc)
+        err_msg = str(exc) or ""
+        is_not_found = (
+            "NOT_FOUND" in err_msg.upper()
+            or bool(FLOW_RPC_NOT_FOUND_CODE_RE.search(err_msg))
+        )
+        recovered = False
+        if token_id is None and is_not_found:
+            db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
+            if db is not None and hasattr(db, "get_active_tokens"):
+                try:
+                    candidates = await db.get_active_tokens()
+                except Exception:
+                    candidates = []
+                for cand in candidates or []:
+                    if not cand or getattr(cand, "id", None) == getattr(token, "id", None):
+                        continue
+                    try:
+                        cand = await handler.token_manager.ensure_valid_token(cand)
+                        if not cand:
+                            continue
+                        if hasattr(handler, "_refresh_token_credentials_snapshot"):
+                            await handler._refresh_token_credentials_snapshot(cand)
+                        result = await handler.flow_client.get_media(
+                            cand.at,
+                            normalized_id,
+                            google_cookies=getattr(cand, "google_cookies", None),
+                            token_id=cand.id,
+                            project_id=project_id or getattr(cand, "current_project_id", None),
+                        )
+                        token = cand
+                        resolved_project_id = (
+                            result.get("projectId")
+                            or project_id
+                            or getattr(cand, "current_project_id", None)
+                        )
+                        recovered = True
+                        break
+                    except Exception:
+                        continue
+        if not recovered:
+            _raise_flow_image_tool_error(exc)
     finally:
         if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
             try:
