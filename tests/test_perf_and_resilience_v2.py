@@ -582,6 +582,100 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
             self.assertEqual(await asyncio.wait_for(t1_second, timeout=0.2), 0)
             await svc._release_slot_reservation(0)
 
+    async def test_cold_start_pending_token_prevents_single_token_claiming_all_cold_slots(self):
+        svc = BrowserCaptchaService(db=None)
+        svc._browser_count = 4
+        svc._browsers = {}  # Completely cold restart: no browser objects yet
+
+        with patch.dict(os.environ, {"FLOW2API_BROWSER_AFFINITY_WAIT_SECONDS": "1.0"}):
+            # Token 1's first parallel upload claims cold slot 0
+            s0 = await svc._select_browser_id("p1", token_id=1)
+            self.assertEqual(s0, 0)
+            self.assertEqual(svc._slot_bound_token_id(0), 1)
+
+            # Token 1's 2nd, 3rd, 4th parallel uploads MUST wait on slot 0 instead of booting slots 1-3
+            t1_w2 = asyncio.create_task(svc._select_browser_id("p1", token_id=1, timeout_seconds=2.0))
+            t1_w3 = asyncio.create_task(svc._select_browser_id("p1", token_id=1, timeout_seconds=2.0))
+            t1_w4 = asyncio.create_task(svc._select_browser_id("p1", token_id=1, timeout_seconds=2.0))
+            await asyncio.sleep(0.03)
+            self.assertFalse(t1_w2.done())
+            self.assertFalse(t1_w3.done())
+            self.assertFalse(t1_w4.done())
+
+            # Meanwhile Token 2 arrives behind ALL 3 Token 1 waiters and IMMEDIATELY claims cold slot 1
+            s_tok2 = await asyncio.wait_for(
+                svc._select_browser_id("p2", token_id=2, timeout_seconds=1.0),
+                timeout=0.2,
+            )
+            self.assertEqual(s_tok2, 1)
+            self.assertEqual(svc._slot_bound_token_id(1), 2)
+
+            # Simulate slot 0 completing boot & binding token 1, then releasing
+            svc._browsers[0] = SimpleNamespace(
+                is_busy=lambda: False,
+                has_shared_browser=lambda: True,
+                _shared_bound_token_id=1,
+                _warm_page=_FakePage([]),
+                _warm_page_last_used_at=1.0,
+                has_warm_page=lambda: True,
+            )
+            await svc._release_slot_reservation(0)
+
+            # All 3 remaining Token 1 uploads drain cleanly through slot 0
+            for waiter in (t1_w2, t1_w3, t1_w4):
+                got = await asyncio.wait_for(waiter, timeout=0.3)
+                self.assertEqual(got, 0)
+                await svc._release_slot_reservation(0)
+            await svc._release_slot_reservation(1)
+
+    async def test_multiple_same_token_affinity_waiters_do_not_block_other_token_warm_slot(self):
+        import time as _time
+
+        svc = BrowserCaptchaService(db=None)
+        svc._browser_count = 2
+        now = _time.monotonic()
+        svc._browsers = {
+            0: SimpleNamespace(
+                is_busy=lambda: False,
+                has_shared_browser=lambda: True,
+                _shared_bound_token_id=1,
+                _warm_page=_FakePage([]),
+                _warm_page_last_used_at=now,
+                has_warm_page=lambda: True,
+            ),
+            1: SimpleNamespace(
+                is_busy=lambda: False,
+                has_shared_browser=lambda: True,
+                _shared_bound_token_id=2,
+                _warm_page=_FakePage([]),
+                _warm_page_last_used_at=now,
+                has_warm_page=lambda: True,
+            ),
+        }
+
+        self.assertEqual(await svc._select_browser_id("p1", token_id=1), 0)
+        with patch.dict(os.environ, {"FLOW2API_BROWSER_AFFINITY_WAIT_SECONDS": "1.0"}):
+            # Two waiters for Token 1 stack behind slot 0
+            w1 = asyncio.create_task(svc._select_browser_id("p1", token_id=1, timeout_seconds=2.0))
+            w2 = asyncio.create_task(svc._select_browser_id("p1", token_id=1, timeout_seconds=2.0))
+            await asyncio.sleep(0.03)
+            self.assertFalse(w1.done())
+            self.assertFalse(w2.done())
+
+            # Token 2 arrives behind BOTH Token 1 waiters and IMMEDIATELY gets its own idle warm slot 1
+            s2 = await asyncio.wait_for(
+                svc._select_browser_id("p2", token_id=2, timeout_seconds=1.0),
+                timeout=0.2,
+            )
+            self.assertEqual(s2, 1)
+
+            await svc._release_slot_reservation(0)
+            self.assertEqual(await asyncio.wait_for(w1, timeout=0.2), 0)
+            await svc._release_slot_reservation(0)
+            self.assertEqual(await asyncio.wait_for(w2, timeout=0.2), 0)
+            await svc._release_slot_reservation(0)
+            await svc._release_slot_reservation(1)
+
     async def test_flow_current_upload_image_releases_browser_slot_before_http_upload(self):
         from src.services.flow_client import FlowClient
 

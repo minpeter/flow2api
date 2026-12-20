@@ -3618,9 +3618,10 @@ class BrowserCaptchaService:
         self._browsers_lock = asyncio.Lock()
         self._slot_allocation_lock = asyncio.Lock()
         self._slot_reservations: Dict[int, int] = {}
+        self._slot_pending_tokens: Dict[int, int] = {}
         self._slot_condition = asyncio.Condition(self._slot_allocation_lock)
         self._slot_waiters: deque[int] = deque()
-        self._affinity_waiting_tickets: set[int] = set()
+        self._affinity_waiting_tokens: Dict[int, Optional[int]] = {}
         self._slot_waiter_seq: int = 0
         self._slot_recovery: Dict[int, _SlotRecovery] = {}
         self._requests: Dict[str, _BrowserRequest] = {}
@@ -3827,7 +3828,7 @@ class BrowserCaptchaService:
         async with self._slot_condition:
             if self._closed or self._is_slot_busy_for_allocation(browser_id):
                 return
-            self._reserve_slot_locked(browser_id)
+            self._reserve_slot_locked(browser_id, token_id=token_id)
         try:
             browser = await self._get_or_create_browser(browser_id)
             await browser._get_or_create_shared_browser(
@@ -3936,6 +3937,10 @@ class BrowserCaptchaService:
         return bool(browser and getattr(browser, "has_shared_browser", lambda: False)())
 
     def _slot_bound_token_id(self, slot_id: int) -> Optional[int]:
+        if self._slot_reservations.get(slot_id, 0) > 0:
+            pending_token_id = self._slot_pending_tokens.get(slot_id)
+            if pending_token_id is not None:
+                return pending_token_id
         browser = self._browsers.get(slot_id)
         bound_token_id = getattr(browser, "_shared_bound_token_id", None)
         try:
@@ -3970,8 +3975,11 @@ class BrowserCaptchaService:
             return False
         return True
 
-    def _reserve_slot_locked(self, slot_id: int):
+    def _reserve_slot_locked(self, slot_id: int, token_id: Optional[int] = None):
         self._slot_reservations[slot_id] = self._slot_reservations.get(slot_id, 0) + 1
+        normalized_token_id = TokenBrowser._normalize_token_key(token_id)
+        if normalized_token_id is not None:
+            self._slot_pending_tokens[slot_id] = normalized_token_id
 
     async def _release_slot_reservation(self, slot_id: Optional[int]):
         if slot_id is None:
@@ -3980,6 +3988,7 @@ class BrowserCaptchaService:
             current = self._slot_reservations.get(slot_id, 0)
             if current <= 1:
                 self._slot_reservations.pop(slot_id, None)
+                self._slot_pending_tokens.pop(slot_id, None)
             else:
                 self._slot_reservations[slot_id] = current - 1
             self._resume_recovery_locked(slot_id)
@@ -4138,7 +4147,7 @@ class BrowserCaptchaService:
                     request = candidate
                     request.hold = False
                     request.borrower = asyncio.current_task()
-                    self._reserve_slot_locked(request.slot_id)
+                    self._reserve_slot_locked(request.slot_id, token_id=request.token_id)
         if not request:
             if candidate and candidate.token_id == token_id:
                 if self._slot_reservations.get(candidate.slot_id, 0):
@@ -4219,18 +4228,22 @@ class BrowserCaptchaService:
                                 state.phase = "probe"
 
                     is_head = bool(self._slot_waiters) and self._slot_waiters[0] == ticket
-                    # If earlier waiters are voluntarily holding for their own busy warm slot
-                    # (affinity wait), allow a later waiter whose OWN matching slot is idle to
-                    # claim it immediately without head-of-line stalling.
+                    # If earlier waiters are voluntarily holding for their own busy slot
+                    # (affinity wait), allow a later waiter for a DIFFERENT token to claim its
+                    # own idle slot or an unbound/cold slot without head-of-line stalling, while
+                    # preserving strict FIFO order among waiters for the SAME token.
                     all_ahead_affinity_waiting = False
-                    if not is_head and expected_token_id is not None and self._affinity_waiting_tickets:
+                    same_token_ahead_affinity = False
+                    if not is_head and expected_token_id is not None and self._affinity_waiting_tokens:
                         ahead_ok = True
                         for ahead_ticket in self._slot_waiters:
                             if ahead_ticket == ticket:
                                 break
-                            if ahead_ticket not in self._affinity_waiting_tickets:
+                            if ahead_ticket not in self._affinity_waiting_tokens:
                                 ahead_ok = False
                                 break
+                            if self._affinity_waiting_tokens[ahead_ticket] == expected_token_id:
+                                same_token_ahead_affinity = True
                         all_ahead_affinity_waiting = ahead_ok
 
                     selected_slot: Optional[int] = None
@@ -4285,9 +4298,11 @@ class BrowserCaptchaService:
                                 elif foreign_cold_tab_idle_slot is None:
                                     foreign_cold_tab_idle_slot = slot_id
 
-                        if matching_idle_slot is not None:
+                        if matching_idle_slot is not None and (
+                            is_head or not same_token_ahead_affinity
+                        ):
                             selected_slot = matching_idle_slot
-                        elif is_head:
+                        else:
                             has_any_nonmatching_idle = (
                                 (expected_token_id is None and unbound_warm_idle_slot is not None)
                                 or unbound_idle_slot is not None
@@ -4295,51 +4310,60 @@ class BrowserCaptchaService:
                                 or foreign_cold_tab_idle_slot is not None
                                 or bool(foreign_warm_idle_candidates)
                             )
-                            # If our own token already owns a busy healthy slot (e.g., pipelined
-                            # parallel uploads releasing the warm tab after ~0.8s), wait briefly
-                            # for our own slot rather than spawning/stealing another slot and paying
-                            # a 10-35s cold Flow SPA reload.
-                            if (
-                                has_any_nonmatching_idle
-                                and expected_token_id is not None
-                                and matching_busy_healthy_slot is not None
+                            # If our own token already owns a busy healthy slot (including a cold
+                            # slot currently booting/binding for this token), or an earlier waiter
+                            # for the same token is already waiting on it, mark ourselves
+                            # affinity-waiting so other tokens behind us never stall.
+                            if expected_token_id is not None and (
+                                same_token_ahead_affinity
+                                or (
+                                    has_any_nonmatching_idle
+                                    and matching_busy_healthy_slot is not None
+                                )
                             ):
                                 grace = self._resolve_warm_affinity_wait_seconds()
                                 if grace > 0.0:
                                     if affinity_deadline is None:
                                         affinity_deadline = min(deadline, queued_at + grace)
-                                    if now < affinity_deadline:
+                                    if now < affinity_deadline or same_token_ahead_affinity:
                                         waiting_for_affinity = True
 
                             if not waiting_for_affinity:
-                                if expected_token_id is None and unbound_warm_idle_slot is not None:
+                                can_claim_unbound_or_cold = is_head or (
+                                    all_ahead_affinity_waiting
+                                    and matching_busy_healthy_slot is None
+                                    and not same_token_ahead_affinity
+                                )
+                                if can_claim_unbound_or_cold and (
+                                    expected_token_id is None and unbound_warm_idle_slot is not None
+                                ):
                                     selected_slot = unbound_warm_idle_slot
-                                elif unbound_idle_slot is not None:
+                                elif can_claim_unbound_or_cold and unbound_idle_slot is not None:
                                     selected_slot = unbound_idle_slot
-                                elif cold_idle_slot is not None:
+                                elif can_claim_unbound_or_cold and cold_idle_slot is not None:
                                     selected_slot = cold_idle_slot
-                                elif foreign_cold_tab_idle_slot is not None:
+                                elif is_head and foreign_cold_tab_idle_slot is not None:
                                     selected_slot = foreign_cold_tab_idle_slot
-                                elif foreign_warm_idle_candidates:
+                                elif is_head and foreign_warm_idle_candidates:
                                     # Evict the least-recently-used foreign warm tab last.
                                     foreign_warm_idle_candidates.sort()
                                     selected_slot = foreign_warm_idle_candidates[0][2]
 
                         if selected_slot is not None:
-                            self._affinity_waiting_tickets.discard(ticket)
+                            self._affinity_waiting_tokens.pop(ticket, None)
                             self._round_robin_index = (selected_slot + 1) % self._browser_count
-                            self._reserve_slot_locked(selected_slot)
+                            self._reserve_slot_locked(selected_slot, token_id=expected_token_id)
                             self._admitted_requests += 1
                             self._queue_wait_total_seconds += time.monotonic() - queued_at
                             return selected_slot
 
                     if waiting_for_affinity:
-                        was_affinity = ticket in self._affinity_waiting_tickets
-                        self._affinity_waiting_tickets.add(ticket)
+                        was_affinity = ticket in self._affinity_waiting_tokens
+                        self._affinity_waiting_tokens[ticket] = expected_token_id
                         if not was_affinity:
                             self._slot_condition.notify_all()
                     else:
-                        self._affinity_waiting_tickets.discard(ticket)
+                        self._affinity_waiting_tokens.pop(ticket, None)
 
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -4365,8 +4389,8 @@ class BrowserCaptchaService:
                         pass
             finally:
                 was_head = bool(self._slot_waiters) and self._slot_waiters[0] == ticket
-                was_affinity = ticket in self._affinity_waiting_tickets
-                self._affinity_waiting_tickets.discard(ticket)
+                was_affinity = ticket in self._affinity_waiting_tokens
+                self._affinity_waiting_tokens.pop(ticket, None)
                 try:
                     self._slot_waiters.remove(ticket)
                 except ValueError:
