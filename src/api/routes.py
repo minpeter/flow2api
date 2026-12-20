@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+import contextvars
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import inspect
@@ -1397,45 +1398,43 @@ async def _collect_non_stream_result(
         poll_interval = float(NON_STREAM_DISCONNECT_CHECK_INTERVAL_SECONDS)
         if poll_interval <= 0:
             poll_interval = 1.0
-        pending: Optional[asyncio.Task] = None
+
+        async def _consume() -> Optional[str]:
+            last_chunk: Optional[str] = None
+            try:
+                async for chunk in gen:
+                    last_chunk = chunk
+            finally:
+                aclose = getattr(gen, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
+            return last_chunk
+
+        consumer: asyncio.Task = asyncio.create_task(_consume())
         try:
-            while True:
-                if await _is_request_disconnected(raw_request):
-                    raise HTTPException(status_code=499, detail="Client disconnected")
-                pending = asyncio.create_task(gen.__anext__())
-                while not pending.done():
-                    done, _ = await asyncio.wait({pending}, timeout=poll_interval)
-                    if done:
-                        break
-                    if await _is_request_disconnected(raw_request):
-                        pending.cancel()
-                        try:
-                            await pending
-                        except (asyncio.CancelledError, StopAsyncIteration):
-                            pass
-                        pending = None
-                        raise HTTPException(
-                            status_code=499, detail="Client disconnected"
-                        )
-                try:
-                    chunk = pending.result()
-                except StopAsyncIteration:
-                    pending = None
+            while not consumer.done():
+                done, _ = await asyncio.wait({consumer}, timeout=poll_interval)
+                if done:
                     break
-                pending = None
-                result = chunk
+                if await _is_request_disconnected(raw_request):
+                    consumer.cancel()
+                    try:
+                        await consumer
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    raise HTTPException(
+                        status_code=499, detail="Client disconnected"
+                    )
+            result = consumer.result()
         finally:
-            if pending is not None and not pending.done():
-                pending.cancel()
+            if not consumer.done():
+                consumer.cancel()
                 try:
-                    await pending
-                except (asyncio.CancelledError, StopAsyncIteration, Exception):
-                    pass
-            aclose = getattr(gen, "aclose", None)
-            if callable(aclose):
-                try:
-                    await aclose()
-                except Exception:
+                    await consumer
+                except (asyncio.CancelledError, Exception):
                     pass
 
     if result is None:
@@ -1775,6 +1774,14 @@ async def _iter_with_keepalive(
     if interval <= 0:
         interval = 15.0
 
+    gen_ctx = contextvars.copy_context()
+
+    def _create_ctx_task(coro) -> asyncio.Task:
+        try:
+            return asyncio.create_task(coro, context=gen_ctx)
+        except TypeError:
+            return asyncio.create_task(coro)
+
     pending: Optional[asyncio.Task] = None
     try:
         while True:
@@ -1784,7 +1791,7 @@ async def _iter_with_keepalive(
                         return
                 except Exception:
                     pass
-            pending = asyncio.create_task(gen.__anext__())
+            pending = _create_ctx_task(gen.__anext__())
             while not pending.done():
                 done, _ = await asyncio.wait({pending}, timeout=interval)
                 if done:
@@ -1819,7 +1826,7 @@ async def _iter_with_keepalive(
         aclose = getattr(gen, "aclose", None)
         if callable(aclose):
             try:
-                await aclose()
+                await _create_ctx_task(aclose())
             except Exception:
                 pass
 
@@ -3167,6 +3174,9 @@ async def generate_content(
             content=_build_gemini_error_payload(exc.status_code, str(exc.detail)),
         )
     except Exception as exc:
+        debug_logger.log_error(
+            f"[GEMINI] generate_content unhandled error (model={model}): {type(exc).__name__}: {exc}"
+        )
         return JSONResponse(
             status_code=500,
             content=_build_gemini_error_payload(500, str(exc)),
@@ -3228,6 +3238,9 @@ async def stream_generate_content(
             content=_build_gemini_error_payload(exc.status_code, str(exc.detail)),
         )
     except Exception as exc:
+        debug_logger.log_error(
+            f"[GEMINI] stream_generate_content unhandled error (model={model}): {type(exc).__name__}: {exc}"
+        )
         return JSONResponse(
             status_code=500,
             content=_build_gemini_error_payload(500, str(exc)),

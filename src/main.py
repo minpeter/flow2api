@@ -538,18 +538,46 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+class SecurityAndCacheHeadersMiddleware:
+    """Pure ASGI middleware for security/cache headers.
+
+    Avoids Starlette BaseHTTPMiddleware (@app.middleware("http")), which wraps
+    the ASGI receive callable and prevents Request.is_disconnected() from
+    observing http.disconnect while long-running generation requests are in-flight.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+
+        async def send_with_headers(message):
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers", []))
+                existing = {name.lower() for name, _ in headers}
+                if b"x-content-type-options" not in existing:
+                    headers.append((b"x-content-type-options", b"nosniff"))
+                if (
+                    path.startswith("/tmp/")
+                    and message.get("status") == 200
+                    and b"cache-control" not in existing
+                ):
+                    headers.append(
+                        (b"cache-control", b"public, max-age=31536000, immutable")
+                    )
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
 app.add_middleware(I18nMiddleware)
-
-
-@app.middleware("http")
-async def _security_and_cache_headers_middleware(request: Request, call_next):
-    response = await call_next(request)
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    if request.url.path.startswith("/tmp/") and response.status_code == 200:
-        response.headers.setdefault(
-            "Cache-Control", "public, max-age=31536000, immutable"
-        )
-    return response
+app.add_middleware(SecurityAndCacheHeadersMiddleware)
 
 # Include routers
 app.include_router(routes.router)

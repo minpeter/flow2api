@@ -1,18 +1,25 @@
 import asyncio
+import contextvars
 import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from src.api import routes
+from src.main import SecurityAndCacheHeadersMiddleware, app as flow2api_app
 from src.services.egress_failover import (
     EgressFailoverManager,
     _is_hard_tunnel_failure,
     _is_proxy_host_unreachable_error,
 )
-from src.services.generation_handler import GenerationHandler
+from src.services.generation_handler import (
+    _ACTIVE_PROMPT_TOKENS,
+    _ACTIVE_RESPONSE_MODEL,
+    GenerationHandler,
+)
 from src.services.generation_queue import GenerationQueueManager
 
 
@@ -203,6 +210,134 @@ class TestNonStreamDisconnectCancellation(unittest.IsolatedAsyncioTestCase):
                 raw_request=req,
             )
         self.assertIn("done", out)
+
+    async def test_non_stream_happy_path_preserves_contextvars_on_reset(self):
+        """Regression test: real GenerationHandler.handle_generation() sets and resets
+        _ACTIVE_RESPONSE_MODEL / _ACTIVE_PROMPT_TOKENS ContextVars around yield.
+        Running __anext__() in separate Tasks breaks ContextVar.reset() with ValueError.
+        """
+        queue = GenerationQueueManager(
+            image_concurrency=1,
+            video_concurrency=1,
+            max_depth=8,
+            wait_timeout_seconds=30.0,
+        )
+        db = SimpleNamespace(
+            add_request_log=AsyncMock(return_value=1),
+            update_request_log=AsyncMock(),
+        )
+        handler = GenerationHandler(
+            flow_client=SimpleNamespace(),
+            token_manager=SimpleNamespace(),
+            load_balancer=SimpleNamespace(
+                count_eligible_tokens=AsyncMock(return_value=1),
+                check_pre_queue_fast_fail=AsyncMock(return_value=(None, 0)),
+            ),
+            db=db,
+            concurrency_manager=SimpleNamespace(),
+            proxy_manager=SimpleNamespace(),
+            generation_queue=queue,
+        )
+
+        observed_models = []
+
+        async def fast_attempts(**kwargs):
+            observed_models.append(_ACTIVE_RESPONSE_MODEL.get())
+            await asyncio.sleep(0.05)
+            yield json.dumps(
+                {
+                    "id": "chatcmpl-ctx",
+                    "choices": [{"message": {"content": "![Generated Image](https://example.com/ok.png)"}}],
+                    "usage": {"prompt_tokens": _ACTIVE_PROMPT_TOKENS.get(), "completion_tokens": 1, "total_tokens": 2},
+                }
+            )
+
+        handler._run_generation_attempts = fast_attempts
+        req = FakeDisconnectRequest()
+
+        with patch.object(routes, "generation_handler", handler), patch.object(
+            routes, "NON_STREAM_DISCONNECT_CHECK_INTERVAL_SECONDS", 0.01
+        ):
+            out = await routes._collect_non_stream_result(
+                "gemini-3.1-flash-image-landscape",
+                "a glowing lantern",
+                [],
+                requested_model="nano-banana-3",
+                raw_request=req,
+            )
+
+        self.assertIn("ok.png", out)
+        self.assertEqual(observed_models, ["nano-banana-3"])
+        self.assertEqual(_ACTIVE_RESPONSE_MODEL.get(), "flow2api")
+        status = queue.get_status()["image"]
+        self.assertEqual(status["active"], 0)
+        self.assertEqual(status["total_completed"], 1)
+
+    async def test_iter_with_keepalive_preserves_contextvars_across_yields_and_close(self):
+        cv = contextvars.ContextVar("test_keepalive_cv", default="unset")
+        reset_ok = False
+
+        async def multi_yield_gen():
+            nonlocal reset_ok
+            tok = cv.set("active")
+            try:
+                await asyncio.sleep(0.03)
+                yield f"chunk-1:{cv.get()}"
+                await asyncio.sleep(0.03)
+                yield f"chunk-2:{cv.get()}"
+            finally:
+                cv.reset(tok)
+                reset_ok = True
+
+        req = FakeDisconnectRequest()
+        items = []
+        async for is_keepalive, payload in routes._iter_with_keepalive(
+            multi_yield_gen(), raw_request=req, keepalive_interval=0.015
+        ):
+            if not is_keepalive:
+                items.append(payload)
+
+        self.assertEqual(items, ["chunk-1:active", "chunk-2:active"])
+        self.assertTrue(reset_ok)
+        self.assertEqual(cv.get(), "unset")
+
+    async def test_app_has_no_base_http_middleware_and_preserves_security_headers(self):
+        for mw in flow2api_app.user_middleware:
+            cls = mw.cls
+            self.assertFalse(
+                isinstance(cls, type) and issubclass(cls, BaseHTTPMiddleware),
+                f"BaseHTTPMiddleware breaks Request.is_disconnected(): found {cls}",
+            )
+
+        # Verify pure ASGI SecurityAndCacheHeadersMiddleware sets expected headers.
+        async def ok_app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        wrapped = SecurityAndCacheHeadersMiddleware(ok_app)
+
+        async def run_asgi(path: str):
+            sent = []
+
+            async def send(msg):
+                sent.append(msg)
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            await wrapped({"type": "http", "path": path}, receive, send)
+            start = next(m for m in sent if m["type"] == "http.response.start")
+            return {k.lower(): v for k, v in start["headers"]}
+
+        root_headers = await run_asgi("/v1/models")
+        self.assertEqual(root_headers.get(b"x-content-type-options"), b"nosniff")
+        self.assertNotIn(b"cache-control", root_headers)
+
+        tmp_headers = await run_asgi("/tmp/sample.png")
+        self.assertEqual(tmp_headers.get(b"x-content-type-options"), b"nosniff")
+        self.assertEqual(
+            tmp_headers.get(b"cache-control"), b"public, max-age=31536000, immutable"
+        )
 
 
 class TestEgressFailoverProxyHostGuard(unittest.IsolatedAsyncioTestCase):
