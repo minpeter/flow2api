@@ -879,6 +879,14 @@ class CurrentFlowClientMixin:
                 attempt["recaptcha_ok"] = bool(token)
                 if not token:
                     raise RuntimeError("Failed to obtain reCAPTCHA token")
+                # Release browser-slot exclusivity before the 25-50s curl_cffi ogiZ0b
+                # HTTP RPC so concurrent requests for the same token can reuse its warm
+                # tab without 12s affinity stalls or foreign-slot evictions.
+                release_for_http = getattr(
+                    self, "_release_browser_captcha_slot_for_http", None
+                )
+                if release_for_http is not None:
+                    await release_for_http(browser_id)
                 if progress_callback:
                     await progress_callback("submitting_image", 48)
                 session_id = str(uuid.uuid4()).upper()
@@ -1582,6 +1590,11 @@ class CurrentFlowClientMixin:
                 )
                 if not token:
                     raise RuntimeError("Failed to obtain reCAPTCHA token")
+                release_for_http = getattr(
+                    self, "_release_browser_captcha_slot_for_http", None
+                )
+                if release_for_http is not None:
+                    await release_for_http(browser_id)
                 rpc_id, argument = self._build_frontend_video_generation_argument(
                     project_id=project_id,
                     prompt=prompt,
@@ -2021,6 +2034,11 @@ class CurrentFlowClientMixin:
                     raise RuntimeError(
                         "Failed to obtain reCAPTCHA token for audio generation"
                     )
+                release_for_http = getattr(
+                    self, "_release_browser_captcha_slot_for_http", None
+                )
+                if release_for_http is not None:
+                    await release_for_http(browser_id)
                 argument = self._build_frontend_audio_generation_argument(
                     project_id=project_id,
                     text=normalized_text,

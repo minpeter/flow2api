@@ -566,6 +566,58 @@ class BrowserRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service._slot_recovery[0].phase, "probe")
         self.assertEqual(self.service._slot_recovery[0].failure_streak, 2)
 
+    async def test_release_slot_for_http_allows_same_token_reuse_and_guards_stale_errors(self):
+        ref1 = await self.lease()
+        await self.service.release_slot_for_http(ref1)
+        stats = self.service.get_stats()
+        self.assertEqual(stats["busy_browser_count"], 0)
+        self.assertEqual(stats["idle_browser_count"], 1)
+
+        # A second concurrent request for the same token can immediately reuse slot 0
+        # without waiting for ref1's HTTP RPC to finish.
+        ref2 = await asyncio.wait_for(self.lease(), 0.2)
+        self.assertNotEqual(ref1, ref2)
+        await self.service.release_slot_for_http(ref2)
+
+        # If ref1 hits WAF/reCAPTCHA error, recovery runs immediately without blocking
+        # on ref2's in-flight HTTP RPC.
+        await self.service.report_error(
+            ref1, "Flow frontend RPC rejected: PUBLIC_ERROR_UNUSUAL_ACTIVITY_TOO_MUCH_TRAFFIC"
+        )
+        state = self.service._slot_recovery[0]
+        await asyncio.wait_for(state.task, 0.2)
+        self.assertEqual(state.phase, "cooldown")
+        self.assertEqual(state.failure_streak, 1)
+        self.assertEqual(state.recovery_count, 1)
+        self.browser.recycle_browser.assert_awaited_once()
+
+        # A stale error from ref2 (issued on the pre-recycle generation) must NOT
+        # increment failure_streak or trigger a second recycle.
+        await self.service.report_error(
+            ref2, "Flow frontend RPC rejected: PUBLIC_ERROR_UNUSUAL_ACTIVITY_TOO_MUCH_TRAFFIC"
+        )
+        self.assertEqual(state.failure_streak, 1)
+        self.assertEqual(state.recovery_count, 1)
+        await self.service.report_request_finished(ref1, success=False)
+        await self.service.report_request_finished(ref2, success=False)
+        self.assertFalse(self.service._requests)
+
+    async def test_release_slot_for_http_keeps_exclusivity_during_probe_phase(self):
+        self.service._slot_recovery[0] = _SlotRecovery(
+            phase="cooldown",
+            cooldown_until=time.monotonic() + 0.01,
+            failure_streak=2,
+        )
+        ref = await self.lease()
+        self.assertEqual(self.service._slot_recovery[0].phase, "probe")
+        await self.service.release_slot_for_http(ref)
+        # During probe, slot 0 must stay exclusively held until acceptance is reported.
+        with self.assertRaises(BrowserCaptchaQueueTimeout):
+            await self.service._select_browser_id("other", token_id=7, timeout_seconds=0.01)
+        await self.service.report_request_finished(ref, success=True)
+        self.assertEqual(self.service._slot_recovery[0].phase, "ready")
+        self.assertEqual(self.service._slot_recovery[0].failure_streak, 0)
+
     async def test_invalid_lease_can_be_replaced_without_lock_reentrancy(self):
         ref = await self.lease()
         self.browser._runtime_generation += 1
@@ -929,6 +981,83 @@ class CaptchaRequestContextTests(unittest.IsolatedAsyncioTestCase):
         self.client._get_recaptcha_token.assert_awaited_once()
         self.client._current_rpc.assert_awaited_once()
         self.client._notify_browser_captcha_request_finished.assert_awaited_once_with(ref, success=True)
+
+    async def test_current_image_and_video_release_slot_for_http_before_rpc(self):
+        ref = "0:lease-request/FLOW-SESSION"
+        events = []
+        self.client._frontend_cookie = AsyncMock(return_value="cookie")
+        self.client._resolve_flow_frontend_cookie_storage = AsyncMock(return_value="cookie")
+
+        async def _get_tok(*args, **kwargs):
+            events.append("recaptcha")
+            return ("captcha", ref)
+
+        async def _release_http(bid):
+            events.append(("release_http", bid))
+
+        async def _rpc(*args, **kwargs):
+            events.append(("rpc", kwargs.get("rpc_id")))
+            return {"ok": True}
+
+        async def _finished(bid, **kwargs):
+            events.append(("finished", bid, kwargs.get("success")))
+
+        self.client._get_recaptcha_token = _get_tok
+        self.client._release_browser_captcha_slot_for_http = _release_http
+        self.client._current_rpc = _rpc
+        self.client._notify_browser_captcha_request_finished = _finished
+        self.client._normalize_frontend_image_generation_response = MagicMock(
+            return_value={"media": ["media"]}
+        )
+        self.client.get_media = AsyncMock(
+            return_value={
+                "image": {"generatedImage": {"fifeUrl": "https://example.com/image"}}
+            }
+        )
+        with patch.object(
+            type(config),
+            "captcha_method",
+            new_callable=PropertyMock,
+            return_value="browser",
+        ):
+            await self.client.generate_image(
+                "access", "project", "prompt", "NARWHAL", "IMAGE_ASPECT_RATIO_LANDSCAPE"
+            )
+        self.assertEqual(
+            events,
+            [
+                "recaptcha",
+                ("release_http", ref),
+                ("rpc", "ogiZ0b"),
+                ("finished", ref, True),
+            ],
+        )
+
+        # Video submission also releases browser slot before _current_rpc.
+        events.clear()
+        self.client._normalize_frontend_video_submission = MagicMock(
+            return_value={"operations": [{"name": "op-1"}]}
+        )
+        with patch.object(
+            type(config),
+            "captcha_method",
+            new_callable=PropertyMock,
+            return_value="browser",
+        ):
+            await self.client._current_generate_video(
+                project_id="project",
+                prompt="prompt",
+                model_key="macaron_cookie_t2v_6s",
+                aspect_ratio="VIDEO_ASPECT_RATIO_PORTRAIT",
+                mode="text",
+                token_id=7,
+                token_video_concurrency=2,
+                google_cookies="cookie",
+            )
+        self.assertEqual(events[0], "recaptcha")
+        self.assertEqual(events[1], ("release_http", ref))
+        self.assertEqual(events[2][0], "rpc")
+        self.assertEqual(events[3], ("finished", ref, None))
 
     async def test_personal_late_error_does_not_recover_rebound_or_rebuilt_tab(self):
         from src.services.browser_captcha_personal import (

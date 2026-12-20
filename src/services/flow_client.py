@@ -4957,6 +4957,26 @@ class _FlowClientBase(FlowFrontendMixin):
                     f"[reCAPTCHA RemoteBrowser] 上报 error 失败: {e}"
                 )
 
+    async def _release_browser_captcha_slot_for_http(
+        self, browser_id: Optional[Union[int, str]] = None
+    ):
+        """Release browser-slot exclusivity before a long external HTTP RPC while
+        keeping the lease registered for generation-safe WAF attribution and finish."""
+        if not browser_id:
+            return
+        context = self._get_captcha_request_context()
+        method = context.get("method") if context.get("browser_ref") == browser_id else None
+        method = method or config.captcha_method
+        if method == "browser":
+            try:
+                from .browser_captcha import BrowserCaptchaService
+
+                service = BrowserCaptchaService._instance
+                if service is not None:
+                    await service.release_slot_for_http(browser_id)
+            except Exception:
+                pass
+
     async def _notify_browser_captcha_request_finished(
         self, browser_id: Optional[Union[int, str]] = None, *, success: Optional[bool] = None,
     ):

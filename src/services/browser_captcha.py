@@ -3655,6 +3655,7 @@ class _BrowserRequest:
     borrower: Any = None
     owner_callback: Any = None
     hold: bool = False
+    http_in_flight: bool = False
     failed: bool = False
     risk_reported: bool = False
     fingerprint: Optional[Dict[str, Any]] = None
@@ -4165,7 +4166,10 @@ class BrowserCaptchaService:
         state = self._slot_recovery.get(slot_id)
         if state and state.phase not in {"ready", "probe"}:
             return True
-        if any(request.slot_id == slot_id for request in self._requests.values()):
+        if any(
+            request.slot_id == slot_id and not request.http_in_flight
+            for request in self._requests.values()
+        ):
             return True
         if self._slot_reservations.get(slot_id, 0) > 0:
             return True
@@ -4252,7 +4256,10 @@ class BrowserCaptchaService:
             async with self._slot_condition:
                 while (
                     self._slot_reservations.get(slot_id, 0)
-                    or any(r.slot_id == slot_id for r in self._requests.values())
+                    or any(
+                        r.slot_id == slot_id and not r.http_in_flight
+                        for r in self._requests.values()
+                    )
                     or (
                         self._browsers.get(slot_id)
                         and self._browsers[slot_id].is_busy()
@@ -4386,6 +4393,7 @@ class BrowserCaptchaService:
                 ):
                     request = candidate
                     request.hold = False
+                    request.http_in_flight = False
                     request.borrower = asyncio.current_task()
                     self._reserve_slot_locked(request.slot_id, token_id=request.token_id)
         if not request:
@@ -4949,6 +4957,27 @@ class BrowserCaptchaService:
                 f"[BrowserCaptcha] slot={slot_id} 已隔离 (reason={state.reason})，等待请求释放后恢复"
             )
 
+    async def release_slot_for_http(self, browser_ref=None):
+        """Release browser-slot exclusivity while an external HTTP RPC is in flight.
+
+        Keep the lease registered so post-RPC report_error() and report_request_finished()
+        still validate browser generation and bound token. During post-recovery 'probe'
+        phase, preserve single-flight exclusivity until acceptance is confirmed.
+        """
+        if not browser_ref:
+            return
+        async with self._slot_condition:
+            request = self._requests.get(browser_ref)
+            if not request:
+                return
+            state = self._slot_recovery.get(request.slot_id)
+            if state and state.phase == "probe":
+                return
+            if not request.http_in_flight:
+                request.http_in_flight = True
+                self._resume_recovery_locked(request.slot_id)
+                self._slot_condition.notify_all()
+
     async def report_request_finished(
         self, browser_ref=None, *, success: Optional[bool] = None
     ):
@@ -5020,7 +5049,10 @@ class BrowserCaptchaService:
         slot_ids = sorted(set(range(self._browser_count)) | set(self._browsers))
         for slot_id in slot_ids:
             state = self._slot_recovery.get(slot_id, _SlotRecovery())
-            active_count = sum(r.slot_id == slot_id for r in self._requests.values())
+            active_count = sum(
+                r.slot_id == slot_id and not r.http_in_flight
+                for r in self._requests.values()
+            )
             busy = (
                 active_count
                 or self._slot_reservations.get(slot_id, 0)
