@@ -282,12 +282,30 @@ class TokenManager:
             return normalized or ""
         return raw
 
+    @staticmethod
+    def _get_at_validation_ttl_seconds() -> int:
+        raw = os.environ.get("FLOW2API_AT_VALIDATION_TTL_SECONDS")
+        if raw is None or not str(raw).strip():
+            return 1800
+        try:
+            value = int(float(str(raw).strip()))
+        except ValueError:
+            return 1800
+        return max(60, min(7200, value))
+
     def _clear_at_validation_cache(self, token_id: int) -> None:
         self._at_validation_cache.pop(int(token_id), None)
 
-    def _mark_at_valid(self, token_id: int, ttl_seconds: int = 300) -> None:
+    def _mark_at_valid(
+        self, token_id: int, ttl_seconds: Optional[int] = None
+    ) -> None:
+        effective_ttl = (
+            self._get_at_validation_ttl_seconds()
+            if ttl_seconds is None
+            else int(ttl_seconds or 300)
+        )
         self._at_validation_cache[int(token_id)] = time.monotonic() + max(
-            30, int(ttl_seconds or 300)
+            30, effective_ttl
         )
 
     def _has_recent_at_validation(self, token_id: int) -> bool:
@@ -1072,13 +1090,19 @@ class TokenManager:
         )
         return True
 
-    async def ensure_valid_token(self, token: Optional[Token]) -> Optional[Token]:
+    async def ensure_valid_token(
+        self, token: Optional[Token], *, force_revalidate: bool = False
+    ) -> Optional[Token]:
         """确保 token 的 AT 可用，并在必要时返回刷新后的最新对象。"""
         if not token:
             return None
 
         needs_refresh = self._should_refresh_at(token)
-        if not needs_refresh and self._has_recent_at_validation(token.id):
+        if (
+            not force_revalidate
+            and not needs_refresh
+            and self._has_recent_at_validation(token.id)
+        ):
             # 刚校验通过的登录态直接复用，避免每个请求都打上游。
             return token
 
@@ -1946,11 +1970,72 @@ class TokenManager:
 
         await asyncio.gather(*(_run_one(target) for target in due_tokens))
 
+    async def warm_at_validation_cache(
+        self, *, refresh_margin_seconds: int = 180
+    ) -> int:
+        """Background pre-warm/revalidation of _at_validation_cache for active tokens so
+        hot-path select_token() avoids blocking ~1.2s upstream get_credits round-trips."""
+        try:
+            tokens = await self.db.get_active_tokens()
+        except Exception as e:
+            debug_logger.log_warning(f"[AT_PREWARM] 读取活跃 Token 失败: {e}")
+            return 0
+
+        now_mono = time.monotonic()
+        margin = max(0, int(refresh_margin_seconds))
+        candidates: List[Token] = []
+        for token in tokens:
+            if not token or token.id is None:
+                continue
+            if self._is_in_refresh_backoff(int(token.id)):
+                continue
+            if self._should_refresh_at(token):
+                continue
+            expires_at = float(self._at_validation_cache.get(int(token.id), 0.0) or 0.0)
+            if expires_at > (now_mono + margin):
+                continue
+            candidates.append(token)
+
+        if not candidates:
+            return 0
+
+        warmed = 0
+        semaphore = asyncio.Semaphore(2)
+
+        async def _warm_one(tok: Token) -> None:
+            nonlocal warmed
+            async with semaphore:
+                try:
+                    # Revalidate without clearing the still-valid cache entry first so
+                    # concurrent hot-path requests keep getting 0ms cache hits while
+                    # background refresh runs.
+                    result = await self.ensure_valid_token(tok, force_revalidate=True)
+                    if result is not None:
+                        warmed += 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    debug_logger.log_warning(
+                        f"[AT_PREWARM] Token {tok.id} 后台预热校验失败（已忽略）: {exc}"
+                    )
+
+        await asyncio.gather(*(_warm_one(t) for t in candidates))
+        return warmed
+
     async def _protocol_refresh_loop(self) -> None:
+        # Warm AT validation cache shortly after startup so first live requests get 0ms token_select_ms.
+        try:
+            await asyncio.sleep(3)
+            await self.warm_at_validation_cache()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            debug_logger.log_warning(f"[AT_PREWARM] 启动预热异常 - {e}")
         while True:
             await asyncio.sleep(60)
             try:
                 await self.run_protocol_refresh_once()
+                await self.warm_at_validation_cache()
             except asyncio.CancelledError:
                 raise
             except Exception as e:

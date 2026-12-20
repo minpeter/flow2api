@@ -556,6 +556,20 @@ class TokenBrowser:
             return 600.0
 
     @staticmethod
+    def _get_warm_tab_idle_ttl_seconds() -> float:
+        max_ttl = TokenBrowser._get_warm_tab_ttl_seconds()
+        try:
+            val = float(os.environ.get("FLOW2API_BROWSER_WARM_TAB_IDLE_TTL_SECONDS", "180"))
+        except Exception:
+            val = 180.0
+        return max(30.0, min(max_ttl, val))
+
+    @staticmethod
+    def _is_warm_tab_strict_project() -> bool:
+        raw = os.environ.get("FLOW2API_BROWSER_WARM_TAB_STRICT_PROJECT", "false")
+        return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+    @staticmethod
     def _get_warm_tab_max_solves() -> int:
         try:
             return max(1, int(os.environ.get("FLOW2API_BROWSER_WARM_TAB_MAX_SOLVES", "12")))
@@ -568,6 +582,26 @@ class TokenBrowser:
             return max(0, min(3000, int(os.environ.get("FLOW2API_BROWSER_BURST_JITTER_MS", "350"))))
         except Exception:
             return 350
+
+    def has_warm_page(self) -> bool:
+        page = getattr(self, "_warm_page", None)
+        if page is None:
+            return False
+        try:
+            is_closed_fn = getattr(page, "is_closed", None)
+            if callable(is_closed_fn) and is_closed_fn():
+                return False
+        except Exception:
+            return False
+        return True
+
+    def warm_page_idle_seconds(self) -> float:
+        if not self.has_warm_page():
+            return 0.0
+        last_used = float(getattr(self, "_warm_page_last_used_at", 0.0) or 0.0)
+        if last_used <= 0.0:
+            return 0.0
+        return max(0.0, time.monotonic() - last_used)
 
     async def _close_warm_page(self, reason: str = "") -> None:
         page = getattr(self, "_warm_page", None)
@@ -599,21 +633,22 @@ class TokenBrowser:
             return False
         if str(action or "").strip().upper() == "CHAT_GENERATION":
             return False
-        page = getattr(self, "_warm_page", None)
-        if page is None:
+        if not self.has_warm_page():
             return False
-        try:
-            is_closed_fn = getattr(page, "is_closed", None)
-            if callable(is_closed_fn) and is_closed_fn():
+        req_token_key = self._normalize_token_key(token_id)
+        warm_token_key = self._normalize_token_key(self._warm_page_token_id)
+        if warm_token_key != req_token_key:
+            return False
+        if req_token_key is None or self._is_warm_tab_strict_project():
+            if str(self._warm_page_project_id or "") != str(project_id or ""):
                 return False
-        except Exception:
-            return False
-        if str(self._warm_page_project_id or "") != str(project_id or ""):
-            return False
-        if self._normalize_token_key(self._warm_page_token_id) != self._normalize_token_key(token_id):
-            return False
         now = time.monotonic()
         if (now - self._warm_page_created_at) >= self._get_warm_tab_ttl_seconds():
+            return False
+        if (
+            self._warm_page_last_used_at > 0.0
+            and (now - self._warm_page_last_used_at) >= self._get_warm_tab_idle_ttl_seconds()
+        ):
             return False
         if self._warm_page_solve_count >= self._get_warm_tab_max_solves():
             return False
@@ -3546,6 +3581,7 @@ class BrowserCaptchaService:
     _instance: Optional["BrowserCaptchaService"] = None
     _lock = asyncio.Lock()
     QUEUE_WAIT_SECONDS = 180.0
+    WARM_AFFINITY_WAIT_SECONDS = 12.0
     DRAIN_WAIT_SECONDS = 120.0
     RECOVERY_TIMEOUT_SECONDS = 60.0
     RECOVERY_BACKOFF_SECONDS = (5.0, 15.0, 30.0, 60.0)
@@ -3553,6 +3589,18 @@ class BrowserCaptchaService:
 
     def _resolve_queue_wait_seconds(self) -> float:
         return resolve_captcha_queue_wait_seconds(self.QUEUE_WAIT_SECONDS)
+
+    def _resolve_warm_affinity_wait_seconds(self) -> float:
+        raw = os.environ.get("FLOW2API_BROWSER_AFFINITY_WAIT_SECONDS")
+        if raw is None or not str(raw).strip():
+            return float(self.WARM_AFFINITY_WAIT_SECONDS)
+        try:
+            value = float(str(raw).strip())
+        except ValueError:
+            return float(self.WARM_AFFINITY_WAIT_SECONDS)
+        if not math.isfinite(value):
+            return float(self.WARM_AFFINITY_WAIT_SECONDS)
+        return max(0.0, min(60.0, value))
     
     def __init__(self, db=None):
         self.db = db
@@ -3564,6 +3612,7 @@ class BrowserCaptchaService:
         self._slot_reservations: Dict[int, int] = {}
         self._slot_condition = asyncio.Condition(self._slot_allocation_lock)
         self._slot_waiters: deque[int] = deque()
+        self._affinity_waiting_tickets: set[int] = set()
         self._slot_waiter_seq: int = 0
         self._slot_recovery: Dict[int, _SlotRecovery] = {}
         self._requests: Dict[str, _BrowserRequest] = {}
@@ -3603,12 +3652,42 @@ class BrowserCaptchaService:
                         ):
                             self._resume_recovery_locked(slot_id)
                 idle_ttl = int(getattr(config, "browser_idle_ttl_seconds", 600) or 600)
+                warm_idle_ttl = TokenBrowser._get_warm_tab_idle_ttl_seconds()
+                warm_max_ttl = TokenBrowser._get_warm_tab_ttl_seconds()
                 browsers = []
                 async with self._browsers_lock:
                     browsers = list(self._browsers.items())
                 for slot_id, browser in browsers:
                     reserved = False
                     try:
+                        # Reap idle/expired resident warm tabs earlier than the full browser
+                        # idle TTL so Flow SPA renderer memory is freed promptly after bursts.
+                        has_warm = (
+                            hasattr(browser, "has_warm_page")
+                            and browser.has_warm_page()
+                        )
+                        if has_warm:
+                            warm_idle = browser.warm_page_idle_seconds()
+                            warm_created = float(
+                                getattr(browser, "_warm_page_created_at", 0.0) or 0.0
+                            )
+                            warm_age = (
+                                max(0.0, time.monotonic() - warm_created)
+                                if warm_created > 0.0
+                                else 0.0
+                            )
+                            if warm_idle >= warm_idle_ttl or warm_age >= warm_max_ttl:
+                                async with self._slot_condition:
+                                    if not self._is_slot_busy_for_allocation(slot_id):
+                                        self._reserve_slot_locked(slot_id)
+                                        reserved = True
+                                if reserved:
+                                    await browser._close_warm_page(
+                                        f"idle_reaper_{int(warm_idle)}s"
+                                    )
+                                    await self._release_slot_reservation(slot_id)
+                                    reserved = False
+
                         if not browser.has_shared_browser():
                             continue
                         if browser.idle_seconds() < idle_ttl:
@@ -3856,6 +3935,33 @@ class BrowserCaptchaService:
         except (TypeError, ValueError):
             return None
 
+    def _slot_has_warm_page(self, slot_id: int) -> bool:
+        browser = self._browsers.get(slot_id)
+        if browser is None:
+            return False
+        has_warm_fn = getattr(browser, "has_warm_page", None)
+        if callable(has_warm_fn):
+            try:
+                return bool(has_warm_fn())
+            except Exception:
+                return False
+        return getattr(browser, "_warm_page", None) is not None
+
+    def _slot_warm_last_used_at(self, slot_id: int) -> float:
+        browser = self._browsers.get(slot_id)
+        if browser is None:
+            return 0.0
+        try:
+            return float(getattr(browser, "_warm_page_last_used_at", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _slot_is_healthy_for_affinity_wait(self, slot_id: int) -> bool:
+        state = self._slot_recovery.get(slot_id)
+        if state and (state.retiring or state.phase not in {"ready", "probe"}):
+            return False
+        return True
+
     def _reserve_slot_locked(self, slot_id: int):
         self._slot_reservations[slot_id] = self._slot_reservations.get(slot_id, 0) + 1
 
@@ -4087,6 +4193,7 @@ class BrowserCaptchaService:
         )
         queued_at = time.monotonic()
         deadline = queued_at + wait_seconds
+        affinity_deadline: Optional[float] = None
         async with self._slot_condition:
             self._slot_waiter_seq += 1
             ticket = self._slot_waiter_seq
@@ -4104,20 +4211,43 @@ class BrowserCaptchaService:
                                 state.phase = "probe"
 
                     is_head = bool(self._slot_waiters) and self._slot_waiters[0] == ticket
+                    # If earlier waiters are voluntarily holding for their own busy warm slot
+                    # (affinity wait), allow a later waiter whose OWN matching slot is idle to
+                    # claim it immediately without head-of-line stalling.
+                    all_ahead_affinity_waiting = False
+                    if not is_head and expected_token_id is not None and self._affinity_waiting_tickets:
+                        ahead_ok = True
+                        for ahead_ticket in self._slot_waiters:
+                            if ahead_ticket == ticket:
+                                break
+                            if ahead_ticket not in self._affinity_waiting_tickets:
+                                ahead_ok = False
+                                break
+                        all_ahead_affinity_waiting = ahead_ok
+
                     selected_slot: Optional[int] = None
-                    if is_head:
+                    waiting_for_affinity = False
+                    if is_head or all_ahead_affinity_waiting:
                         matching_idle_slot: Optional[int] = None
+                        matching_busy_healthy_slot: Optional[int] = None
                         unbound_warm_idle_slot: Optional[int] = None
+                        unbound_idle_slot: Optional[int] = None
                         cold_idle_slot: Optional[int] = None
-                        idle_slot: Optional[int] = None
+                        foreign_cold_tab_idle_slot: Optional[int] = None
+                        foreign_warm_idle_candidates: List[Tuple[float, int, int]] = []
 
                         for offset in range(self._browser_count):
                             slot_id = (self._round_robin_index + offset) % self._browser_count
+                            bound_token_id = self._slot_bound_token_id(slot_id)
                             if self._is_slot_busy_for_allocation(slot_id):
+                                if (
+                                    expected_token_id is not None
+                                    and bound_token_id == expected_token_id
+                                    and self._slot_is_healthy_for_affinity_wait(slot_id)
+                                    and matching_busy_healthy_slot is None
+                                ):
+                                    matching_busy_healthy_slot = slot_id
                                 continue
-
-                            if idle_slot is None:
-                                idle_slot = slot_id
 
                             browser = self._browsers.get(slot_id)
                             if browser is None:
@@ -4125,35 +4255,76 @@ class BrowserCaptchaService:
                                     cold_idle_slot = slot_id
                                 continue
 
-                            bound_token_id = self._slot_bound_token_id(slot_id)
                             if (
                                 expected_token_id is not None
                                 and bound_token_id == expected_token_id
                             ):
                                 matching_idle_slot = slot_id
                                 break
-                            if (
-                                bound_token_id is None
-                                and self._has_warmed_browser_for_allocation(slot_id)
-                            ):
-                                if unbound_warm_idle_slot is None:
+                            if bound_token_id is None:
+                                if unbound_idle_slot is None:
+                                    unbound_idle_slot = slot_id
+                                if (
+                                    self._has_warmed_browser_for_allocation(slot_id)
+                                    and unbound_warm_idle_slot is None
+                                ):
                                     unbound_warm_idle_slot = slot_id
+                            else:
+                                if self._slot_has_warm_page(slot_id):
+                                    foreign_warm_idle_candidates.append(
+                                        (self._slot_warm_last_used_at(slot_id), offset, slot_id)
+                                    )
+                                elif foreign_cold_tab_idle_slot is None:
+                                    foreign_cold_tab_idle_slot = slot_id
 
                         if matching_idle_slot is not None:
                             selected_slot = matching_idle_slot
-                        elif expected_token_id is None and unbound_warm_idle_slot is not None:
-                            selected_slot = unbound_warm_idle_slot
-                        elif cold_idle_slot is not None:
-                            selected_slot = cold_idle_slot
-                        else:
-                            selected_slot = idle_slot
+                        elif is_head:
+                            if expected_token_id is None and unbound_warm_idle_slot is not None:
+                                selected_slot = unbound_warm_idle_slot
+                            elif unbound_idle_slot is not None:
+                                selected_slot = unbound_idle_slot
+                            elif cold_idle_slot is not None:
+                                selected_slot = cold_idle_slot
+                            elif foreign_cold_tab_idle_slot is not None:
+                                selected_slot = foreign_cold_tab_idle_slot
+                            elif foreign_warm_idle_candidates:
+                                # Only foreign-bound warm slots are idle. If our own token already
+                                # owns a busy healthy slot, wait briefly for it to finish (~1s)
+                                # rather than stealing another token's warm tab (~35s cold reload).
+                                grace = (
+                                    self._resolve_warm_affinity_wait_seconds()
+                                    if (
+                                        expected_token_id is not None
+                                        and matching_busy_healthy_slot is not None
+                                    )
+                                    else 0.0
+                                )
+                                if grace > 0.0:
+                                    if affinity_deadline is None:
+                                        affinity_deadline = min(deadline, queued_at + grace)
+                                    if now < affinity_deadline:
+                                        waiting_for_affinity = True
+                                if not waiting_for_affinity:
+                                    # Evict the least-recently-used foreign warm tab last.
+                                    foreign_warm_idle_candidates.sort()
+                                    selected_slot = foreign_warm_idle_candidates[0][2]
 
                         if selected_slot is not None:
+                            self._affinity_waiting_tickets.discard(ticket)
                             self._round_robin_index = (selected_slot + 1) % self._browser_count
                             self._reserve_slot_locked(selected_slot)
                             self._admitted_requests += 1
                             self._queue_wait_total_seconds += time.monotonic() - queued_at
                             return selected_slot
+
+                    if waiting_for_affinity:
+                        was_affinity = ticket in self._affinity_waiting_tickets
+                        self._affinity_waiting_tickets.add(ticket)
+                        if not was_affinity:
+                            self._slot_condition.notify_all()
+                    else:
+                        self._affinity_waiting_tickets.discard(ticket)
 
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -4164,6 +4335,10 @@ class BrowserCaptchaService:
                         for state in self._slot_recovery.values()
                         if state.phase == "cooldown" and state.cooldown_until > time.monotonic()
                     ]
+                    if waiting_for_affinity and affinity_deadline is not None:
+                        affinity_rem = affinity_deadline - time.monotonic()
+                        if affinity_rem > 0:
+                            wake_delays.append(affinity_rem)
                     delay = min([remaining, *wake_delays])
                     try:
                         if hasattr(asyncio, "timeout"):
@@ -4175,11 +4350,13 @@ class BrowserCaptchaService:
                         pass
             finally:
                 was_head = bool(self._slot_waiters) and self._slot_waiters[0] == ticket
+                was_affinity = ticket in self._affinity_waiting_tickets
+                self._affinity_waiting_tickets.discard(ticket)
                 try:
                     self._slot_waiters.remove(ticket)
                 except ValueError:
                     pass
-                if was_head:
+                if was_head or was_affinity:
                     self._slot_condition.notify_all()
 
     async def _get_or_create_browser(self, browser_id: int) -> TokenBrowser:

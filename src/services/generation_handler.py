@@ -167,13 +167,25 @@ def _get_upload_cache_ttl_seconds() -> int:
 
 def _get_upload_concurrency() -> int:
     raw = os.environ.get("FLOW2API_UPLOAD_CONCURRENCY")
-    if raw is None or not str(raw).strip():
-        return 4
+    if raw is not None and str(raw).strip():
+        try:
+            value = int(str(raw).strip())
+        except ValueError:
+            return 4
+        return max(1, min(8, value))
+    # In local browser captcha mode with resident warm tabs enabled, issuing 4 concurrent
+    # UPLOAD_IMAGE solves for the same token forces calls #2-#4 to steal other tokens'
+    # warm browser slots (triggering 35s cold page reloads and destroying warm tabs).
+    # Serializing uploads to 1 per request lets all images reuse the token's single warm tab (~1.5s each).
     try:
-        value = int(str(raw).strip())
-    except ValueError:
-        return 4
-    return max(1, min(8, value))
+        if str(getattr(config, "captcha_method", "") or "").strip().lower() == "browser":
+            from .browser_captcha import TokenBrowser
+
+            if TokenBrowser._is_warm_tab_enabled():
+                return 1
+    except Exception:
+        pass
+    return 4
 
 
 def _should_fallback_from_native_2k(exc: Exception) -> bool:
@@ -3681,9 +3693,19 @@ class GenerationHandler:
                             token.id
                         )
                 else:
-                    project_id = await self.token_manager.ensure_project_exists(
-                        token.id
+                    affinity_project_id = (
+                        self._find_upload_cache_affinity_project_id(
+                            token.id, image_sha256s
+                        )
+                        if (image_sha256s and not extend_origin)
+                        else None
                     )
+                    if affinity_project_id:
+                        project_id = affinity_project_id
+                    else:
+                        project_id = await self.token_manager.ensure_project_exists(
+                            token.id
+                        )
                 if extend_origin and not explicit_project_id:
                     origin_token_id, origin_project_id = extend_origin
                     if origin_token_id is None or origin_token_id == token.id:
@@ -4911,6 +4933,52 @@ class GenerationHandler:
             return None
 
         return max(hits_by_token.items(), key=lambda kv: (len(kv[1]), -kv[0]))[0]
+
+    @staticmethod
+    def _find_upload_cache_affinity_project_id(
+        token_id: Optional[int],
+        image_sha256s: Optional[Iterable[str]],
+    ) -> Optional[str]:
+        """Inspect L1 _UPLOADED_IMAGE_CACHE (zero I/O) for the warmest cached project_id
+        of the selected token so round-robin project rotation does not invalidate upload cache hits."""
+        if token_id is None or not image_sha256s or not _UPLOADED_IMAGE_CACHE:
+            return None
+        ttl_seconds = _get_upload_cache_ttl_seconds()
+        if ttl_seconds <= 0:
+            return None
+
+        target_hashes = set(image_sha256s)
+        if not target_hashes:
+            return None
+
+        now = time.time()
+        hits_by_project: Dict[str, Tuple[set[str], float]] = {}
+        for (cached_token_id, project_id, img_sha), (_media_id, cached_at) in list(
+            _UPLOADED_IMAGE_CACHE.items()
+        ):
+            if cached_token_id != int(token_id):
+                continue
+            if not project_id:
+                continue
+            if img_sha not in target_hashes:
+                continue
+            if (now - cached_at) > ttl_seconds:
+                continue
+            entry = hits_by_project.get(project_id)
+            if entry is None:
+                hits_by_project[project_id] = ({img_sha}, float(cached_at))
+            else:
+                entry[0].add(img_sha)
+                if float(cached_at) > entry[1]:
+                    hits_by_project[project_id] = (entry[0], float(cached_at))
+
+        if not hits_by_project:
+            return None
+
+        return max(
+            hits_by_project.items(),
+            key=lambda kv: (len(kv[1][0]), kv[1][1]),
+        )[0]
 
     async def _maybe_quarantine_expired_token(self, token: Any, error: Any) -> bool:
         """Quarantine a token immediately when a live request hits a fatal session auth error."""

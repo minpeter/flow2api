@@ -298,5 +298,265 @@ class TestWalTruncateTokenCacheAndMetrics(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(summary["upload_cache_hit_rate"])
 
 
+class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCase):
+    async def test_warm_tab_reused_across_projects_for_same_token_and_respects_idle_ttl(self):
+        import time as _time
+
+        tb = TokenBrowser(token_id=0, user_data_dir=tempfile.mkdtemp())
+        tb._apply_browser_environment_patch = AsyncMock(return_value=True)
+        tb._prepare_flow_runtime_page = AsyncMock(return_value=True)
+
+        p1 = _FakePage([
+            {"ok": True, "token": "tok-proj-a"},
+            {"ok": True, "token": "tok-proj-b"},
+        ])
+        p2 = _FakePage([{"ok": True, "token": "tok-after-idle"}])
+        ctx = _FakeContext([p1, p2])
+
+        with patch.dict(
+            os.environ,
+            {
+                "FLOW2API_BROWSER_WARM_TAB_ENABLED": "true",
+                "FLOW2API_BROWSER_WARM_TAB_MAX_SOLVES": "5",
+                "FLOW2API_BROWSER_WARM_TAB_IDLE_TTL_SECONDS": "60",
+                "FLOW2API_BROWSER_BURST_JITTER_MS": "0",
+            },
+        ):
+            t1 = await tb._execute_captcha(ctx, "proj-A", "sitekey", "UPLOAD_IMAGE", token_id=7)
+            self.assertEqual(t1, "tok-proj-a")
+            self.assertEqual(ctx.new_page_calls, 1)
+
+            # Different project_id for SAME token_id still reuses the warm tab
+            t2 = await tb._execute_captcha(ctx, "proj-B", "sitekey", "IMAGE_GENERATION", token_id=7)
+            self.assertEqual(t2, "tok-proj-b")
+            self.assertEqual(ctx.new_page_calls, 1)
+            self.assertEqual(tb._warm_tab_hits, 1)
+
+            # Strict project mode disables cross-project reuse
+            with patch.dict(os.environ, {"FLOW2API_BROWSER_WARM_TAB_STRICT_PROJECT": "true"}):
+                self.assertFalse(tb._is_warm_page_reusable("proj-C", 7, "IMAGE_GENERATION"))
+
+            # Idle TTL expiry invalidates warm tab reuse
+            tb._warm_page_last_used_at = _time.monotonic() - 120.0
+            self.assertFalse(tb._is_warm_page_reusable("proj-A", 7, "IMAGE_GENERATION"))
+            t3 = await tb._execute_captcha(ctx, "proj-A", "sitekey", "IMAGE_GENERATION", token_id=7)
+            self.assertEqual(t3, "tok-after-idle")
+            self.assertTrue(p1.closed)
+            self.assertEqual(ctx.new_page_calls, 2)
+
+    async def test_idle_reaper_closes_idle_warm_tab_before_full_browser_recycle(self):
+        import time as _time
+
+        svc = BrowserCaptchaService(db=None)
+        svc.MAINTENANCE_INTERVAL_SECONDS = 0.01
+        tb = TokenBrowser(token_id=0, user_data_dir=tempfile.mkdtemp())
+        warm_page = _FakePage([])
+        tb._warm_page = warm_page
+        tb._warm_page_created_at = _time.monotonic() - 200.0
+        tb._warm_page_last_used_at = _time.monotonic() - 200.0
+        tb.has_shared_browser = lambda: True
+        tb.idle_seconds = lambda: 200.0
+        tb.recycle_browser = AsyncMock()
+        svc._browsers[0] = tb
+
+        with patch.dict(os.environ, {"FLOW2API_BROWSER_WARM_TAB_IDLE_TTL_SECONDS": "60"}):
+            task = asyncio.create_task(svc._idle_reaper_loop())
+            await asyncio.sleep(0.05)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        self.assertTrue(warm_page.closed)
+        self.assertIsNone(tb._warm_page)
+        # Browser itself is NOT recycled because idle_seconds (200) < browser_idle_ttl (600)
+        tb.recycle_browser.assert_not_awaited()
+
+    async def test_select_browser_id_waits_for_own_slot_without_blocking_other_tokens(self):
+        import time as _time
+
+        svc = BrowserCaptchaService(db=None)
+        svc._browser_count = 2
+        now = _time.monotonic()
+        b0 = SimpleNamespace(
+            is_busy=lambda: False,
+            has_shared_browser=lambda: True,
+            _shared_bound_token_id=1,
+            _warm_page=_FakePage([]),
+            _warm_page_last_used_at=now,
+            has_warm_page=lambda: True,
+        )
+        b1 = SimpleNamespace(
+            is_busy=lambda: False,
+            has_shared_browser=lambda: True,
+            _shared_bound_token_id=2,
+            _warm_page=_FakePage([]),
+            _warm_page_last_used_at=now,
+            has_warm_page=lambda: True,
+        )
+        svc._browsers = {0: b0, 1: b1}
+
+        # Token 1 reserves slot 0
+        slot_t1_first = await svc._select_browser_id("p1", token_id=1)
+        self.assertEqual(slot_t1_first, 0)
+
+        with patch.dict(os.environ, {"FLOW2API_BROWSER_AFFINITY_WAIT_SECONDS": "0.5"}):
+            # Second request for Token 1 should wait for slot 0 rather than stealing Token 2's warm slot 1
+            t1_second_task = asyncio.create_task(
+                svc._select_browser_id("p2", token_id=1, timeout_seconds=2.0)
+            )
+            await asyncio.sleep(0.02)
+            self.assertFalse(t1_second_task.done())
+
+            # Meanwhile Token 2 arrives behind Token 1's affinity waiter and immediately gets its OWN idle slot 1
+            slot_t2 = await asyncio.wait_for(
+                svc._select_browser_id("p3", token_id=2, timeout_seconds=1.0),
+                timeout=0.2,
+            )
+            self.assertEqual(slot_t2, 1)
+
+            # Release Token 1's slot 0 -> t1_second_task immediately wakes and reuses slot 0
+            await svc._release_slot_reservation(0)
+            slot_t1_second = await asyncio.wait_for(t1_second_task, timeout=0.2)
+            self.assertEqual(slot_t1_second, 0)
+
+            await svc._release_slot_reservation(0)
+            await svc._release_slot_reservation(1)
+
+    async def test_select_browser_id_falls_back_to_lru_foreign_warm_slot_after_grace(self):
+        import time as _time
+
+        svc = BrowserCaptchaService(db=None)
+        svc._browser_count = 3
+        now = _time.monotonic()
+        svc._browsers = {
+            0: SimpleNamespace(
+                is_busy=lambda: False,
+                has_shared_browser=lambda: True,
+                _shared_bound_token_id=1,
+                _warm_page=_FakePage([]),
+                _warm_page_last_used_at=now,
+                has_warm_page=lambda: True,
+            ),
+            1: SimpleNamespace(
+                is_busy=lambda: False,
+                has_shared_browser=lambda: True,
+                _shared_bound_token_id=2,
+                _warm_page=_FakePage([]),
+                _warm_page_last_used_at=now - 10.0,  # newer
+                has_warm_page=lambda: True,
+            ),
+            2: SimpleNamespace(
+                is_busy=lambda: False,
+                has_shared_browser=lambda: True,
+                _shared_bound_token_id=3,
+                _warm_page=_FakePage([]),
+                _warm_page_last_used_at=now - 90.0,  # oldest (LRU)
+                has_warm_page=lambda: True,
+            ),
+        }
+        # Occupy slot 0 (Token 1)
+        self.assertEqual(await svc._select_browser_id("p1", token_id=1), 0)
+
+        with patch.dict(os.environ, {"FLOW2API_BROWSER_AFFINITY_WAIT_SECONDS": "0.05"}):
+            # After 50ms grace expires, falls back to LRU foreign warm slot (slot 2)
+            selected = await svc._select_browser_id("p2", token_id=1, timeout_seconds=1.0)
+            self.assertEqual(selected, 2)
+
+        await svc._release_slot_reservation(0)
+        await svc._release_slot_reservation(2)
+
+    def test_upload_concurrency_serializes_in_browser_warm_tab_mode_and_project_affinity(self):
+        import time as _time
+        from src.services import generation_handler as gh
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FLOW2API_UPLOAD_CONCURRENCY", None)
+            with patch.object(gh.config, "_config", {"captcha": {"captcha_method": "browser"}}):
+                with patch.dict(os.environ, {"FLOW2API_BROWSER_WARM_TAB_ENABLED": "true"}):
+                    self.assertEqual(gh._get_upload_concurrency(), 1)
+                with patch.dict(os.environ, {"FLOW2API_BROWSER_WARM_TAB_ENABLED": "false"}):
+                    self.assertEqual(gh._get_upload_concurrency(), 4)
+            with patch.object(gh.config, "_config", {"captcha": {"captcha_method": "yescaptcha"}}):
+                self.assertEqual(gh._get_upload_concurrency(), 4)
+
+        # Verify L1 project affinity returns the warmest cached project for the chosen token
+        gh._UPLOADED_IMAGE_CACHE.clear()
+        try:
+            now = _time.time()
+            gh._UPLOADED_IMAGE_CACHE[(7, "proj-old", "sha-1")] = ("m1", now - 20)
+            gh._UPLOADED_IMAGE_CACHE[(7, "proj-hot", "sha-1")] = ("m2", now - 5)
+            gh._UPLOADED_IMAGE_CACHE[(7, "proj-hot", "sha-2")] = ("m3", now - 4)
+            gh._UPLOADED_IMAGE_CACHE[(8, "proj-other", "sha-1")] = ("m4", now)
+
+            best_proj = GenerationHandler._find_upload_cache_affinity_project_id(
+                7, {"sha-1", "sha-2"}
+            )
+            self.assertEqual(best_proj, "proj-hot")
+            self.assertIsNone(
+                GenerationHandler._find_upload_cache_affinity_project_id(9, {"sha-1"})
+            )
+        finally:
+            gh._UPLOADED_IMAGE_CACHE.clear()
+
+    async def test_at_validation_ttl_and_background_prewarm_preserve_hot_cache(self):
+        import time as _time
+        from datetime import datetime, timedelta, timezone
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Database(db_path=os.path.join(tmpdir, "test.db"))
+            await db.init_db()
+            try:
+                tid = await db.add_token(
+                    Token(
+                        st="st-1",
+                        at="at-valid",
+                        at_expires=datetime.now(timezone.utc) + timedelta(hours=2),
+                        email="u@example.com",
+                        is_active=True,
+                        google_cookies="SID=1",
+                    )
+                )
+                flow = MagicMock()
+                flow.proxy_manager = None
+                tm = TokenManager(db=db, flow_client=flow)
+                tm._get_credits_for_token = AsyncMock(
+                    return_value={"credits": 500, "userPaygateTier": "PAYGATE_TIER_TWO"}
+                )
+                tm.persist_rotated_cookies = AsyncMock()
+
+                # Default TTL is 1800s (30 min)
+                self.assertEqual(tm._get_at_validation_ttl_seconds(), 1800)
+
+                # Cold pre-warm populates _at_validation_cache
+                warmed = await tm.warm_at_validation_cache()
+                self.assertEqual(warmed, 1)
+                self.assertTrue(tm._has_recent_at_validation(tid))
+                self.assertEqual(tm._get_credits_for_token.await_count, 1)
+
+                # Hot-path ensure_valid_token skips upstream call
+                tok = await db.get_token(tid)
+                await tm.ensure_valid_token(tok)
+                self.assertEqual(tm._get_credits_for_token.await_count, 1)
+
+                # Near-expiry pre-warm refreshes in background WITHOUT clearing valid cache first
+                tm._at_validation_cache[tid] = _time.monotonic() + 60.0
+                saw_valid_during_refresh = False
+
+                async def slow_credits(t, at):
+                    nonlocal saw_valid_during_refresh
+                    saw_valid_during_refresh = tm._has_recent_at_validation(tid)
+                    return {"credits": 500, "userPaygateTier": "PAYGATE_TIER_TWO"}
+
+                tm._get_credits_for_token = AsyncMock(side_effect=slow_credits)
+                warmed2 = await tm.warm_at_validation_cache(refresh_margin_seconds=180)
+                self.assertEqual(warmed2, 1)
+                self.assertTrue(saw_valid_during_refresh)
+                self.assertGreater(tm._at_validation_cache[tid], _time.monotonic() + 1000.0)
+            finally:
+                await db.close()
+
+
 if __name__ == "__main__":
     unittest.main()
