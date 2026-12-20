@@ -37,6 +37,14 @@ from ..core.config import config
 from .recaptcha_runtime import TRUSTED_RECAPTCHA_HOOK_SOURCE, build_recaptcha_execute_script
 from .browser_cookie_utils import build_browser_cookie_targets, build_cookie_signature, is_partitioned_cookie
 
+# Block background RotateCookies/RotateCookiesPage calls inside Warm-Tab Chromium
+# contexts so protocol_login.py remains the sole writer of __Secure-1PSIDTS /
+# __Secure-3PSIDTS rotation (preventing split-brain cookie rollback -> Gaia 401).
+_ROTATE_COOKIES_URL_RE = re.compile(
+    r"^https://accounts\.google\.com/RotateCookies(?:Page)?(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+
 
 # ==================== Docker 环境检测 ====================
 def _is_running_in_docker() -> bool:
@@ -1773,6 +1781,7 @@ class TokenBrowser:
                 locale="en-US",
             )
             await self._apply_browser_environment_patch(context, label="context")
+            await self._install_rotate_cookies_guard(context)
             browser_pid = self._extract_browser_pid(browser)
             if manage_slot_pid:
                 self._write_pid_file(browser_pid)
@@ -1792,6 +1801,36 @@ class TokenBrowser:
             if manage_slot_pid:
                 self._write_pid_file(None)
             raise
+
+    async def _install_rotate_cookies_guard(self, context) -> None:
+        """Abort background accounts.google.com/RotateCookies* requests inside Chromium.
+
+        Resident Warm Tabs open flow.google.com which embeds an OneGoogleBar
+        RotateCookiesPage iframe. Letting Chromium independently rotate
+        __Secure-1PSIDTS / __Secure-3PSIDTS outside flow.db causes split-brain
+        cookie jars and token rollback on same-account cookie re-injection,
+        which triggers Google Gaia 401 session revocation.
+        """
+        route_fn = getattr(context, "route", None)
+        if not callable(route_fn):
+            return
+
+        async def _block_rotate_cookies(route):
+            try:
+                await route.abort("blockedbyclient")
+            except Exception:
+                try:
+                    await route.abort()
+                except Exception:
+                    pass
+
+        try:
+            await route_fn(_ROTATE_COOKIES_URL_RE, _block_rotate_cookies)
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[BrowserCaptcha] Token-{self.token_id} failed installing RotateCookies guard: "
+                f"{type(exc).__name__}: {str(exc)[:150]}"
+            )
 
     async def _recycle_browser_locked(
         self, reason: str = "unknown", rotate_profile: bool = True

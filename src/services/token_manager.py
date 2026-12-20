@@ -1533,6 +1533,46 @@ class TokenManager:
             saved = await self.db.update_token_if_cookie_matches(
                 int(token.id), base_cookies, **updates
             )
+            if not saved and self._has_async_db_method("get_token"):
+                from .browser_cookie_utils import (
+                    is_same_google_session_cookies,
+                    merge_same_session_google_cookies,
+                )
+
+                for _ in range(2):
+                    latest = await self.db.get_token(int(token.id))
+                    if not latest:
+                        break
+                    current_db_cookies = str(
+                        getattr(latest, "google_cookies", None) or ""
+                    )
+                    if not is_same_google_session_cookies(
+                        current_db_cookies, latest_cookies
+                    ):
+                        break
+                    merged_cookies = merge_same_session_google_cookies(
+                        current_db_cookies, latest_cookies
+                    )
+                    if not merged_cookies or merged_cookies == current_db_cookies:
+                        break
+                    validate_flow_cookie_storage(merged_cookies)
+                    merged_updates: Dict[str, Any] = {
+                        "google_cookies": merged_cookies
+                    }
+                    if not current_st or current_st.startswith("frontend-"):
+                        merged_updates["st"] = (
+                            "frontend-"
+                            + hashlib.sha256(
+                                merged_cookies.encode("utf-8")
+                            ).hexdigest()[:32]
+                        )
+                    saved = await self.db.update_token_if_cookie_matches(
+                        int(token.id), current_db_cookies, **merged_updates
+                    )
+                    if saved:
+                        latest_cookies = merged_cookies
+                        updates = merged_updates
+                        break
             if saved:
                 token.google_cookies = latest_cookies
                 if "st" in updates:
@@ -1661,6 +1701,71 @@ class TokenManager:
             restore_cookie_expired_quarantine=True,
             **updates,
         )
+        if not saved and self._has_async_db_method("get_token"):
+            # If a concurrent live RPC updated volatile cookies (e.g., SIDCC)
+            # on the exact same Google session while RotateCookies was in
+            # flight, monotonically merge by expiry timestamp instead of
+            # discarding the newly rotated __Secure-1PSIDTS / __Secure-3PSIDTS.
+            from .browser_cookie_utils import (
+                ROTATED_GOOGLE_SESSION_COOKIE_NAMES,
+                is_same_google_session_cookies,
+                merge_same_session_google_cookies,
+            )
+
+            expected_email_norm = str(getattr(token, "email", None) or "").strip().lower()
+            expected_login_norm = (
+                str(getattr(token, "login_account", None) or "").strip().lower()
+            )
+            for _ in range(3):
+                latest = await self.db.get_token(token_id)
+                if not latest:
+                    break
+                latest_cookies = str(getattr(latest, "google_cookies", None) or "")
+                latest_email_norm = (
+                    str(getattr(latest, "email", None) or "").strip().lower()
+                )
+                latest_login_norm = (
+                    str(getattr(latest, "login_account", None) or "").strip().lower()
+                )
+                if (
+                    latest_email_norm != expected_email_norm
+                    or latest_login_norm != expected_login_norm
+                ):
+                    break
+                if not is_same_google_session_cookies(latest_cookies, cookies):
+                    break
+                merged_cookies = merge_same_session_google_cookies(
+                    latest_cookies,
+                    cookies,
+                    prefer_incoming_names=ROTATED_GOOGLE_SESSION_COOKIE_NAMES,
+                )
+                validate_flow_cookie_storage(merged_cookies)
+                merged_st = (
+                    "frontend-"
+                    + hashlib.sha256(merged_cookies.encode("utf-8")).hexdigest()[:32]
+                )
+                merged_updates = {
+                    **updates,
+                    "google_cookies": merged_cookies,
+                    "st": merged_st,
+                }
+                saved = await self.db.update_token_if_cookie_matches(
+                    token_id,
+                    latest_cookies,
+                    preserve_confirmed_paygate_tier=preserve_tier_in_db,
+                    expected_email=getattr(token, "email", None),
+                    expected_login_account=getattr(token, "login_account", None),
+                    restore_cookie_expired_quarantine=True,
+                    **merged_updates,
+                )
+                if saved:
+                    cookies = merged_cookies
+                    new_st = merged_st
+                    debug_logger.log_ops(
+                        f"[COOKIE_REFRESH] Token {token_id}: 并发请求更新了易变 Cookie，已按时间戳合并保留最新轮换态",
+                        level="info",
+                    )
+                    break
         if not saved:
             raise RuntimeError("Cookie 在刷新期间已更新，请使用最新登录态重试")
         self._mark_at_valid(token_id)
@@ -1800,7 +1905,7 @@ class TokenManager:
             updated = True
         if updated:
             self._clear_at_validation_cache(token_id)
-            debug_logger.log_warning(
+            debug_logger.log_ops(
                 f"[SESSION_QUARANTINE] Token {token_id} ({token.email}) quarantined "
                 f"due to fatal session auth error: {error_text[:200]}"
             )
@@ -1838,7 +1943,7 @@ class TokenManager:
             )
             if quarantined:
                 self._clear_at_validation_cache(token_id)
-                debug_logger.log_warning(
+                debug_logger.log_ops(
                     f"[SESSION_QUARANTINE] Token {token_id} ({token.email}) auto-quarantined "
                     f"on fatal cookie refresh failure: {str(error)[:200]}"
                 )
@@ -1919,7 +2024,7 @@ class TokenManager:
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             await self._record_cookie_refresh_failure(token, error)
-            debug_logger.log_warning(f"[COOKIE_REFRESH] Token {token_id}: 协议刷新失败 - {exc}")
+            debug_logger.log_ops(f"[COOKIE_REFRESH] Token {token_id}: 协议刷新失败 - {exc}")
             return None
 
     async def _try_refresh_st(self, token_id: int, token: Token) -> Optional[str]:
@@ -1947,7 +2052,7 @@ class TokenManager:
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             await self._record_cookie_refresh_failure(token, error)
-            debug_logger.log_warning(f"[COOKIE_REFRESH] Token {token_id}: 浏览器刷新失败 - {error}")
+            debug_logger.log_ops(f"[COOKIE_REFRESH] Token {token_id}: 浏览器刷新失败 - {error}")
             return None
 
     async def refresh_cookies(self, token_id: int) -> bool:

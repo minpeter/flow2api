@@ -2,6 +2,7 @@
 
 import json
 import logging
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, Optional
@@ -286,6 +287,24 @@ class DebugLogger:
             self.logger.warning(f"⚠️  [{self._format_timestamp()}] {message}")
         except Exception as e:
             self.logger.error(f"Error logging warning: {e}")
+
+    def log_ops(self, message: str, *, level: str = "warning"):
+        """Always emit critical operational/auth events to stderr (journald) and delegate to debug_logger."""
+        normalized_level = str(level or "warning").strip().upper()
+        try:
+            print(
+                f"[{normalized_level}] [{self._format_timestamp()}] {message}",
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception:
+            pass
+        if normalized_level == "ERROR":
+            self.log_error(message)
+        elif normalized_level == "INFO":
+            self.log_info(message)
+        else:
+            self.log_warning(message)
 
 
 # Global debug logger instance

@@ -1362,6 +1362,175 @@ class ProtocolCookieMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cookies["OSID"].domain, "flow.google.com")
         self.assertFalse(cookies["OSID"].domain_specified)
 
+    async def test_save_refreshed_cookies_merges_concurrent_same_session_sidcc_update(
+        self,
+    ):
+        from src.services.browser_cookie_utils import (
+            is_same_google_session_cookies,
+            merge_same_session_google_cookies,
+        )
+
+        def _make_jar(*, sid: str, psidts: str, psidts_exp: int, sidcc: str, sidcc_exp: int, psidts_ho: bool = True):
+            return json.dumps(
+                [
+                    {
+                        "name": "SID",
+                        "value": sid,
+                        "domain": ".google.com",
+                        "hostOnly": False,
+                        "path": "/",
+                        "secure": False,
+                        "httpOnly": False,
+                        "expires": 1900000000,
+                    },
+                    {
+                        "name": "__Secure-1PSID",
+                        "value": f"1p-{sid}",
+                        "domain": ".google.com",
+                        "hostOnly": False,
+                        "path": "/",
+                        "secure": True,
+                        "httpOnly": True,
+                        "expires": 1900000000,
+                    },
+                    {
+                        "name": "__Secure-1PSIDTS",
+                        "value": psidts,
+                        "domain": ".google.com",
+                        "hostOnly": False,
+                        "path": "/",
+                        "secure": True,
+                        "httpOnly": psidts_ho,
+                        "expires": psidts_exp,
+                    },
+                    {
+                        "name": "SIDCC",
+                        "value": sidcc,
+                        "domain": ".google.com",
+                        "hostOnly": False,
+                        "path": "/",
+                        "secure": False,
+                        "httpOnly": False,
+                        "expires": sidcc_exp,
+                    },
+                    {
+                        "name": "OSID",
+                        "value": "flow-osid-1",
+                        "domain": "flow.google.com",
+                        "hostOnly": True,
+                        "path": "/",
+                        "secure": True,
+                        "httpOnly": True,
+                        "expires": 1900000000,
+                    },
+                ],
+                separators=(",", ":"),
+            )
+
+        base_cookies = _make_jar(
+            sid="sid-A", psidts="ts-old", psidts_exp=1829300100, sidcc="cc-old", sidcc_exp=1829300100
+        )
+        concurrent_rpc_cookies = _make_jar(
+            sid="sid-A", psidts="ts-old", psidts_exp=1829300100, sidcc="cc-newest", sidcc_exp=1829300500
+        )
+        rotated_cookies = _make_jar(
+            sid="sid-A", psidts="ts-rotated", psidts_exp=1829300900, sidcc="cc-mid", sidcc_exp=1829300200, psidts_ho=False
+        )
+        different_login_cookies = _make_jar(
+            sid="sid-B-new-login", psidts="ts-new-login", psidts_exp=1829301000, sidcc="cc-new-login", sidcc_exp=1829301000
+        )
+
+        self.assertTrue(is_same_google_session_cookies(base_cookies, concurrent_rpc_cookies))
+        self.assertFalse(is_same_google_session_cookies(base_cookies, different_login_cookies))
+
+        token_id = await self.db.add_token(
+            Token(
+                st="frontend-base",
+                at="flow-frontend-cookie",
+                email="race@example.com",
+                login_account="race@example.com",
+                google_cookies=base_cookies,
+                is_active=True,
+            )
+        )
+        snapshot_before_race = await self.db.get_token(token_id)
+
+        # Concurrent live RPC updates SIDCC in DB while protocol_loginer is in flight.
+        await self.db.update_token(token_id, google_cookies=concurrent_rpc_cookies)
+
+        flow = MagicMock()
+        flow.FRONTEND_ACCESS_TOKEN = "flow-frontend-cookie"
+        flow.proxy_manager = None
+        manager = TokenManager(self.db, flow)
+        manager._st_to_at_for_token = AsyncMock(
+            return_value={
+                "access_token": "flow-frontend-cookie",
+                "expires": None,
+                "google_cookies": rotated_cookies,
+            }
+        )
+
+        new_st = await manager._save_refreshed_cookies(
+            token_id,
+            snapshot_before_race,
+            {"email": "race@example.com", "google_cookies": rotated_cookies},
+        )
+        self.assertTrue(new_st.startswith("frontend-"))
+
+        saved_token = await self.db.get_token(token_id)
+        by_name = {c["name"]: c for c in json.loads(saved_token.google_cookies)}
+        self.assertEqual(by_name["__Secure-1PSIDTS"]["value"], "ts-rotated")
+        self.assertTrue(by_name["__Secure-1PSIDTS"]["httpOnly"])
+        self.assertEqual(by_name["SIDCC"]["value"], "cc-newest")
+        self.assertEqual(saved_token.last_st_refresh_result, "success")
+
+        # Verify a genuine new login push (different SID) is STILL rejected by CAS.
+        snapshot_after = await self.db.get_token(token_id)
+        await self.db.update_token(token_id, google_cookies=different_login_cookies)
+        with self.assertRaisesRegex(RuntimeError, "Cookie 在刷新期间已更新"):
+            await manager._save_refreshed_cookies(
+                token_id,
+                snapshot_after,
+                {"email": "race@example.com", "google_cookies": rotated_cookies},
+            )
+
+        # Verify persist_rotated_cookies merges newer SIDCC without rolling back newer 1PSIDTS.
+        slow_rpc_output = _make_jar(
+            sid="sid-B-new-login",
+            psidts="ts-stale",
+            psidts_exp=1829300001,
+            sidcc="cc-ultra-fresh",
+            sidcc_exp=1829309999,
+        )
+        token_for_rpc = snapshot_after.model_copy(
+            update={"google_cookies": different_login_cookies}
+        )
+        # Simulate base_cookies mismatching DB because another refresh already updated DB.
+        stale_base = _make_jar(
+            sid="sid-B-new-login",
+            psidts="ts-stale",
+            psidts_exp=1829300001,
+            sidcc="cc-older",
+            sidcc_exp=1829300001,
+        )
+        manager._latest_google_cookies = MagicMock(return_value=slow_rpc_output)
+        persisted = await manager.persist_rotated_cookies(token_for_rpc, original_cookies=stale_base)
+        self.assertIsNotNone(persisted)
+        merged_after_rpc = {
+            c["name"]: c for c in json.loads((await self.db.get_token(token_id)).google_cookies)
+        }
+        self.assertEqual(merged_after_rpc["__Secure-1PSIDTS"]["value"], "ts-new-login")
+        self.assertEqual(merged_after_rpc["SIDCC"]["value"], "cc-ultra-fresh")
+        # Direct sanity check on helper
+        direct = {
+            c["name"]: c
+            for c in json.loads(
+                merge_same_session_google_cookies(different_login_cookies, slow_rpc_output)
+            )
+        }
+        self.assertEqual(direct["__Secure-1PSIDTS"]["value"], "ts-new-login")
+        self.assertEqual(direct["SIDCC"]["value"], "cc-ultra-fresh")
+
 
 if __name__ == "__main__":
     unittest.main()

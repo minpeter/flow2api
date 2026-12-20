@@ -268,7 +268,7 @@ class ProtocolLogin:
             status = getattr(response, "status_code", None)
             result["status_code"] = status
             if status is not None and status >= 400:
-                debug_logger.log_warning(
+                debug_logger.log_ops(
                     f"[PROTOCOL_LOGIN] RotateCookies 返回 HTTP {status}，继续校验 Flow 登录态"
                 )
             elif status == 200:
@@ -298,9 +298,9 @@ class ProtocolLogin:
                         )
                         result["warning"] = warning
                         if emit_warning:
-                            debug_logger.log_warning(f"[PROTOCOL_LOGIN] {warning}")
+                            debug_logger.log_ops(f"[PROTOCOL_LOGIN] {warning}")
         except Exception as exc:
-            debug_logger.log_warning(
+            debug_logger.log_ops(
                 f"[PROTOCOL_LOGIN] RotateCookies 轮换异常，继续校验 Flow 登录态: {exc}"
             )
         return result

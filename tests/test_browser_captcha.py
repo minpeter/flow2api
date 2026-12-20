@@ -247,6 +247,40 @@ class BrowserCaptchaTests(unittest.IsolatedAsyncioTestCase):
             asyncio.run(service._get_warmup_token_specs()), [(3, "http://proxy")]
         )
 
+    async def test_install_rotate_cookies_guard_aborts_rotate_cookies_urls(self):
+        from src.services.browser_captcha import _ROTATE_COOKIES_URL_RE
+
+        self.assertIsNotNone(
+            _ROTATE_COOKIES_URL_RE.match("https://accounts.google.com/RotateCookies")
+        )
+        self.assertIsNotNone(
+            _ROTATE_COOKIES_URL_RE.match(
+                "https://accounts.google.com/RotateCookiesPage?origin=https://flow.google.com&og_ex=%5B%5D"
+            )
+        )
+        self.assertIsNone(
+            _ROTATE_COOKIES_URL_RE.match("https://accounts.google.com/ListAccounts")
+        )
+        self.assertIsNone(
+            _ROTATE_COOKIES_URL_RE.match("https://flow.google.com/projects")
+        )
+
+        browser = object.__new__(TokenBrowser)
+        browser.token_id = 0
+        registered = []
+
+        async def fake_route(pattern, handler):
+            registered.append((pattern, handler))
+
+        context = types.SimpleNamespace(route=fake_route)
+        await browser._install_rotate_cookies_guard(context)
+        self.assertEqual(len(registered), 1)
+        self.assertEqual(registered[0][0], _ROTATE_COOKIES_URL_RE)
+
+        fake_route_obj = types.SimpleNamespace(abort=AsyncMock())
+        await registered[0][1](fake_route_obj)
+        fake_route_obj.abort.assert_awaited_once_with("blockedbyclient")
+
 
 if __name__ == "__main__":
     unittest.main()

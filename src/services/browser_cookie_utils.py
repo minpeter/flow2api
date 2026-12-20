@@ -689,3 +689,158 @@ def build_cookie_signature(
         cookies, ensure_ascii=True, sort_keys=True, separators=(",", ":")
     )
     return hashlib.sha256(stable_payload.encode("utf-8")).hexdigest()
+
+
+CORE_GOOGLE_SESSION_IDENTITY_COOKIE_NAMES = frozenset(
+    {"SID", "__Secure-1PSID", "__Secure-3PSID"}
+)
+ROTATED_GOOGLE_SESSION_COOKIE_NAMES = frozenset(
+    {
+        "__Secure-1PSIDTS",
+        "__Secure-3PSIDTS",
+        "SIDCC",
+        "__Secure-1PSIDCC",
+        "__Secure-3PSIDCC",
+    }
+)
+
+
+def _extract_raw_cookie_items(raw_cookie: Any) -> List[Dict[str, Any]]:
+    """Parse a JSON cookie payload while preserving original storage fields."""
+    normalized = normalize_cookie_storage_text(raw_cookie)
+    if not normalized:
+        return []
+    if normalized[:1] in {"[", "{"}:
+        try:
+            payload = json.loads(normalized)
+        except Exception:
+            payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("cookies"), list):
+            payload = payload["cookies"]
+        elif isinstance(payload, dict):
+            payload = [payload]
+        if isinstance(payload, list):
+            items: List[Dict[str, Any]] = []
+            for item in payload:
+                if not isinstance(item, dict) or is_partitioned_cookie(item):
+                    continue
+                name = str(item.get("name") or "").strip()
+                if not name or is_ephemeral_recaptcha_cookie(name):
+                    continue
+                items.append(dict(item))
+            return items
+    return parse_browser_cookie_payload(normalized)
+
+
+def _cookie_merge_key(item: Mapping[str, Any]) -> tuple[str, str, str]:
+    name = str(item.get("name") or "").strip()
+    raw_domain = str(item.get("domain") or "").strip()
+    if not raw_domain:
+        raw_domain = str(
+            urlparse(str(item.get("url") or DEFAULT_COOKIE_URL)).hostname or ""
+        ).strip()
+    domain = raw_domain.lstrip(".").lower()
+    path = str(item.get("path") or "/").strip() or "/"
+    return name, domain, path
+
+
+def _cookie_numeric_expires(item: Mapping[str, Any]) -> Optional[float]:
+    raw = item.get("expires", item.get("expirationDate"))
+    if raw in (None, ""):
+        return None
+    try:
+        value = float(raw)
+        return value if value > 0 else None
+    except Exception:
+        return None
+
+
+def _extract_core_google_session_identity(raw_cookie: Any) -> Dict[str, str]:
+    """Extract immutable core Google session cookies (SID / 1PSID / 3PSID)."""
+    identity: Dict[str, str] = {}
+    for item in _extract_raw_cookie_items(raw_cookie):
+        name, domain, _ = _cookie_merge_key(item)
+        if name not in CORE_GOOGLE_SESSION_IDENTITY_COOKIE_NAMES:
+            continue
+        if domain != "google.com" and not domain.endswith(".google.com"):
+            continue
+        value = str(item.get("value") or "").strip()
+        if value:
+            identity[name] = value
+    return identity
+
+
+def is_same_google_session_cookies(cookies_a: Any, cookies_b: Any) -> bool:
+    """Return True when both cookie jars belong to the exact same Google login session.
+
+    Requires at least one core Google session cookie (``SID``, ``__Secure-1PSID``,
+    or ``__Secure-3PSID``) in both jars and exact equality across the same set of
+    core session cookie names. Minimal synthetic fixtures without core Google
+    session cookies return False so strict CAS rejection is preserved.
+    """
+    id_a = _extract_core_google_session_identity(cookies_a)
+    id_b = _extract_core_google_session_identity(cookies_b)
+    if not id_a or not id_b:
+        return False
+    return id_a == id_b
+
+
+def merge_same_session_google_cookies(
+    current_storage: Any,
+    incoming_storage: Any,
+    *,
+    prefer_incoming_names: Iterable[str] = (),
+) -> str:
+    """Monotonically merge two cookie jars from the same Google session.
+
+    For each ``(name, normalized_domain, path)`` key, picks whichever entry has a
+    strictly newer ``expires`` timestamp so a concurrent RPC updating ``SIDCC``
+    never discards or rolls back a freshly rotated ``__Secure-1PSIDTS`` (and vice
+    versa). Preserves ``httpOnly=True`` and ``sameSite`` metadata across merges.
+    """
+    prefer_set = {str(n).strip() for n in prefer_incoming_names if str(n).strip()}
+    current_items = _extract_raw_cookie_items(current_storage)
+    incoming_items = _extract_raw_cookie_items(incoming_storage)
+    if not current_items:
+        return normalize_cookie_storage_text(incoming_storage)
+    if not incoming_items:
+        return normalize_cookie_storage_text(current_storage)
+
+    merged_by_key: Dict[tuple[str, str, str], Dict[str, Any]] = {}
+    ordered_keys: List[tuple[str, str, str]] = []
+
+    for item in current_items:
+        key = _cookie_merge_key(item)
+        if key not in merged_by_key:
+            ordered_keys.append(key)
+        merged_by_key[key] = dict(item)
+
+    for inc_item in incoming_items:
+        key = _cookie_merge_key(inc_item)
+        cur_item = merged_by_key.get(key)
+        if cur_item is None:
+            ordered_keys.append(key)
+            merged_by_key[key] = dict(inc_item)
+            continue
+
+        cur_exp = _cookie_numeric_expires(cur_item)
+        inc_exp = _cookie_numeric_expires(inc_item)
+        if inc_exp is not None and (cur_exp is None or inc_exp > cur_exp):
+            winner, loser = dict(inc_item), cur_item
+        elif cur_exp is not None and (inc_exp is None or cur_exp > inc_exp):
+            winner, loser = dict(cur_item), inc_item
+        elif key[0] in prefer_set:
+            winner, loser = dict(inc_item), cur_item
+        else:
+            winner, loser = dict(cur_item), inc_item
+
+        if bool(loser.get("httpOnly")) and not bool(winner.get("httpOnly")):
+            winner["httpOnly"] = True
+        if loser.get("sameSite") and not winner.get("sameSite"):
+            winner["sameSite"] = loser["sameSite"]
+        if key[0].startswith(("__Secure-", "__Host-")):
+            winner["secure"] = True
+        merged_by_key[key] = winner
+
+    merged = [merged_by_key[k] for k in ordered_keys]
+    return json.dumps(merged, ensure_ascii=False, separators=(",", ":"))
