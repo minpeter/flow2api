@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 import asyncio
 import base64
 import binascii
+import hashlib
 import ipaddress
 import json
 import mimetypes
@@ -52,6 +53,7 @@ from ..core.models import (
 )
 from ..services.egress_failover import is_proxy_transport_error
 from ..services.generation_handler import (
+    _ACTIVE_VIDEO_JOB_CALLBACKS,
     MAX_TOKEN_FAILOVER_ATTEMPTS,
     MODEL_CONFIG,
     GenerationHandler,
@@ -117,12 +119,13 @@ SSE_KEEPALIVE_INTERVAL_SECONDS = 15.0
 # Idempotency-Key deduplication & recent generation recovery caches
 _IDEMPOTENCY_TTL_SECONDS = 3600.0
 _IDEMPOTENCY_MAX_ENTRIES = 500
-_IDEMPOTENCY_CACHE: "OrderedDict[str, tuple[float, int, Dict[str, Any]]]" = OrderedDict()
-_IDEMPOTENCY_INFLIGHT: Dict[str, asyncio.Future] = {}
+_IDEMPOTENCY_CACHE: "OrderedDict[str, tuple[float, int, Dict[str, Any], str]]" = OrderedDict()
+_IDEMPOTENCY_INFLIGHT: Dict[str, tuple[str, asyncio.Future]] = {}
 _GENERATION_RESULTS_CACHE: "OrderedDict[str, tuple[float, Dict[str, Any]]]" = OrderedDict()
 
-# Active background tasks for OpenAI /v1/videos async job API
+# Active background tasks & upstream metadata for OpenAI /v1/videos async job API
 _ACTIVE_VIDEO_JOBS: Dict[str, asyncio.Task] = {}
+_ACTIVE_VIDEO_JOB_META: Dict[str, Dict[str, Any]] = {}
 _SHARED_MEDIA_SESSION_LOOP: Optional[asyncio.AbstractEventLoop] = None
 
 
@@ -1857,16 +1860,110 @@ def _get_idempotency_key(raw_request: Optional[Request]) -> Optional[str]:
     headers = getattr(raw_request, "headers", None)
     if not headers:
         return None
-    val = headers.get("idempotency-key") or headers.get("Idempotency-Key")
+    val = (
+        headers.get("idempotency-key")
+        or headers.get("Idempotency-Key")
+        or headers.get("x-flow-request-id")
+        or headers.get("X-Flow-Request-ID")
+        or headers.get("X-Flow-Request-Id")
+    )
+    if not val and hasattr(headers, "items"):
+        for hk, hv in headers.items():
+            lower_hk = str(hk or "").strip().lower()
+            if lower_hk in {"idempotency-key", "x-flow-request-id"} and str(hv or "").strip():
+                val = hv
+                break
     cleaned = str(val or "").strip()
     return cleaned[:128] if cleaned else None
+
+
+def _get_idempotency_db():
+    handler = generation_handler
+    if handler is None:
+        return None
+    db = getattr(handler, "db", None)
+    if db is None:
+        tm = getattr(handler, "token_manager", None)
+        db = getattr(tm, "db", None) if tm is not None else None
+    if db is None:
+        return None
+    # Guard against MagicMock DBs in isolated unit tests that don't implement real async coroutines
+    getter = getattr(db, "get_idempotency_record", None)
+    if getter is None or not inspect.iscoroutinefunction(getter):
+        return None
+    return db
+
+
+async def _compute_idempotency_request_hash(
+    scope: str,
+    request_payload: Any,
+    raw_request: Optional[Request],
+) -> str:
+    if request_payload is not None:
+        try:
+            canonical = json.dumps(
+                request_payload,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                default=str,
+            )
+            return hashlib.sha256(f"{scope}:{canonical}".encode("utf-8")).hexdigest()
+        except Exception:
+            return hashlib.sha256(
+                f"{scope}:{repr(request_payload)}".encode("utf-8", errors="ignore")
+            ).hexdigest()
+
+    if raw_request is not None:
+        body_fn = getattr(raw_request, "body", None)
+        if callable(body_fn):
+            try:
+                raw_body = body_fn()
+                if inspect.isawaitable(raw_body):
+                    raw_body = await raw_body
+                if isinstance(raw_body, (bytes, bytearray)) and raw_body:
+                    try:
+                        parsed = json.loads(raw_body.decode("utf-8"))
+                        canonical = json.dumps(
+                            parsed,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                            default=str,
+                        )
+                        return hashlib.sha256(
+                            f"{scope}:{canonical}".encode("utf-8")
+                        ).hexdigest()
+                    except Exception:
+                        return hashlib.sha256(
+                            f"{scope}:".encode("utf-8") + bytes(raw_body)
+                        ).hexdigest()
+            except Exception:
+                pass
+    return ""
+
+
+def _build_idempotency_conflict_response(idem_key: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={
+            "error": {
+                "message": (
+                    f"Idempotency key '{idem_key}' has already been used with a "
+                    "different request payload"
+                ),
+                "type": "invalid_request_error",
+                "code": "idempotency_conflict",
+            }
+        },
+    )
 
 
 def _prune_idempotency_caches(now: Optional[float] = None) -> None:
     ts = now if now is not None else time.monotonic()
     expired_idem = [
-        k for k, (saved_at, _, _) in _IDEMPOTENCY_CACHE.items()
-        if ts - saved_at > _IDEMPOTENCY_TTL_SECONDS
+        k for k, entry in _IDEMPOTENCY_CACHE.items()
+        if ts - entry[0] > _IDEMPOTENCY_TTL_SECONDS
     ]
     for k in expired_idem:
         _IDEMPOTENCY_CACHE.pop(k, None)
@@ -1900,29 +1997,68 @@ async def _run_with_idempotency(
     scope: str,
     raw_request: Optional[Request],
     executor,
+    *,
+    request_payload: Any = None,
 ) -> JSONResponse:
-    """Execute a JSON endpoint with Idempotency-Key deduplication and in-flight coalescing."""
+    """Execute a JSON endpoint with SQLite-backed Idempotency-Key / X-Flow-Request-ID deduplication,
+    payload-hash conflict detection (409 Conflict), and in-flight coalescing."""
     idem_key = _get_idempotency_key(raw_request)
     if not idem_key:
         resp = await executor()
         return resp
 
     cache_key = f"{scope}:{idem_key}"
+    request_hash = await _compute_idempotency_request_hash(
+        scope, request_payload, raw_request
+    )
     now = time.monotonic()
     _prune_idempotency_caches(now)
 
+    # L1 in-memory cache check
     cached = _IDEMPOTENCY_CACHE.get(cache_key)
     if cached is not None:
-        _, status_code, body = cached
+        _, status_code, body, stored_hash = (
+            cached if len(cached) == 4 else (cached[0], cached[1], cached[2], "")
+        )
+        if stored_hash and request_hash and stored_hash != request_hash:
+            return _build_idempotency_conflict_response(idem_key)
         return JSONResponse(
             status_code=status_code,
             content=body,
             headers={"X-Idempotent-Replay": "true"},
         )
 
-    inflight = _IDEMPOTENCY_INFLIGHT.get(cache_key)
-    if inflight is not None:
-        status_code, body = await asyncio.shield(inflight)
+    # L2 SQLite persistence check (survives restarts)
+    db = _get_idempotency_db()
+    if db is not None:
+        try:
+            persisted = await db.get_idempotency_record(cache_key)
+        except Exception as exc:
+            debug_logger.log_warning(f"[IDEMPOTENCY] DB lookup failed: {exc}")
+            persisted = None
+        if isinstance(persisted, dict):
+            stored_hash = str(persisted.get("request_hash") or "")
+            if stored_hash and request_hash and stored_hash != request_hash:
+                return _build_idempotency_conflict_response(idem_key)
+            status_code = int(persisted.get("status_code") or 200)
+            body = persisted.get("response_body") or {}
+            _IDEMPOTENCY_CACHE[cache_key] = (now, status_code, body, stored_hash)
+            _record_generation_result_cache(idem_key, body)
+            if isinstance(body, dict) and body.get("id"):
+                _record_generation_result_cache(str(body["id"]), body)
+            return JSONResponse(
+                status_code=status_code,
+                content=body,
+                headers={"X-Idempotent-Replay": "true"},
+            )
+
+    # In-flight coalescing check
+    inflight_entry = _IDEMPOTENCY_INFLIGHT.get(cache_key)
+    if inflight_entry is not None:
+        inflight_hash, inflight_fut = inflight_entry
+        if inflight_hash and request_hash and inflight_hash != request_hash:
+            return _build_idempotency_conflict_response(idem_key)
+        status_code, body = await asyncio.shield(inflight_fut)
         return JSONResponse(
             status_code=status_code,
             content=body,
@@ -1931,7 +2067,7 @@ async def _run_with_idempotency(
 
     loop = asyncio.get_running_loop()
     fut: asyncio.Future = loop.create_future()
-    _IDEMPOTENCY_INFLIGHT[cache_key] = fut
+    _IDEMPOTENCY_INFLIGHT[cache_key] = (request_hash, fut)
     try:
         resp = await executor()
         if isinstance(resp, JSONResponse):
@@ -1950,10 +2086,28 @@ async def _run_with_idempotency(
             return resp
 
         if 200 <= status_code < 300:
-            _IDEMPOTENCY_CACHE[cache_key] = (time.monotonic(), status_code, body)
+            _IDEMPOTENCY_CACHE[cache_key] = (
+                time.monotonic(),
+                status_code,
+                body,
+                request_hash,
+            )
             _record_generation_result_cache(idem_key, body)
             if isinstance(body, dict) and body.get("id"):
                 _record_generation_result_cache(str(body["id"]), body)
+            if db is not None:
+                try:
+                    await db.upsert_idempotency_record(
+                        cache_key=cache_key,
+                        scope=scope,
+                        idem_key=idem_key,
+                        request_hash=request_hash,
+                        status_code=status_code,
+                        response_body=body,
+                        ttl_seconds=_IDEMPOTENCY_TTL_SECONDS,
+                    )
+                except Exception as exc:
+                    debug_logger.log_warning(f"[IDEMPOTENCY] DB persist failed: {exc}")
         if not fut.done():
             fut.set_result((status_code, body))
         return resp
@@ -1962,7 +2116,8 @@ async def _run_with_idempotency(
             fut.set_exception(exc)
         raise
     finally:
-        if _IDEMPOTENCY_INFLIGHT.get(cache_key) is fut:
+        current = _IDEMPOTENCY_INFLIGHT.get(cache_key)
+        if current is not None and current[1] is fut:
             _IDEMPOTENCY_INFLIGHT.pop(cache_key, None)
 
 
@@ -2087,7 +2242,12 @@ async def create_chat_completion(
                 _record_generation_result_cache(str(payload["id"]), payload)
             return _build_openai_json_response(payload)
 
-        return await _run_with_idempotency("chat", raw_request, _execute_non_stream)
+        return await _run_with_idempotency(
+            "chat",
+            raw_request,
+            _execute_non_stream,
+            request_payload=request.model_dump(exclude_none=True),
+        )
 
     except HTTPException:
         raise
@@ -2231,9 +2391,16 @@ def _resolve_openai_images_model_and_ratio(
         or _normalize_image_aspect_ratio_enum(size_key)
     )
 
-    # Upgrade to -2k / -4k model variant if explicitly requested via quality or size
+    # Upgrade to -2k / -4k / -8k model variant if explicitly requested via quality or size
     want_suffix = None
-    if quality_key in {"4k", "ultra"} or "4096" in size_key or size_key == "4k":
+    if (
+        quality_key in {"8k", "8k_ultra", "max"}
+        or "8192" in size_key
+        or "7680" in size_key
+        or size_key == "8k"
+    ):
+        want_suffix = "-8k"
+    elif quality_key in {"4k", "ultra"} or "4096" in size_key or size_key == "4k":
         want_suffix = "-4k"
     elif quality_key in {"hd", "high", "2k"} or "2048" in size_key or size_key == "2k":
         want_suffix = "-2k"
@@ -2261,13 +2428,14 @@ async def _execute_openai_images_request(
     output_format: Optional[str] = None,
     project_id: Optional[str] = None,
     project_name: Optional[str] = None,
+    segment_edits: Optional[List[Any]] = None,
 ):
     drain_err = _check_generation_drain()
     if drain_err is not None:
         return _build_openai_drain_response(drain_err)
 
     cleaned_prompt = str(prompt or "").strip()
-    if not cleaned_prompt:
+    if not cleaned_prompt and not (segment_edits and images):
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
     if output_format is not None and str(output_format).strip():
@@ -2347,6 +2515,8 @@ async def _execute_openai_images_request(
             "count": batch_size,
             "seed": batch_seed,
         }
+        if segment_edits is not None:
+            collect_kwargs["segment_edits"] = segment_edits
         if raw_model:
             collect_kwargs["requested_model"] = raw_model
         if project_id:
@@ -2468,7 +2638,12 @@ async def create_image_generation(
             project_name=request.project_name,
         )
 
-    return await _run_with_idempotency("images_gen", raw_request, _exec)
+    return await _run_with_idempotency(
+        "images_gen",
+        raw_request,
+        _exec,
+        request_payload=request.model_dump(exclude_none=True),
+    )
 
 
 async def _read_upload_image_bytes(upload_obj: Any, *, field_name: str) -> bytes:
@@ -2513,6 +2688,7 @@ async def create_image_edit(
     seed: Optional[int] = None
     project_id: Optional[str] = None
     project_name: Optional[str] = None
+    segment_edits: Optional[List[Any]] = None
 
     if "application/json" in content_type:
         try:
@@ -2540,6 +2716,18 @@ async def create_image_edit(
                 seed = None
         project_id = body.get("project_id") or body.get("projectId")
         project_name = body.get("project_name") or body.get("projectName")
+        raw_segment_edits = (
+            body.get("segment_edits")
+            if body.get("segment_edits") is not None
+            else body.get("segmentEdits")
+        )
+        if raw_segment_edits is not None:
+            if not isinstance(raw_segment_edits, list):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Parameter 'segment_edits' must be a list",
+                )
+            segment_edits = raw_segment_edits
 
         img_items: List[Any] = []
         if body.get("images") is not None:
@@ -2605,6 +2793,21 @@ async def create_image_edit(
             str(form.get("project_name") or form.get("projectName") or "").strip()
             or None
         )
+        raw_segment_edits_form = form.get("segment_edits") or form.get("segmentEdits")
+        if raw_segment_edits_form is not None and str(raw_segment_edits_form).strip() != "":
+            try:
+                parsed_seg = json.loads(str(raw_segment_edits_form))
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid JSON in 'segment_edits': {exc}",
+                ) from exc
+            if not isinstance(parsed_seg, list):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Parameter 'segment_edits' must be a JSON array",
+                )
+            segment_edits = parsed_seg
 
         img_entries = list(form.getlist("image")) + list(form.getlist("image[]"))
         for entry in img_entries:
@@ -2617,7 +2820,7 @@ async def create_image_edit(
         raise HTTPException(
             status_code=400, detail="At least one source image must be provided"
         )
-    if not prompt:
+    if not prompt and not segment_edits:
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
     if mask_bytes is not None:
@@ -2628,21 +2831,44 @@ async def create_image_edit(
             "region indicated by the final reference mask image while preserving all other areas.]"
         )
 
-    return await _execute_openai_images_request(
-        raw_model=raw_model,
-        prompt=prompt,
-        images=raw_images,
-        n=n,
-        size=size,
-        quality=quality,
-        response_format=response_format,
-        thinking_level=thinking_level,
-        aspect_ratio_explicit=aspect_ratio_explicit,
-        raw_request=raw_request,
-        seed=seed,
-        output_format=output_format,
-        project_id=project_id,
-        project_name=project_name,
+    idem_payload = {
+        "model": raw_model,
+        "prompt": prompt,
+        "n": n,
+        "size": size,
+        "quality": quality,
+        "response_format": response_format,
+        "output_format": output_format,
+        "thinking_level": thinking_level,
+        "aspect_ratio": aspect_ratio_explicit,
+        "seed": seed,
+        "project_id": project_id,
+        "project_name": project_name,
+        "segment_edits": segment_edits,
+        "image_hashes": [hashlib.sha256(b).hexdigest() for b in raw_images],
+    }
+
+    async def _exec_edit() -> JSONResponse:
+        return await _execute_openai_images_request(
+            raw_model=raw_model,
+            prompt=prompt,
+            images=raw_images,
+            n=n,
+            size=size,
+            quality=quality,
+            response_format=response_format,
+            thinking_level=thinking_level,
+            aspect_ratio_explicit=aspect_ratio_explicit,
+            raw_request=raw_request,
+            seed=seed,
+            output_format=output_format,
+            project_id=project_id,
+            project_name=project_name,
+            segment_edits=segment_edits,
+        )
+
+    return await _run_with_idempotency(
+        "images_edit", raw_request, _exec_edit, request_payload=idem_payload
     )
 
 
@@ -2680,33 +2906,44 @@ async def generate_content(
 
         request_base_url = _get_request_base_url(raw_request)
 
-        payload = _enrich_payload_with_direct_url(
-            _parse_handler_result(
-                await _collect_non_stream_result(
-                    normalized.model,
-                    normalized.prompt,
-                    normalized.images,
-                    base_url_override=request_base_url,
-                    video_media_id=normalized.video_media_id,
-                    thinking_level=normalized.thinking_level,
-                    segment_edits=normalized.segment_edits,
-                    aspect_ratio_override=normalized.aspect_ratio_override,
-                    count=normalized.count,
-                    seed=normalized.seed,
-                    video_bytes=normalized.video_bytes,
-                    video_mime_type=normalized.video_mime_type,
-                    video_duration_seconds=normalized.video_duration_seconds,
-                    requested_model=normalized.requested_model,
-                    project_id_override=normalized.project_id,
-                    project_name_override=normalized.project_name,
+        async def _execute_gemini() -> JSONResponse:
+            payload = _enrich_payload_with_direct_url(
+                _parse_handler_result(
+                    await _collect_non_stream_result(
+                        normalized.model,
+                        normalized.prompt,
+                        normalized.images,
+                        base_url_override=request_base_url,
+                        video_media_id=normalized.video_media_id,
+                        thinking_level=normalized.thinking_level,
+                        segment_edits=normalized.segment_edits,
+                        aspect_ratio_override=normalized.aspect_ratio_override,
+                        count=normalized.count,
+                        seed=normalized.seed,
+                        video_bytes=normalized.video_bytes,
+                        video_mime_type=normalized.video_mime_type,
+                        video_duration_seconds=normalized.video_duration_seconds,
+                        requested_model=normalized.requested_model,
+                        project_id_override=normalized.project_id,
+                        project_name_override=normalized.project_name,
+                    )
                 )
             )
-        )
-        if "error" in payload:
-            return _build_gemini_error_response_from_handler(payload)
+            if "error" in payload:
+                return _build_gemini_error_response_from_handler(payload)
 
-        return JSONResponse(
-            content=await _build_gemini_success_payload(payload, normalized.model)
+            return JSONResponse(
+                content=await _build_gemini_success_payload(payload, normalized.model)
+            )
+
+        return await _run_with_idempotency(
+            "gemini_gen",
+            raw_request,
+            _execute_gemini,
+            request_payload={
+                "model": model,
+                **request.model_dump(exclude_none=True),
+            },
         )
 
     except HTTPException as exc:
@@ -4652,6 +4889,20 @@ async def get_generation_result(
     handler = _ensure_generation_handler()
     db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
     if db is not None:
+        if hasattr(db, "get_idempotency_record_by_key") and inspect.iscoroutinefunction(
+            getattr(db, "get_idempotency_record_by_key", None)
+        ):
+            idem_row = await db.get_idempotency_record_by_key(cleaned_id)
+            if isinstance(idem_row, dict):
+                return JSONResponse(
+                    content={
+                        "id": cleaned_id,
+                        "status": "completed",
+                        "status_code": idem_row.get("status_code", 200),
+                        "source": "idempotency_store",
+                        "result": idem_row.get("response_body") or {},
+                    }
+                )
         if hasattr(db, "get_task"):
             task = await db.get_task(cleaned_id)
             if task is not None:
@@ -4722,6 +4973,84 @@ def _serialize_openai_video_job(task: Task) -> Dict[str, Any]:
     return job
 
 
+def _extract_openai_video_aspect_ratio_override(
+    size: Optional[str],
+    explicit_aspect: Optional[str] = None,
+) -> Optional[str]:
+    """Return a Flow video aspect ratio enum override when requested via size/aspect_ratio."""
+    for candidate in (explicit_aspect, size):
+        norm = str(candidate or "").strip().lower()
+        if not norm:
+            continue
+        if norm in {"1:1", "square", "video_aspect_ratio_square"}:
+            return "VIDEO_ASPECT_RATIO_SQUARE"
+        if norm in {"9:16", "portrait", "video_aspect_ratio_portrait"}:
+            return "VIDEO_ASPECT_RATIO_PORTRAIT"
+        if norm in {"16:9", "landscape", "video_aspect_ratio_landscape"}:
+            return "VIDEO_ASPECT_RATIO_LANDSCAPE"
+        if "x" in norm:
+            parts = norm.split("x", 1)
+            try:
+                w, h = int(parts[0]), int(parts[1])
+                if w > 0 and h > 0:
+                    if w == h:
+                        return "VIDEO_ASPECT_RATIO_SQUARE"
+                    return (
+                        "VIDEO_ASPECT_RATIO_PORTRAIT"
+                        if h > w
+                        else "VIDEO_ASPECT_RATIO_LANDSCAPE"
+                    )
+            except Exception:
+                continue
+    return None
+
+
+def _parse_http_byte_range(
+    range_header: str, total_size: int
+) -> tuple[Optional[tuple[int, int]], bool]:
+    """Parse a single HTTP byte Range header.
+
+    Returns ((start, end), valid). If range_header is empty, returns (None, True).
+    If range_header is malformed or unsatisfiable, returns (None, False) -> 416.
+    """
+    raw = str(range_header or "").strip()
+    if not raw:
+        return None, True
+    if not raw.lower().startswith("bytes="):
+        return None, False
+    if total_size <= 0:
+        return None, False
+    spec = raw[6:].strip()
+    if not spec or "," in spec or "-" not in spec:
+        return None, False
+    start_str, end_str = spec.split("-", 1)
+    start_str = start_str.strip()
+    end_str = end_str.strip()
+    try:
+        if not start_str:
+            if not end_str:
+                return None, False
+            suffix_len = int(end_str)
+            if suffix_len <= 0:
+                return None, False
+            start = max(0, total_size - suffix_len)
+            end = total_size - 1
+            return (start, end), True
+        start = int(start_str)
+        if start < 0 or start >= total_size:
+            return None, False
+        if not end_str:
+            end = total_size - 1
+        else:
+            end = int(end_str)
+            if end < start:
+                return None, False
+            end = min(end, total_size - 1)
+        return (start, end), True
+    except ValueError:
+        return None, False
+
+
 def _resolve_openai_video_job_model(
     raw_model: Optional[str],
     *,
@@ -4750,6 +5079,8 @@ def _resolve_openai_video_job_model(
             parts = size_norm.split("x", 1)
             try:
                 w, h = int(parts[0]), int(parts[1])
+                # For square (w == h), keep base landscape model key so we never fabricate
+                # an unsupported upstream model key; square aspect is passed via aspect_ratio_override.
                 aspect = "9:16" if h > w else "16:9"
                 short_edge = min(w, h)
                 if not inferred_res:
@@ -4763,7 +5094,7 @@ def _resolve_openai_video_job_model(
                 aspect = None
         elif size_norm in {"portrait", "9:16"}:
             aspect = "9:16"
-        elif size_norm in {"landscape", "16:9"}:
+        elif size_norm in {"landscape", "16:9", "square", "1:1"}:
             aspect = "16:9"
         elif size_norm in {"360p", "720p", "1080p", "4k"} and not inferred_res:
             inferred_res = size_norm
@@ -4824,23 +5155,80 @@ async def _run_openai_video_job(
     video_mime_type: Optional[str] = None,
     project_id_override: Optional[str] = None,
     project_name_override: Optional[str] = None,
+    aspect_ratio_override: Optional[str] = None,
+    count: int = 1,
+    seed: Optional[int] = None,
 ) -> None:
     handler = _ensure_generation_handler()
     db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
+    last_progress = 10
+
+    async def _on_submitted(
+        operation_ids: List[str],
+        token_id: Optional[int],
+        project_id: Optional[str],
+    ) -> None:
+        cleaned_ops = [str(op).strip() for op in (operation_ids or []) if str(op).strip()]
+        _ACTIVE_VIDEO_JOB_META[video_id] = {
+            "operation_ids": cleaned_ops,
+            "token_id": token_id,
+            "project_id": project_id,
+        }
+        if db is not None and cleaned_ops:
+            try:
+                await db.update_task(
+                    video_id,
+                    status="in_progress",
+                    progress=max(last_progress, 25),
+                    scene_id=cleaned_ops[0],
+                )
+            except Exception:
+                pass
+
+    async def _on_progress(progress_value: int) -> None:
+        nonlocal last_progress
+        try:
+            next_val = max(last_progress, min(int(progress_value), 99))
+        except (TypeError, ValueError):
+            return
+        if next_val <= last_progress:
+            return
+        last_progress = next_val
+        if db is not None:
+            try:
+                await db.update_task(
+                    video_id, status="in_progress", progress=next_val
+                )
+            except Exception:
+                pass
+
+    cb_token = _ACTIVE_VIDEO_JOB_CALLBACKS.set(
+        {"on_submitted": _on_submitted, "on_progress": _on_progress}
+    )
     try:
         if db is not None:
             await db.update_task(video_id, status="in_progress", progress=10)
+        collect_kwargs: Dict[str, Any] = {
+            "base_url_override": base_url_override,
+            "video_media_id": video_media_id,
+            "video_bytes": video_bytes,
+            "video_mime_type": video_mime_type,
+            "requested_model": requested_model,
+            "project_id_override": project_id_override,
+            "project_name_override": project_name_override,
+        }
+        if aspect_ratio_override is not None:
+            collect_kwargs["aspect_ratio_override"] = aspect_ratio_override
+        if count and int(count) > 1:
+            collect_kwargs["count"] = int(count)
+        if seed is not None:
+            collect_kwargs["seed"] = seed
+
         raw_result = await _collect_non_stream_result(
             model,
             prompt,
             images,
-            base_url_override=base_url_override,
-            video_media_id=video_media_id,
-            video_bytes=video_bytes,
-            video_mime_type=video_mime_type,
-            requested_model=requested_model,
-            project_id_override=project_id_override,
-            project_name_override=project_name_override,
+            **collect_kwargs,
         )
         payload = _parse_handler_result(raw_result)
         if isinstance(payload, dict) and "error" in payload:
@@ -4893,7 +5281,9 @@ async def _run_openai_video_job(
             except Exception:
                 pass
     finally:
+        _ACTIVE_VIDEO_JOB_CALLBACKS.reset(cb_token)
         _ACTIVE_VIDEO_JOBS.pop(video_id, None)
+        _ACTIVE_VIDEO_JOB_META.pop(video_id, None)
 
 
 @router.post("/v1/videos")
@@ -4911,8 +5301,12 @@ async def create_openai_video(
     raw_model = "omni-1.2-flash"
     seconds: Optional[Any] = None
     size: Optional[str] = None
+    explicit_aspect: Optional[str] = None
+    image_size: Optional[str] = None
     project_id: Optional[str] = None
     project_name: Optional[str] = None
+    n: int = 1
+    seed: Optional[int] = None
     images: List[bytes] = []
 
     if "application/json" in content_type or not content_type:
@@ -4925,13 +5319,25 @@ async def create_openai_video(
         prompt = str(body.get("prompt") or "").strip()
         raw_model = str(body.get("model") or "omni-1.2-flash").strip()
         seconds = body.get("seconds") if body.get("seconds") is not None else body.get("duration")
-        size = body.get("size") or body.get("aspect_ratio") or body.get("aspectRatio")
+        explicit_aspect = body.get("aspect_ratio") or body.get("aspectRatio")
+        size = body.get("size") or explicit_aspect
         image_size = (
             body.get("imageSize")
             or body.get("image_size")
             or body.get("resolution")
             or body.get("quality")
         )
+        raw_n = body.get("n") if body.get("n") is not None else body.get("count")
+        if raw_n is not None:
+            try:
+                n = max(1, min(int(raw_n), 4))
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid parameter 'n'")
+        if body.get("seed") is not None:
+            try:
+                seed = int(body["seed"])
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid parameter 'seed'")
         project_id = body.get("project_id") or body.get("projectId")
         project_name = body.get("project_name") or body.get("projectName")
         ref = body.get("input_reference") or body.get("image")
@@ -4949,7 +5355,11 @@ async def create_openai_video(
         prompt = str(form.get("prompt") or "").strip()
         raw_model = str(form.get("model") or "omni-1.2-flash").strip()
         seconds = form.get("seconds") or form.get("duration")
-        size = str(form.get("size") or form.get("aspect_ratio") or "").strip() or None
+        explicit_aspect = (
+            str(form.get("aspect_ratio") or form.get("aspectRatio") or "").strip()
+            or None
+        )
+        size = str(form.get("size") or explicit_aspect or "").strip() or None
         image_size = (
             str(
                 form.get("imageSize")
@@ -4960,6 +5370,18 @@ async def create_openai_video(
             ).strip()
             or None
         )
+        raw_n = form.get("n") if form.get("n") is not None else form.get("count")
+        if raw_n is not None and str(raw_n).strip() != "":
+            try:
+                n = max(1, min(int(str(raw_n).strip()), 4))
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid parameter 'n'")
+        raw_seed = form.get("seed")
+        if raw_seed is not None and str(raw_seed).strip() != "":
+            try:
+                seed = int(str(raw_seed).strip())
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid parameter 'seed'")
         project_id = str(form.get("project_id") or "").strip() or None
         project_name = str(form.get("project_name") or "").strip() or None
         for entry in list(form.getlist("input_reference")) + list(form.getlist("image")):
@@ -4969,6 +5391,9 @@ async def create_openai_video(
     if not prompt:
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
+    aspect_ratio_override = _extract_openai_video_aspect_ratio_override(
+        size, explicit_aspect
+    )
     resolved_model = _resolve_openai_video_job_model(
         raw_model,
         size=size,
@@ -4991,6 +5416,21 @@ async def create_openai_video(
     if db is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
     request_base_url = _get_request_base_url(raw_request)
+
+    idem_payload = {
+        "model": raw_model,
+        "resolved_model": resolved_model,
+        "prompt": prompt,
+        "seconds": seconds,
+        "size": size,
+        "aspect_ratio_override": aspect_ratio_override,
+        "image_size": image_size,
+        "n": n,
+        "seed": seed,
+        "project_id": project_id,
+        "project_name": project_name,
+        "image_hashes": [hashlib.sha256(b).hexdigest() for b in images],
+    }
 
     async def _create_job() -> JSONResponse:
         active_tokens = (
@@ -5027,12 +5467,17 @@ async def create_openai_video(
                 base_url_override=request_base_url,
                 project_id_override=project_id,
                 project_name_override=project_name,
+                aspect_ratio_override=aspect_ratio_override,
+                count=n,
+                seed=seed,
             )
         )
         _ACTIVE_VIDEO_JOBS[video_id] = bg
         return JSONResponse(content=_serialize_openai_video_job(task))
 
-    return await _run_with_idempotency("videos_create", raw_request, _create_job)
+    return await _run_with_idempotency(
+        "videos_create", raw_request, _create_job, request_payload=idem_payload
+    )
 
 
 @router.get("/v1/videos")
@@ -5076,12 +5521,13 @@ async def get_openai_video(
     return _serialize_openai_video_job(task)
 
 
-@router.get("/v1/videos/{video_id}/content")
+@router.api_route("/v1/videos/{video_id}/content", methods=["GET", "HEAD"])
 async def get_openai_video_content(
     video_id: str,
+    raw_request: Request = None,
     api_key: str = Depends(verify_api_key_flexible),
 ):
-    """Download completed MP4 video content (GET /v1/videos/{video_id}/content)."""
+    """Download completed MP4 video content (GET/HEAD /v1/videos/{video_id}/content) with HTTP Range support."""
     handler = _ensure_generation_handler()
     db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
     if db is None:
@@ -5139,10 +5585,59 @@ async def get_openai_video_content(
                 detail=f"Failed to fetch video content (HTTP {resp.status_code})",
             )
         video_bytes = bytes(resp.content)
+
+    total_size = len(video_bytes)
+    is_head = (
+        raw_request is not None
+        and str(getattr(raw_request, "method", "GET") or "GET").upper() == "HEAD"
+    )
+    range_header = ""
+    if raw_request is not None:
+        req_headers = getattr(raw_request, "headers", None)
+        if req_headers:
+            range_header = str(
+                req_headers.get("range") or req_headers.get("Range") or ""
+            ).strip()
+
+    base_headers = {
+        "Content-Disposition": f'inline; filename="{video_id}.mp4"',
+        "Accept-Ranges": "bytes",
+    }
+
+    if range_header:
+        parsed_range, is_valid = _parse_http_byte_range(range_header, total_size)
+        if not is_valid or parsed_range is None:
+            return Response(
+                content=b"",
+                status_code=416,
+                media_type="video/mp4",
+                headers={
+                    **base_headers,
+                    "Content-Range": f"bytes */{total_size}",
+                    "Content-Length": "0",
+                },
+            )
+        start, end = parsed_range
+        chunk = video_bytes[start : end + 1]
+        return Response(
+            content=b"" if is_head else chunk,
+            status_code=206,
+            media_type="video/mp4",
+            headers={
+                **base_headers,
+                "Content-Range": f"bytes {start}-{end}/{total_size}",
+                "Content-Length": str(len(chunk)),
+            },
+        )
+
     return Response(
-        content=video_bytes,
+        content=b"" if is_head else video_bytes,
+        status_code=200,
         media_type="video/mp4",
-        headers={"Content-Disposition": f'inline; filename="{video_id}.mp4"'},
+        headers={
+            **base_headers,
+            "Content-Length": str(total_size),
+        },
     )
 
 
@@ -5151,18 +5646,81 @@ async def delete_openai_video(
     video_id: str,
     api_key: str = Depends(verify_api_key_flexible),
 ):
-    """Cancel and delete a video job (DELETE /v1/videos/{video_id})."""
+    """Cancel (locally and best-effort upstream via CK0Pk) and delete a video job."""
     bg = _ACTIVE_VIDEO_JOBS.pop(video_id, None)
-    if bg is not None and not bg.done():
-        bg.cancel()
+    job_meta = _ACTIVE_VIDEO_JOB_META.pop(video_id, None)
     handler = _ensure_generation_handler()
     db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
     if db is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
+    task = await db.get_task(video_id) if hasattr(db, "get_task") else None
+    if task is None and bg is None:
+        raise HTTPException(status_code=404, detail=f"Video job '{video_id}' not found")
+
+    # Best-effort upstream Flow cancellation via CK0Pk when job is still active
+    upstream_cancelled = False
+    op_ids: List[str] = []
+    meta_token_id: Optional[int] = None
+    meta_project_id: Optional[str] = None
+    if isinstance(job_meta, dict):
+        op_ids = [
+            str(oid).strip()
+            for oid in (job_meta.get("operation_ids") or [])
+            if str(oid).strip()
+        ]
+        meta_token_id = job_meta.get("token_id")
+        meta_project_id = job_meta.get("project_id")
+    if (
+        not op_ids
+        and task is not None
+        and str(getattr(task, "status", "") or "").lower()
+        in {"queued", "in_progress", "processing"}
+        and str(getattr(task, "scene_id", "") or "").strip()
+    ):
+        op_ids = [str(task.scene_id).strip()]
+    if meta_token_id is None and task is not None:
+        meta_token_id = getattr(task, "token_id", None)
+
+    flow_client = getattr(handler, "flow_client", None)
+    cancel_fn = (
+        getattr(flow_client, "cancel_media_generation", None)
+        if flow_client is not None
+        else None
+    )
+    if op_ids and callable(cancel_fn) and inspect.iscoroutinefunction(cancel_fn):
+        token_obj = None
+        if meta_token_id is not None and hasattr(db, "get_token"):
+            try:
+                token_obj = await db.get_token(int(meta_token_id))
+            except Exception:
+                token_obj = None
+        for op_id in op_ids:
+            try:
+                await cancel_fn(
+                    op_id,
+                    at=getattr(token_obj, "at", None),
+                    token_id=meta_token_id,
+                    google_cookies=getattr(token_obj, "google_cookies", None),
+                    project_id=meta_project_id,
+                )
+                upstream_cancelled = True
+            except Exception as cancel_err:
+                debug_logger.log_warning(
+                    f"[VIDEO DELETE] Upstream CK0Pk cancel failed for {video_id} (op={op_id}), continuing local cancel: {cancel_err}"
+                )
+
+    if bg is not None and not bg.done():
+        bg.cancel()
+
     deleted = await db.delete_task(video_id)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Video job '{video_id}' not found")
-    return {"id": video_id, "object": "video.deleted", "deleted": True}
+    return {
+        "id": video_id,
+        "object": "video.deleted",
+        "deleted": True,
+        "upstream_cancelled": upstream_cancelled,
+    }
 
 
 class OpenAIVideoRemixRequest(BaseModel):
@@ -5197,53 +5755,65 @@ async def remix_openai_video(
             detail=f"Source video '{video_id}' is not completed",
         )
 
-    source_url = source_task.result_urls[0]
-    source_bytes, source_mime, _ = await _load_flow_tool_video_bytes(source_url)
-    resolved_model = _resolve_openai_video_job_model(
-        request.model or "omni-1.2-flash-edit", remix=True
-    )
-    new_video_id = f"video_{uuid.uuid4().hex[:24]}"
-    now_dt = datetime.now(timezone.utc)
-    owner_token_id = getattr(source_task, "token_id", None)
-    if not owner_token_id:
-        active_tokens = (
-            await db.get_active_tokens() if hasattr(db, "get_active_tokens") else []
+    async def _create_remix_job() -> JSONResponse:
+        source_url = source_task.result_urls[0]
+        source_bytes, source_mime, _ = await _load_flow_tool_video_bytes(source_url)
+        resolved_model = _resolve_openai_video_job_model(
+            request.model or "omni-1.2-flash-edit", remix=True
         )
-        owner_token_id = (
-            int(active_tokens[0].id)
-            if active_tokens and getattr(active_tokens[0], "id", None) is not None
-            else None
-        )
-    if owner_token_id is None:
-        raise HTTPException(
-            status_code=503, detail="No active Flow token available for video remix"
-        )
-    new_task = Task(
-        task_id=new_video_id,
-        token_id=int(owner_token_id),
-        model=resolved_model,
-        prompt=prompt,
-        status="queued",
-        progress=0,
-        created_at=now_dt,
-    )
-    await db.create_task(new_task)
-    bg = asyncio.create_task(
-        _run_openai_video_job(
-            video_id=new_video_id,
+        new_video_id = f"video_{uuid.uuid4().hex[:24]}"
+        now_dt = datetime.now(timezone.utc)
+        owner_token_id = getattr(source_task, "token_id", None)
+        if not owner_token_id:
+            active_tokens = (
+                await db.get_active_tokens() if hasattr(db, "get_active_tokens") else []
+            )
+            owner_token_id = (
+                int(active_tokens[0].id)
+                if active_tokens and getattr(active_tokens[0], "id", None) is not None
+                else None
+            )
+        if owner_token_id is None:
+            raise HTTPException(
+                status_code=503, detail="No active Flow token available for video remix"
+            )
+        new_task = Task(
+            task_id=new_video_id,
+            token_id=int(owner_token_id),
             model=resolved_model,
-            requested_model=request.model or resolved_model,
             prompt=prompt,
-            images=[],
-            base_url_override=_get_request_base_url(raw_request),
-            video_bytes=source_bytes,
-            video_mime_type=source_mime or "video/mp4",
+            status="queued",
+            progress=0,
+            created_at=now_dt,
         )
+        await db.create_task(new_task)
+        bg = asyncio.create_task(
+            _run_openai_video_job(
+                video_id=new_video_id,
+                model=resolved_model,
+                requested_model=request.model or resolved_model,
+                prompt=prompt,
+                images=[],
+                base_url_override=_get_request_base_url(raw_request),
+                video_bytes=source_bytes,
+                video_mime_type=source_mime or "video/mp4",
+            )
+        )
+        _ACTIVE_VIDEO_JOBS[new_video_id] = bg
+        resp_obj = _serialize_openai_video_job(new_task)
+        resp_obj["remixed_from_video_id"] = video_id
+        return JSONResponse(content=resp_obj)
+
+    return await _run_with_idempotency(
+        "videos_remix",
+        raw_request,
+        _create_remix_job,
+        request_payload={
+            "video_id": video_id,
+            "prompt": prompt,
+            "model": request.model,
+        },
     )
-    _ACTIVE_VIDEO_JOBS[new_video_id] = bg
-    resp_obj = _serialize_openai_video_job(new_task)
-    resp_obj["remixed_from_video_id"] = video_id
-    return JSONResponse(content=resp_obj)
 
 
 @router.post("/v1beta/models/{model}:predict")
@@ -5501,14 +6071,20 @@ async def _build_flow_capabilities_snapshot() -> Dict[str, Any]:
 
     catalog_sync_summary: Optional[Dict[str, Any]] = None
     try:
-        from ..services.model_catalog_sync import model_catalog_sync
-
-        if model_catalog_sync is not None and hasattr(model_catalog_sync, "get_status"):
-            st_obj = model_catalog_sync.get_status()
+        catalog_sync_mgr = (
+            getattr(generation_handler, "model_catalog_sync", None)
+            if generation_handler is not None
+            else None
+        )
+        if catalog_sync_mgr is not None and hasattr(catalog_sync_mgr, "get_status"):
+            st_obj = catalog_sync_mgr.get_status()
             if isinstance(st_obj, dict):
+                live_video = int(st_obj.get("live_video_key_count") or 0)
+                live_image = int(st_obj.get("live_image_key_count") or 0)
                 catalog_sync_summary = {
-                    "lastSyncedAt": st_obj.get("last_synced_at"),
-                    "liveModelCount": st_obj.get("live_model_count"),
+                    **st_obj,
+                    "lastSyncedAt": st_obj.get("last_sync_at"),
+                    "liveModelCount": live_video + live_image,
                     "unmappedLiveKeys": st_obj.get("unmapped_live_keys") or [],
                 }
     except Exception:

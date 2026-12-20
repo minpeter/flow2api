@@ -200,6 +200,18 @@ async def lifespan(app: FastAPI):
     # 启动时统一把数据库配置同步到内存，避免 personal/brower 相关运行时配置遗漏。
     await db.reload_config_to_memory()
     try:
+        orphaned_tasks = await db.fail_orphaned_tasks()
+        if orphaned_tasks:
+            print(
+                f"Marked {orphaned_tasks} orphaned video task(s) as failed after restart."
+            )
+    except Exception as exc:
+        print(f"Warning: orphaned task startup sweep failed: {exc}")
+    try:
+        await db.prune_expired_idempotency_records()
+    except Exception as exc:
+        print(f"Warning: idempotency cleanup failed: {exc}")
+    try:
         backfilled = await db.backfill_quota_telemetry_from_request_logs()
         if backfilled:
             print(f"Backfilled {backfilled} historical usage events for quota telemetry.")

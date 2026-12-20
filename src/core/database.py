@@ -1301,8 +1301,29 @@ class Database:
                 )
             """)
 
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS idempotency_records (
+                    cache_key TEXT PRIMARY KEY,
+                    scope TEXT NOT NULL,
+                    idem_key TEXT NOT NULL,
+                    request_hash TEXT NOT NULL DEFAULT '',
+                    status_code INTEGER NOT NULL,
+                    response_body TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL
+                )
+            """)
+
             # Create indexes
             await db.execute("CREATE INDEX IF NOT EXISTS idx_task_id ON tasks(task_id)")
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_idempotency_records_expires_at "
+                "ON idempotency_records(expires_at)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_idempotency_records_idem_key "
+                "ON idempotency_records(idem_key, created_at DESC)"
+            )
             await db.execute(
                 "DROP INDEX IF EXISTS idx_video_media_origins_updated_at"
             )
@@ -2097,6 +2118,162 @@ class Database:
             )
             await db.commit()
             return bool(cursor.rowcount)
+
+    async def fail_orphaned_tasks(
+        self,
+        error_message: str = "Server restarted before video task completed",
+    ) -> int:
+        """Mark any queued/in_progress/processing tasks as failed on startup."""
+        async with self._connect(write=True) as db:
+            cursor = await db.execute(
+                """
+                UPDATE tasks
+                SET status = 'failed',
+                    error_message = COALESCE(NULLIF(error_message, ''), ?),
+                    completed_at = COALESCE(completed_at, ?)
+                WHERE LOWER(COALESCE(status, '')) IN ('queued', 'in_progress', 'processing')
+                """,
+                (str(error_message or "Server restarted before task completed"), time.time()),
+            )
+            await db.commit()
+            return int(cursor.rowcount or 0)
+
+    # Persistent idempotency store operations
+    @staticmethod
+    def _deserialize_idempotency_row(row: Any) -> Optional[Dict[str, Any]]:
+        if row is None:
+            return None
+        record = dict(row)
+        raw_body = record.get("response_body")
+        if isinstance(raw_body, str):
+            try:
+                record["response_body"] = json.loads(raw_body) if raw_body else {}
+            except Exception:
+                record["response_body"] = {}
+        elif raw_body is None:
+            record["response_body"] = {}
+        return record
+
+    async def get_idempotency_record(self, cache_key: str) -> Optional[Dict[str, Any]]:
+        """Retrieve a non-expired idempotency record by composite cache_key."""
+        cleaned = str(cache_key or "").strip()
+        if not cleaned:
+            return None
+        now = time.time()
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                """
+                SELECT cache_key, scope, idem_key, request_hash, status_code, response_body, created_at, expires_at
+                FROM idempotency_records
+                WHERE cache_key = ? AND expires_at > ?
+                """,
+                (cleaned, now),
+            )
+            row = await cursor.fetchone()
+            return self._deserialize_idempotency_row(row)
+
+    async def get_idempotency_record_by_key(
+        self, idem_key: str
+    ) -> Optional[Dict[str, Any]]:
+        """Retrieve the most recent non-expired idempotency record by raw idem_key."""
+        cleaned = str(idem_key or "").strip()
+        if not cleaned:
+            return None
+        now = time.time()
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                """
+                SELECT cache_key, scope, idem_key, request_hash, status_code, response_body, created_at, expires_at
+                FROM idempotency_records
+                WHERE idem_key = ? AND expires_at > ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (cleaned, now),
+            )
+            row = await cursor.fetchone()
+            return self._deserialize_idempotency_row(row)
+
+    async def upsert_idempotency_record(
+        self,
+        *,
+        cache_key: str,
+        scope: str,
+        idem_key: str,
+        request_hash: str,
+        status_code: int,
+        response_body: Any,
+        ttl_seconds: float = 3600.0,
+        max_entries: int = 2000,
+    ) -> None:
+        """Persist a completed idempotent response in SQLite and prune expired rows."""
+        now = time.time()
+        expires_at = now + max(1.0, float(ttl_seconds or 3600.0))
+        serialized_body = (
+            response_body
+            if isinstance(response_body, str)
+            else json.dumps(response_body, ensure_ascii=False, default=str)
+        )
+        async with self._connect(write=True) as db:
+            await db.execute(
+                "DELETE FROM idempotency_records WHERE expires_at <= ?",
+                (now,),
+            )
+            await db.execute(
+                """
+                INSERT INTO idempotency_records (
+                    cache_key, scope, idem_key, request_hash, status_code, response_body, created_at, expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    request_hash = excluded.request_hash,
+                    status_code = excluded.status_code,
+                    response_body = excluded.response_body,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at
+                """,
+                (
+                    str(cache_key),
+                    str(scope),
+                    str(idem_key),
+                    str(request_hash or ""),
+                    int(status_code),
+                    serialized_body,
+                    now,
+                    expires_at,
+                ),
+            )
+            if max_entries > 0:
+                cursor = await db.execute("SELECT COUNT(*) FROM idempotency_records")
+                row = await cursor.fetchone()
+                total = int(row[0]) if row else 0
+                if total > max_entries:
+                    overflow = total - max_entries
+                    await db.execute(
+                        """
+                        DELETE FROM idempotency_records
+                        WHERE cache_key IN (
+                            SELECT cache_key FROM idempotency_records
+                            ORDER BY created_at ASC
+                            LIMIT ?
+                        )
+                        """,
+                        (overflow,),
+                    )
+            await db.commit()
+
+    async def prune_expired_idempotency_records(self) -> int:
+        """Remove expired idempotency records from SQLite."""
+        now = time.time()
+        async with self._connect(write=True) as db:
+            cursor = await db.execute(
+                "DELETE FROM idempotency_records WHERE expires_at <= ?",
+                (now,),
+            )
+            await db.commit()
+            return int(cursor.rowcount or 0)
 
     async def delete_video_media_origins(self, media_ids: List[str]) -> int:
         """Delete persisted origin entries for deleted Flow media IDs."""

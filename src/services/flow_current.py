@@ -649,6 +649,36 @@ class CurrentFlowClientMixin:
             "frontendRpc": "pGCYOe",
         }
 
+    async def cancel_media_generation(
+        self,
+        media_id: str,
+        *,
+        at: Optional[str] = None,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+        project_id: Optional[str] = None,
+        timeout: int = 30,
+    ) -> dict:
+        """Cancel an in-flight/scheduled Flow media generation via CK0Pk (FlowService.CancelMediaGeneration)."""
+        normalized_id = self._normalize_media_name(media_id)
+        if not normalized_id:
+            raise ValueError("media_id cannot be empty")
+        payload = await self._current_rpc(
+            rpc_id="CK0Pk",
+            argument=[normalized_id],
+            google_cookies=google_cookies,
+            token_id=token_id,
+            project_id=project_id,
+            timeout=max(10, int(timeout or 30)),
+        )
+        return {
+            "cancelled": True,
+            "mediaId": normalized_id,
+            "projectId": project_id or "",
+            "raw": payload,
+            "frontendRpc": "CK0Pk",
+        }
+
     async def restore_media(
         self,
         st: str,
@@ -1074,9 +1104,13 @@ class CurrentFlowClientMixin:
                     if url:
                         target_key = mid if mid in pending else pending[0]
                         resolved[target_key] = url
-                # Also check single direct image URL when polling 1 op
+                # Also check single direct image URL (or signed lh3 URL) when polling 1 op
                 if len(pending) == 1 and pending[0] not in resolved:
-                    single_url = self._find_flow_content_url(status_payload, "image") or self._find_media_url(status_payload)
+                    single_url = (
+                        self._find_flow_content_url(status_payload, "image")
+                        or self._find_media_url(status_payload)
+                        or self._find_signed_lh3_image_url(status_payload)
+                    )
                     if single_url:
                         resolved[pending[0]] = single_url
             except Exception as poll_err:
@@ -1116,7 +1150,13 @@ class CurrentFlowClientMixin:
             raise ImageResultError(
                 f"Async image operations timed out without media URLs: {op_ids}"
             )
-        return {"media": media, "frontendRpc": "Z9cAtf+iFxMud"}
+        result = {"media": media, "frontendRpc": "Z9cAtf+iFxMud"}
+        return await self._inline_signed_frontend_images(
+            result,
+            google_cookies=google_cookies,
+            token_id=token_id,
+            project_id=project_id,
+        )
 
     async def _poll_async_image_media(
         self,
@@ -1504,6 +1544,8 @@ class CurrentFlowClientMixin:
         video_media_id: Optional[str] = None,
         resolution: Optional[str] = None,
         video_duration_seconds: Optional[float] = None,
+        count: int = 1,
+        seed: Optional[int] = None,
     ) -> dict:
         await self._frontend_cookie(google_cookies, token_id)
         max_retries = max(1, int(self._get_runtime_config().flow_max_retries or 1))
@@ -1547,6 +1589,8 @@ class CurrentFlowClientMixin:
                     video_media_id=video_media_id,
                     resolution=resolution,
                     video_duration_seconds=video_duration_seconds,
+                    count=count,
+                    seed=seed,
                 )
                 payload = await self._current_rpc(
                     rpc_id=rpc_id,
@@ -1631,6 +1675,8 @@ class CurrentFlowClientMixin:
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
         resolution: Optional[str] = None,
+        count: int = 1,
+        seed: Optional[int] = None,
     ) -> dict:
         return await self._current_generate_video(
             project_id=project_id,
@@ -1642,6 +1688,8 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
+            count=count,
+            seed=seed,
         )
 
     async def generate_video_reference_images(
@@ -1657,6 +1705,8 @@ class CurrentFlowClientMixin:
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
         resolution: Optional[str] = None,
+        count: int = 1,
+        seed: Optional[int] = None,
     ) -> dict:
         media_ids = [
             str(item.get("mediaId") or item.get("name") or "").strip()
@@ -1674,6 +1724,8 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
+            count=count,
+            seed=seed,
         )
 
     async def generate_video_start_end(
@@ -1691,6 +1743,8 @@ class CurrentFlowClientMixin:
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
         resolution: Optional[str] = None,
+        count: int = 1,
+        seed: Optional[int] = None,
     ) -> dict:
         return await self._current_generate_video(
             project_id=project_id,
@@ -1704,6 +1758,8 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
+            count=count,
+            seed=seed,
         )
 
     async def generate_video_start_image(
@@ -1720,6 +1776,8 @@ class CurrentFlowClientMixin:
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
         resolution: Optional[str] = None,
+        count: int = 1,
+        seed: Optional[int] = None,
     ) -> dict:
         return await self._current_generate_video(
             project_id=project_id,
@@ -1732,6 +1790,8 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
+            count=count,
+            seed=seed,
         )
 
     async def _resolve_current_proxy_url(
@@ -1919,10 +1979,18 @@ class CurrentFlowClientMixin:
         resolved_voice = self._normalize_frontend_tts_voice(voice)
         resolved_model_key = str(model_key or "gemini_v4s_tts_flow").strip() or "gemini_v4s_tts_flow"
         last_error: Optional[Exception] = None
+        trace: Dict[str, Any] = {
+            "mode": "flow_current_audio",
+            "model_key": resolved_model_key,
+            "voice": resolved_voice,
+            "generation_attempts": [],
+        }
 
         for retry_attempt in range(max_retries):
             browser_id = None
             submission_accepted = False
+            started_at = time.time()
+            attempt: Dict[str, Any] = {"attempt": retry_attempt + 1}
             try:
                 token, browser_id = await self._get_recaptcha_token(
                     project_id,
@@ -1987,6 +2055,20 @@ class CurrentFlowClientMixin:
                 detected_fmt, content_type = self._detect_audio_format(
                     audio_bytes, header_ct
                 )
+                attempt["success"] = True
+                attempt["duration_ms"] = int((time.time() - started_at) * 1000)
+                trace["generation_attempts"].append(attempt)
+                trace["final_success_attempt"] = retry_attempt + 1
+                if retry_attempt > 0 and any(
+                    "unusual_activity" in str(prev.get("error") or "").lower()
+                    for prev in trace["generation_attempts"][:-1]
+                ):
+                    try:
+                        from ..core.monitoring import record_waf_retry
+
+                        record_waf_retry("audio", recovered=True)
+                    except Exception:
+                        pass
                 return {
                     "audio_bytes": audio_bytes,
                     "content_type": content_type,
@@ -1999,6 +2081,14 @@ class CurrentFlowClientMixin:
                 }
             except Exception as error:
                 last_error = error
+                attempt["success"] = False
+                attempt["error"] = str(error)[:240]
+                attempt["duration_ms"] = int((time.time() - started_at) * 1000)
+                trace["generation_attempts"].append(attempt)
+                try:
+                    setattr(error, "_upstream_trace", trace)
+                except Exception:
+                    pass
                 if (
                     submission_accepted
                     or bool(getattr(error, "outcome_unknown", False))
@@ -2008,18 +2098,19 @@ class CurrentFlowClientMixin:
                 retry_handler = getattr(
                     self, "_handle_retryable_generation_error", None
                 )
+                should_retry = False
                 if retry_handler is not None:
-                    should_retry = await retry_handler(
-                        error,
-                        retry_attempt,
-                        max_retries,
-                        browser_id,
-                        project_id,
-                        "Flow audio generation",
+                    should_retry = bool(
+                        await retry_handler(
+                            error,
+                            retry_attempt,
+                            max_retries,
+                            browser_id,
+                            project_id,
+                            "Flow audio generation",
+                        )
                     )
-                    if not should_retry:
-                        raise
-                if retry_attempt >= max_retries - 1:
+                if not should_retry or retry_attempt >= max_retries - 1:
                     if any(
                         "unusual_activity" in str(prev.get("error") or "").lower()
                         for prev in trace["generation_attempts"]
@@ -2027,7 +2118,7 @@ class CurrentFlowClientMixin:
                         try:
                             from ..core.monitoring import record_waf_retry
 
-                            record_waf_retry("image", recovered=False)
+                            record_waf_retry("audio", recovered=False)
                         except Exception:
                             pass
                     raise
@@ -2253,6 +2344,8 @@ class CurrentFlowClientMixin:
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
         resolution: Optional[str] = None,
+        count: int = 1,
+        seed: Optional[int] = None,
     ) -> dict:
         return await self._current_generate_video(
             project_id=project_id,
@@ -2265,6 +2358,8 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
+            count=count,
+            seed=seed,
         )
 
     async def generate_video_edit(
@@ -2282,6 +2377,8 @@ class CurrentFlowClientMixin:
         token_id: Optional[int] = None,
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
+        count: int = 1,
+        seed: Optional[int] = None,
     ) -> dict:
         return await self._current_generate_video(
             project_id=project_id,
@@ -2296,6 +2393,8 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
+            count=count,
+            seed=seed,
         )
 
     async def generate_omni_reference_video(
@@ -2314,6 +2413,8 @@ class CurrentFlowClientMixin:
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
         resolution: Optional[str] = None,
+        count: int = 1,
+        seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         return await self._current_generate_video(
             project_id=project_id,
@@ -2326,6 +2427,8 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
+            count=count,
+            seed=seed,
         )
 
     async def upsample_video(
@@ -2340,6 +2443,7 @@ class CurrentFlowClientMixin:
         token_id: Optional[int] = None,
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
+        seed: Optional[int] = None,
     ) -> dict:
         return await self._current_generate_video(
             project_id=project_id,
@@ -2352,6 +2456,7 @@ class CurrentFlowClientMixin:
             token_id=token_id,
             token_video_concurrency=token_video_concurrency,
             google_cookies=google_cookies,
+            seed=seed,
         )
 
     async def check_video_status(

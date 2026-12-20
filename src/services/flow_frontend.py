@@ -1,5 +1,6 @@
 """Current flow.google.com frontend RPC transport and response adapters."""
 
+import base64
 import hashlib
 import inspect
 import json
@@ -20,6 +21,13 @@ from curl_cffi.requests.cookies import CurlMorsel
 from ..core.logger import debug_logger
 from .browser_cookie_utils import serialize_cookie_header_for_url
 from .flow_cookies import FlowCookieJar
+
+
+FLOW_SIGNED_LH3_HOST_PREFIXES = (
+    "https://lh3.googleusercontent.com/asb/",
+    "https://lh3.google.com/rd-asb/",
+)
+_LH3_SIZE_SUFFIX_RE = re.compile(r"=[a-z][^/=]*$", re.IGNORECASE)
 
 
 class FlowFrontendMixin:
@@ -744,9 +752,9 @@ class FlowFrontendMixin:
     @staticmethod
     def _map_frontend_video_aspect_ratio(aspect_ratio: str) -> int:
         normalized = str(aspect_ratio or "").strip().upper()
-        if "PORTRAIT" in normalized:
+        if "PORTRAIT" in normalized or normalized == "9:16":
             return 1
-        if "SQUARE" in normalized:
+        if "SQUARE" in normalized or normalized == "1:1":
             return 0
         return 2
 
@@ -927,6 +935,308 @@ class FlowFrontendMixin:
             if key in params
         }
 
+    @staticmethod
+    def _is_signed_lh3_image_url(value: Any) -> bool:
+        if not isinstance(value, str):
+            return False
+        text = value.strip()
+        return text.startswith(FLOW_SIGNED_LH3_HOST_PREFIXES)
+
+    @classmethod
+    def _find_signed_lh3_image_url(cls, value: Any) -> str:
+        """Find a signed lh3.googleusercontent.com/asb/... (or lh3.google.com/rd-asb/...) URL."""
+        if isinstance(value, str):
+            return value.strip() if cls._is_signed_lh3_image_url(value) else ""
+        if isinstance(value, list):
+            for item in value:
+                url = cls._find_signed_lh3_image_url(item)
+                if url:
+                    return url
+        elif isinstance(value, dict):
+            for item in value.values():
+                url = cls._find_signed_lh3_image_url(item)
+                if url:
+                    return url
+        return ""
+
+    @staticmethod
+    def _upgrade_lh3_image_url_to_full_size(url: str) -> str:
+        """Upgrade an lh3 preview URL (e.g. =s512) to full original resolution (=s0)."""
+        cleaned = str(url or "").strip()
+        if not cleaned:
+            return cleaned
+        if _LH3_SIZE_SUFFIX_RE.search(cleaned):
+            return _LH3_SIZE_SUFFIX_RE.sub("=s0", cleaned)
+        tail = cleaned.rsplit("/", 1)[-1]
+        if "=" not in tail and "?" not in tail:
+            return f"{cleaned}=s0"
+        return cleaned
+
+    @staticmethod
+    def _is_trusted_lh3_redirect_url(url: str) -> bool:
+        parsed = urlparse(str(url or "").strip())
+        if parsed.scheme != "https":
+            return False
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            return False
+        return (
+            host in {"lh3.googleusercontent.com", "lh3.google.com", "flow-content.google"}
+            or host.endswith(".googleusercontent.com")
+            or host.endswith(".google.com")
+            or host.endswith(".google")
+            or host.endswith(".googleapis.com")
+        )
+
+    @staticmethod
+    def _detect_inline_image_mime(content: bytes, header_ct: str = "") -> Optional[str]:
+        if not content:
+            return None
+        if content.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if content.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+            return "image/webp"
+        if content.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        mime_only = str(header_ct or "").split(";")[0].strip().lower()
+        if mime_only.startswith("image/"):
+            return mime_only
+        return None
+
+    async def _fetch_signed_flow_image(
+        self,
+        session: AsyncSession,
+        url: str,
+        cookie_storage: str,
+        *,
+        proxy_url: Optional[str] = None,
+        project_id: Optional[str] = None,
+        timeout: int = 30,
+    ) -> Optional[tuple[bytes, str]]:
+        """Download a signed lh3.googleusercontent.com/asb/... URL with Google cookies at =s0."""
+        current_url = str(url or "").strip()
+        if not self._is_trusted_lh3_redirect_url(current_url):
+            return None
+        referer = (
+            self._build_flow_frontend_project_page_url(project_id)
+            if project_id
+            else "https://flow.google.com/"
+        )
+        user_agent = (
+            self._get_effective_request_user_agent()
+            if hasattr(self, "_get_effective_request_user_agent")
+            else "Mozilla/5.0"
+        )
+        request_timeout = max(5, min(int(timeout or 30), 60))
+
+        def _headers_for(target: str) -> Dict[str, str]:
+            hdrs: Dict[str, str] = {
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                "Referer": referer,
+                "User-Agent": user_agent,
+            }
+            cookie_hdr = serialize_cookie_header_for_url(cookie_storage, target)
+            if cookie_hdr:
+                hdrs["Cookie"] = cookie_hdr
+            return hdrs
+
+        async def _get(target: str):
+            kwargs: Dict[str, Any] = {
+                "headers": _headers_for(target),
+                "timeout": request_timeout,
+                "allow_redirects": False,
+            }
+            if proxy_url:
+                kwargs["proxy"] = proxy_url
+            return await session.get(target, **kwargs)
+
+        response = None
+        fallback_preview_url: Optional[str] = None
+        if self._is_signed_lh3_image_url(current_url):
+            upgraded_initial = self._upgrade_lh3_image_url_to_full_size(current_url)
+            if upgraded_initial != current_url and self._is_trusted_lh3_redirect_url(
+                upgraded_initial
+            ):
+                fallback_preview_url = current_url
+                current_url = upgraded_initial
+        for _ in range(5):
+            response = await _get(current_url)
+            status = int(getattr(response, "status_code", 0) or 0)
+            if status in (301, 302, 303, 307, 308):
+                headers_obj = getattr(response, "headers", None) or {}
+                location = str(
+                    headers_obj.get("location") or headers_obj.get("Location") or ""
+                ).strip()
+                if not location:
+                    return None
+                next_url = urljoin(current_url, location)
+                if not self._is_trusted_lh3_redirect_url(next_url):
+                    return None
+                upgraded_next = self._upgrade_lh3_image_url_to_full_size(next_url)
+                if upgraded_next != next_url and self._is_trusted_lh3_redirect_url(
+                    upgraded_next
+                ):
+                    fallback_preview_url = next_url
+                    current_url = upgraded_next
+                else:
+                    fallback_preview_url = None
+                    current_url = next_url
+                continue
+            break
+
+        if response is None:
+            return None
+
+        status = int(getattr(response, "status_code", 0) or 0)
+        if status == 200:
+            # If initial URL returned 200 directly with a size suffix (e.g. =s512), try =s0
+            upgraded_direct = self._upgrade_lh3_image_url_to_full_size(current_url)
+            if (
+                upgraded_direct != current_url
+                and self._is_trusted_lh3_redirect_url(upgraded_direct)
+            ):
+                try:
+                    full_resp = await _get(upgraded_direct)
+                    if int(getattr(full_resp, "status_code", 0) or 0) == 200:
+                        full_bytes = bytes(getattr(full_resp, "content", b"") or b"")
+                        full_headers = getattr(full_resp, "headers", None) or {}
+                        full_ct = str(
+                            full_headers.get("content-type")
+                            or full_headers.get("Content-Type")
+                            or ""
+                        )
+                        full_mime = self._detect_inline_image_mime(full_bytes, full_ct)
+                        if full_mime:
+                            return full_bytes, full_mime
+                except Exception as exc:
+                    debug_logger.log_warning(
+                        f"[FLOW_FRONTEND] lh3 =s0 upgrade fetch failed, falling back to preview: {exc}"
+                    )
+            raw_bytes = bytes(getattr(response, "content", b"") or b"")
+            resp_headers = getattr(response, "headers", None) or {}
+            resp_ct = str(
+                resp_headers.get("content-type")
+                or resp_headers.get("Content-Type")
+                or ""
+            )
+            mime = self._detect_inline_image_mime(raw_bytes, resp_ct)
+            if mime:
+                return raw_bytes, mime
+
+        # If upgraded =s0 target failed after redirect, fall back to the original redirect target
+        if fallback_preview_url and self._is_trusted_lh3_redirect_url(
+            fallback_preview_url
+        ):
+            try:
+                prev_resp = await _get(fallback_preview_url)
+                if int(getattr(prev_resp, "status_code", 0) or 0) == 200:
+                    prev_bytes = bytes(getattr(prev_resp, "content", b"") or b"")
+                    prev_headers = getattr(prev_resp, "headers", None) or {}
+                    prev_ct = str(
+                        prev_headers.get("content-type")
+                        or prev_headers.get("Content-Type")
+                        or ""
+                    )
+                    prev_mime = self._detect_inline_image_mime(prev_bytes, prev_ct)
+                    if prev_mime:
+                        return prev_bytes, prev_mime
+            except Exception:
+                pass
+        return None
+
+    async def _download_signed_lh3_data_url(
+        self,
+        url: str,
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+        project_id: Optional[str] = None,
+        timeout: int = 30,
+    ) -> Optional[str]:
+        """Download a signed lh3 URL with session cookies and return a data: URI, or None."""
+        if not self._is_signed_lh3_image_url(url):
+            return None
+        cookie_storage = ""
+        if hasattr(self, "_resolve_flow_frontend_cookie_storage"):
+            try:
+                cookie_storage = await self._resolve_flow_frontend_cookie_storage(
+                    google_cookies=google_cookies,
+                    token_id=token_id,
+                )
+            except Exception:
+                cookie_storage = ""
+        elif google_cookies:
+            cookie_storage = str(google_cookies or "").strip()
+        if cookie_storage and hasattr(self, "get_updated_flow_cookies"):
+            cookie_storage = self.get_updated_flow_cookies(cookie_storage) or cookie_storage
+        if not cookie_storage:
+            return None
+
+        proxy_url = None
+        if hasattr(self, "_resolve_current_proxy_url"):
+            try:
+                proxy_url = await self._resolve_current_proxy_url(token_id=token_id)
+            except Exception:
+                proxy_url = None
+
+        impersonate = (
+            self._resolve_runtime_impersonate()
+            if hasattr(self, "_resolve_runtime_impersonate")
+            else "chrome"
+        )
+        try:
+            async with AsyncSession(trust_env=False, impersonate=impersonate) as session:
+                fetched = await self._fetch_signed_flow_image(
+                    session,
+                    url,
+                    cookie_storage,
+                    proxy_url=proxy_url,
+                    project_id=project_id,
+                    timeout=timeout,
+                )
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[FLOW_FRONTEND] lh3 cookie download fallback failed: {exc}"
+            )
+            return None
+        if not fetched:
+            return None
+        content, mime = fetched
+        b64 = base64.b64encode(content).decode("ascii")
+        return f"data:{mime};base64,{b64}"
+
+    async def _inline_signed_frontend_images(
+        self,
+        result: Dict[str, Any],
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Inline any signed lh3.googleusercontent.com/asb/... fifeUrls as data: URIs."""
+        media_list = result.get("media") if isinstance(result, dict) else None
+        if not isinstance(media_list, list):
+            return result
+        for media in media_list:
+            image = media.get("image") if isinstance(media, dict) else None
+            generated = image.get("generatedImage") if isinstance(image, dict) else None
+            if not isinstance(generated, dict):
+                continue
+            url = str(generated.get("fifeUrl") or "").strip()
+            if not self._is_signed_lh3_image_url(url):
+                continue
+            data_url = await self._download_signed_lh3_data_url(
+                url,
+                google_cookies=google_cookies,
+                token_id=token_id,
+                project_id=project_id,
+            )
+            if data_url:
+                generated["fifeUrl"] = data_url
+        return result
+
     @classmethod
     def _extract_frontend_image_entries(
         cls, payload: Any
@@ -956,6 +1266,29 @@ class FlowFrontendMixin:
             index_by_id[key] = len(entries)
             entries.append((media_id, image_url))
         return entries
+
+    @classmethod
+    def _extract_frontend_image_lh3_urls(cls, payload: Any) -> Dict[str, str]:
+        """Map normalized media_id key -> signed lh3.googleusercontent.com/asb/... URL."""
+        media_items = (
+            payload[0]
+            if isinstance(payload, list) and payload and isinstance(payload[0], list)
+            else []
+        )
+        lh3_by_key: Dict[str, str] = {}
+        for item in media_items:
+            if not isinstance(item, list) or not item:
+                continue
+            media_id = cls._normalize_frontend_image_media_id(item[0])
+            if not media_id:
+                continue
+            key = cls._frontend_image_entry_key(media_id)
+            if key in lh3_by_key:
+                continue
+            lh3_url = cls._find_signed_lh3_image_url(item)
+            if lh3_url:
+                lh3_by_key[key] = lh3_url
+        return lh3_by_key
 
     @classmethod
     def _extract_resolved_image_url(cls, resolved: Any) -> str:
@@ -1002,14 +1335,16 @@ class FlowFrontendMixin:
         token_id: Optional[int] = None,
         project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Normalize ogiZ0b output and resolve unresolved UUID items via as29s get_media.
+        """Normalize ogiZ0b output and resolve unresolved UUID items via as29s get_media
+        with cookie-authenticated lh3.googleusercontent.com/asb/...=s0 fallback.
 
         When Google returns capability URLs (e.g. lh3.googleusercontent.com/asb/...)
-        instead of inline signed flow-content.google/image/... URLs, fetch the signed
-        download URL for each unresolved UUID while preserving item order and skipping
-        get_media calls for items that already resolved inline.
+        instead of inline signed flow-content.google/image/... URLs, try as29s first;
+        if as29s fails or returns no signed /image/ URL (or returns an lh3 URL), fall
+        back to downloading the signed lh3 URL with session cookies at =s0.
         """
         entries = self._extract_frontend_image_entries(payload)
+        lh3_urls_by_key = self._extract_frontend_image_lh3_urls(payload)
         unresolved_ids = [
             media_id
             for media_id, image_url in entries
@@ -1028,8 +1363,11 @@ class FlowFrontendMixin:
         )
         resolved_urls: Dict[str, str] = {}
         used_as29s = False
+        used_lh3_fallback = False
         last_get_media_error: Optional[Exception] = None
         for media_id in unresolved_ids:
+            entry_key = self._frontend_image_entry_key(media_id)
+            as29s_lh3_candidate = ""
             try:
                 resolved = await get_media(
                     getattr(self, "FRONTEND_ACCESS_TOKEN", ""),
@@ -1043,11 +1381,33 @@ class FlowFrontendMixin:
                 debug_logger.log_warning(
                     f"[FLOW_FRONTEND] as29s get_media fallback failed for {media_id}: {exc}"
                 )
-                continue
-            image_url = self._extract_resolved_image_url(resolved)
-            if image_url:
-                resolved_urls[self._frontend_image_entry_key(media_id)] = image_url
+                resolved = None
+
+            image_url = (
+                self._extract_resolved_image_url(resolved) if resolved is not None else ""
+            )
+            if image_url and not self._is_signed_lh3_image_url(image_url):
+                resolved_urls[entry_key] = image_url
                 used_as29s = True
+                continue
+
+            if image_url and self._is_signed_lh3_image_url(image_url):
+                as29s_lh3_candidate = image_url
+            elif resolved is not None:
+                as29s_lh3_candidate = self._find_signed_lh3_image_url(resolved)
+
+            # Fallback: cookie-authenticated download of lh3.googleusercontent.com/asb/...=s0
+            lh3_candidate = as29s_lh3_candidate or lh3_urls_by_key.get(entry_key, "")
+            if lh3_candidate:
+                data_url = await self._download_signed_lh3_data_url(
+                    lh3_candidate,
+                    google_cookies=google_cookies,
+                    token_id=token_id,
+                    project_id=project_id,
+                )
+                if data_url:
+                    resolved_urls[entry_key] = data_url
+                    used_lh3_fallback = True
 
         media: List[Dict[str, Any]] = []
         for media_id, inline_url in entries:
@@ -1067,9 +1427,18 @@ class FlowFrontendMixin:
                 raise last_get_media_error
             raise RuntimeError("Flow frontend image RPC returned no downloadable media")
 
+        if used_as29s and used_lh3_fallback:
+            rpc_label = "ogiZ0b+as29s+lh3"
+        elif used_as29s:
+            rpc_label = "ogiZ0b+as29s"
+        elif used_lh3_fallback:
+            rpc_label = "ogiZ0b+lh3"
+        else:
+            rpc_label = "ogiZ0b"
+
         return {
             "media": media,
-            "frontendRpc": "ogiZ0b+as29s" if used_as29s else "ogiZ0b",
+            "frontendRpc": rpc_label,
         }
 
     @staticmethod
@@ -1280,11 +1649,12 @@ class FlowFrontendMixin:
         resolution: Optional[str] = None,
         output_spec: Optional[Any] = None,
         video_duration_seconds: Optional[float] = None,
+        count: int = 1,
+        seed: Optional[int] = None,
     ) -> tuple[str, List[Any]]:
         prompt_value = self._frontend_prompt(prompt)
         prompt_message = [None, None, prompt_value]
         aspect_value = self._map_frontend_video_aspect_ratio(aspect_ratio)
-        metadata = self._frontend_generation_metadata(session_id)
         resolution_enum = self._frontend_video_resolution(resolution)
         resolution_spec = (
             [resolution_enum]
@@ -1292,136 +1662,161 @@ class FlowFrontendMixin:
             else None
         )
         normalized_mode = str(mode or "text").strip().lower()
+        batch_count = (
+            1
+            if normalized_mode == "upsample"
+            else max(1, min(4, int(count or 1)))
+        )
 
-        if normalized_mode == "references":
-            references = [
-                self._frontend_media_reference(media_id)
-                for media_id in (reference_media_ids or [])
-                if str(media_id or "").strip()
-            ]
-            rpc_id = "MZZa6b"
-            request = [
-                prompt_message,
-                references,
-                model_key,
-                aspect_value,
-                None,
-                metadata,
-                None,
-                None,
-                output_spec,
-                None,
-                None,
-                resolution_spec,
-            ]
-        elif normalized_mode == "start_end":
-            rpc_id = "nprQif"
-            request = [
-                prompt_message,
-                model_key,
-                aspect_value,
-                None,
-                self._frontend_media_reference(start_media_id or ""),
-                self._frontend_media_reference(end_media_id or ""),
-                metadata,
-                None,
-                output_spec,
-            ]
-            if resolution_spec is not None:
-                request.append(resolution_spec)
-        elif normalized_mode == "start":
-            rpc_id = "eb1hJf"
-            request = [
-                prompt_message,
-                model_key,
-                aspect_value,
-                None,
-                self._frontend_media_reference(start_media_id or ""),
-                metadata,
-                None,
-                None,
-                output_spec,
-                resolution_spec,
-            ]
-        elif normalized_mode == "extend":
-            rpc_id = "fZytfe"
-            request = [
-                [None, str(video_media_id or "").strip()],
-                prompt_message,
-                model_key,
-                aspect_value,
-                None,
-                metadata,
-                None,
-                output_spec,
-            ]
-            if resolution_spec is not None:
-                request.extend([None, None, None, None, resolution_spec])
-        elif normalized_mode == "edit":
-            rpc_id = "jIps6"
-            references = [
-                self._frontend_media_reference(media_id)
-                for media_id in (reference_media_ids or [])
-                if str(media_id or "").strip()
-            ]
-            clean_video_id = str(video_media_id or "").strip()
-            if video_duration_seconds is not None and float(video_duration_seconds) > 0:
-                dur = float(video_duration_seconds)
-                whole_secs = int(dur)
-                nanos = int(round((dur - whole_secs) * 1_000_000_000))
-                end_units = int(round(dur * 1000))
-                source_segment: List[Any] = [
-                    None,
-                    clean_video_id,
-                    0,
-                    end_units,
-                    None,
-                    [],
-                    [whole_secs, nanos],
+        base_seed: Optional[int] = None
+        if seed is not None and not isinstance(seed, bool):
+            try:
+                base_seed = max(1, min(2147483647, int(seed)))
+            except (TypeError, ValueError):
+                base_seed = None
+
+        requests: List[List[Any]] = []
+        rpc_id = "YhhmEf"
+        for idx in range(batch_count):
+            item_session_id = session_id if idx == 0 else str(uuid.uuid4()).upper()
+            metadata = self._frontend_generation_metadata(item_session_id)
+            item_seed = (
+                (((base_seed - 1 + idx) % 2147483647) + 1)
+                if base_seed is not None
+                else None
+            )
+
+            if normalized_mode == "references":
+                references = [
+                    self._frontend_media_reference(media_id)
+                    for media_id in (reference_media_ids or [])
+                    if str(media_id or "").strip()
                 ]
+                rpc_id = "MZZa6b"
+                request: List[Any] = [
+                    prompt_message,
+                    references,
+                    model_key,
+                    aspect_value,
+                    item_seed,
+                    metadata,
+                    None,
+                    None,
+                    output_spec,
+                    None,
+                    None,
+                    resolution_spec,
+                ]
+            elif normalized_mode == "start_end":
+                rpc_id = "nprQif"
+                request = [
+                    prompt_message,
+                    model_key,
+                    aspect_value,
+                    item_seed,
+                    self._frontend_media_reference(start_media_id or ""),
+                    self._frontend_media_reference(end_media_id or ""),
+                    metadata,
+                    None,
+                    output_spec,
+                ]
+                if resolution_spec is not None:
+                    request.append(resolution_spec)
+            elif normalized_mode == "start":
+                rpc_id = "eb1hJf"
+                request = [
+                    prompt_message,
+                    model_key,
+                    aspect_value,
+                    item_seed,
+                    self._frontend_media_reference(start_media_id or ""),
+                    metadata,
+                    None,
+                    None,
+                    output_spec,
+                    resolution_spec,
+                ]
+            elif normalized_mode == "extend":
+                rpc_id = "fZytfe"
+                request = [
+                    [None, str(video_media_id or "").strip()],
+                    prompt_message,
+                    model_key,
+                    aspect_value,
+                    item_seed,
+                    metadata,
+                    None,
+                    output_spec,
+                ]
+                if resolution_spec is not None:
+                    request.extend([None, None, None, None, resolution_spec])
+            elif normalized_mode == "edit":
+                rpc_id = "jIps6"
+                references = [
+                    self._frontend_media_reference(media_id)
+                    for media_id in (reference_media_ids or [])
+                    if str(media_id or "").strip()
+                ]
+                clean_video_id = str(video_media_id or "").strip()
+                if video_duration_seconds is not None and float(video_duration_seconds) > 0:
+                    dur = float(video_duration_seconds)
+                    whole_secs = int(dur)
+                    nanos = int(round((dur - whole_secs) * 1_000_000_000))
+                    end_units = int(round(dur * 1000))
+                    source_segment: List[Any] = [
+                        None,
+                        clean_video_id,
+                        0,
+                        end_units,
+                        None,
+                        [],
+                        [whole_secs, nanos],
+                    ]
+                else:
+                    source_segment = [None, clean_video_id]
+                request = [
+                    source_segment,
+                    prompt_message,
+                    model_key,
+                    aspect_value,
+                    metadata,
+                    output_spec,
+                ]
+                if references or resolution_spec is not None:
+                    request.extend([None, None, references or None])
+                if resolution_spec is not None:
+                    request.extend([None, None, None, resolution_spec])
+            elif normalized_mode == "upsample":
+                rpc_id = "p0UkFb"
+                request = [
+                    [None, str(video_media_id or "").strip()],
+                    None,
+                    aspect_value,
+                    item_seed if item_seed is not None else random.randint(1, 2147483647),
+                    metadata,
+                    None,
+                    resolution_enum,
+                    output_spec,
+                ]
+                if model_key:
+                    request.extend([None] * (31 - len(request)))
+                    request.append(model_key)
             else:
-                source_segment = [None, clean_video_id]
-            request = [
-                source_segment,
-                prompt_message,
-                model_key,
-                aspect_value,
-                metadata,
-                output_spec,
-            ]
-            if references or resolution_spec is not None:
-                request.extend([None, None, references or None])
-            if resolution_spec is not None:
-                request.extend([None, None, None, resolution_spec])
-        elif normalized_mode == "upsample":
-            rpc_id = "p0UkFb"
-            request = [
-                [None, str(video_media_id or "").strip()],
-                None,
-                aspect_value,
-                random.randint(1, 2147483647),
-                metadata,
-                None,
-                resolution_enum,
-                output_spec,
-            ]
-            if model_key:
-                request.extend([None] * (31 - len(request)))
-                request.append(model_key)
-        else:
-            rpc_id = "YhhmEf"
-            request = [
-                prompt_message,
-                model_key,
-                aspect_value,
-                None,
-                metadata,
-                None,
-                output_spec,
-                resolution_spec,
-            ]
+                rpc_id = "YhhmEf"
+                request = [
+                    prompt_message,
+                    model_key,
+                    aspect_value,
+                    item_seed,
+                    metadata,
+                    None,
+                    output_spec,
+                    resolution_spec,
+                ]
+            requests.append(request)
+
         return rpc_id, [
-            [request],
+            requests,
             self._frontend_project_context(project_id, recaptcha_token),
             [str(uuid.uuid4()).upper(), 2],
         ]

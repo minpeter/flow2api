@@ -106,6 +106,40 @@ _ACTIVE_RESPONSE_MODEL: ContextVar[str] = ContextVar(
 _ACTIVE_PROMPT_TOKENS: ContextVar[int] = ContextVar(
     "flow2api_active_prompt_tokens", default=0
 )
+_ACTIVE_VIDEO_JOB_CALLBACKS: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
+    "flow2api_active_video_job_callbacks", default=None
+)
+
+
+def _normalize_video_aspect_ratio_override(
+    raw_aspect: Optional[str], fallback: str
+) -> str:
+    """Normalize an explicit video aspect ratio override into a Flow enum."""
+    raw = str(raw_aspect or "").strip().lower()
+    if not raw:
+        return fallback
+    if raw in {
+        "1:1",
+        "square",
+        "video_aspect_ratio_square",
+        "image_aspect_ratio_square",
+    }:
+        return "VIDEO_ASPECT_RATIO_SQUARE"
+    if raw in {
+        "9:16",
+        "portrait",
+        "video_aspect_ratio_portrait",
+        "image_aspect_ratio_portrait",
+    }:
+        return "VIDEO_ASPECT_RATIO_PORTRAIT"
+    if raw in {
+        "16:9",
+        "landscape",
+        "video_aspect_ratio_landscape",
+        "image_aspect_ratio_landscape",
+    }:
+        return "VIDEO_ASPECT_RATIO_LANDSCAPE"
+    return fallback
 
 # L1 LRU cache + singleflight table for uploaded reference images:
 # (token_id, project_id, image_sha256) -> (media_id, updated_at)
@@ -3804,6 +3838,9 @@ class GenerationHandler:
                         video_bytes=video_bytes,
                         video_mime_type=video_mime_type,
                         video_duration_seconds=video_duration_seconds,
+                        aspect_ratio_override=aspect_ratio_override,
+                        count=count,
+                        seed=seed,
                     ):
                         yield chunk
                 perf_trace["generation_pipeline_ms"] = int(
@@ -6186,6 +6223,9 @@ class GenerationHandler:
         video_bytes: Optional[bytes] = None,
         video_mime_type: Optional[str] = None,
         video_duration_seconds: Optional[float] = None,
+        aspect_ratio_override: Optional[str] = None,
+        count: int = 1,
+        seed: Optional[int] = None,
     ) -> AsyncGenerator:
         """处理视频生成 (异步轮询)"""
 
@@ -6236,9 +6276,24 @@ class GenerationHandler:
                     f"[VIDEO] TIER_TWO 账号，未找到有效 ultra 变体，保持模型: {model_key}"
                 )
 
-            # 更新 model_config 中的 model_key
+            # 更新 model_config 中的 model_key 与可选纵横比覆盖
             model_config = dict(model_config)  # 创建副本避免修改原配置
             model_config["model_key"] = model_key
+            model_config["aspect_ratio"] = _normalize_video_aspect_ratio_override(
+                aspect_ratio_override, model_config["aspect_ratio"]
+            )
+            extra_video_kwargs: Dict[str, Any] = {}
+            try:
+                requested_video_count = max(1, min(int(count or 1), 4))
+            except (TypeError, ValueError):
+                requested_video_count = 1
+            if requested_video_count > 1:
+                extra_video_kwargs["count"] = requested_video_count
+            if seed is not None:
+                try:
+                    extra_video_kwargs["seed"] = int(seed)
+                except (TypeError, ValueError):
+                    pass
 
             # 图片数量
             image_count = len(images) if images else 0
@@ -6492,6 +6547,7 @@ class GenerationHandler:
                             token_video_concurrency=token.video_concurrency,
                             google_cookies=getattr(token, "google_cookies", None),
                             resolution=video_resolution,
+                            **extra_video_kwargs,
                         )
                     explicit_start_key = str(
                         model_config.get("start_model_key") or ""
@@ -6518,6 +6574,7 @@ class GenerationHandler:
                         token_video_concurrency=token.video_concurrency,
                         google_cookies=getattr(token, "google_cookies", None),
                         resolution=video_resolution,
+                        **extra_video_kwargs,
                     )
                 if video_type == "r2v" and reference_images:
                     return await self.flow_client.generate_video_reference_images(
@@ -6532,6 +6589,7 @@ class GenerationHandler:
                         token_video_concurrency=token.video_concurrency,
                         google_cookies=getattr(token, "google_cookies", None),
                         resolution=video_resolution,
+                        **extra_video_kwargs,
                     )
                 if video_type == "omni" and reference_images:
                     return await self.flow_client.generate_video_reference_images(
@@ -6548,6 +6606,7 @@ class GenerationHandler:
                         token_video_concurrency=token.video_concurrency,
                         google_cookies=getattr(token, "google_cookies", None),
                         resolution=video_resolution,
+                        **extra_video_kwargs,
                     )
                 if video_type == "edit":
                     return await self.flow_client.generate_video_edit(
@@ -6567,6 +6626,7 @@ class GenerationHandler:
                         token_id=token.id,
                         token_video_concurrency=token.video_concurrency,
                         google_cookies=getattr(token, "google_cookies", None),
+                        **extra_video_kwargs,
                     )
                 return None
 
@@ -6644,6 +6704,7 @@ class GenerationHandler:
                     token_video_concurrency=token.video_concurrency,
                     google_cookies=getattr(token, "google_cookies", None),
                     resolution=video_resolution,
+                    **extra_video_kwargs,
                 )
 
             # T2V 或 R2V无图: 纯文本生成
@@ -6661,6 +6722,7 @@ class GenerationHandler:
                     token_video_concurrency=token.video_concurrency,
                     google_cookies=getattr(token, "google_cookies", None),
                     resolution=video_resolution,
+                    **extra_video_kwargs,
                 )
             if video_trace is not None:
                 video_trace["submit_generation_ms"] = int(
@@ -6728,6 +6790,12 @@ class GenerationHandler:
             operation = operations[0]
             task_id = operation["operation"]["name"]
             scene_id = operation.get("sceneId")
+            operation_ids = [
+                str((op.get("operation") or {}).get("name") or "").strip()
+                for op in operations
+                if isinstance(op, dict)
+            ]
+            operation_ids = [oid for oid in operation_ids if oid]
 
             # 保存Task到数据库
             task = Task(
@@ -6736,6 +6804,7 @@ class GenerationHandler:
                 model=model_config["model_key"],
                 prompt=prompt,
                 status="processing",
+                progress=25,
                 scene_id=scene_id,
             )
             await self.db.create_task(task)
@@ -6743,9 +6812,29 @@ class GenerationHandler:
                 request_log_state,
                 token_id=token.id,
                 status_text="video_submitted",
-                progress=45,
+                progress=25,
                 response_extra={"task_id": task_id, "scene_id": scene_id},
             )
+            job_callbacks = _ACTIVE_VIDEO_JOB_CALLBACKS.get()
+            if isinstance(job_callbacks, dict):
+                on_submitted = job_callbacks.get("on_submitted")
+                if callable(on_submitted):
+                    try:
+                        res = on_submitted(
+                            operation_ids, getattr(token, "id", None), project_id
+                        )
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception:
+                        pass
+                on_progress = job_callbacks.get("on_progress")
+                if callable(on_progress):
+                    try:
+                        res = on_progress(25)
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception:
+                        pass
 
             # 轮询结果
             if stream:
@@ -6806,6 +6895,83 @@ class GenerationHandler:
         consecutive_poll_errors = 0
         last_poll_error: Optional[Exception] = None
         max_consecutive_poll_errors = 3
+        last_emitted_progress = 25
+        primary_task_id = ""
+        if operations and isinstance(operations[0], dict):
+            primary_task_id = str(
+                (operations[0].get("operation") or {}).get("name") or ""
+            ).strip()
+
+        def _extract_upstream_progress(ops: List[Dict[str, Any]]) -> int:
+            best = 0
+            for item in ops:
+                if not isinstance(item, dict):
+                    continue
+                op_meta = (item.get("operation") or {}).get("metadata")
+                candidates = [
+                    item.get("progress"),
+                    item.get("progressPercent"),
+                    op_meta.get("progress") if isinstance(op_meta, dict) else None,
+                    op_meta.get("progressPercent") if isinstance(op_meta, dict) else None,
+                ]
+                for raw_val in candidates:
+                    if isinstance(raw_val, (int, float)) and raw_val > 0:
+                        val = int(round(raw_val * 100)) if 0 < raw_val <= 1.0 else int(round(raw_val))
+                        if val > best:
+                            best = val
+            return min(best, 95)
+
+        async def _notify_video_progress(
+            progress_value: int,
+            *,
+            status_text: str = "video_polling",
+            upstream_status: Optional[str] = None,
+        ) -> int:
+            nonlocal last_emitted_progress
+            clamped = max(last_emitted_progress, min(int(progress_value), 99))
+            if clamped <= last_emitted_progress:
+                return last_emitted_progress
+            last_emitted_progress = clamped
+            if primary_task_id and self.db is not None:
+                try:
+                    await self.db.update_task(primary_task_id, progress=clamped)
+                except Exception:
+                    pass
+            await self._update_request_log_progress(
+                request_log_state,
+                token_id=token.id,
+                status_text=status_text,
+                progress=clamped,
+                response_extra=(
+                    {"upstream_status": upstream_status} if upstream_status else None
+                ),
+            )
+            callbacks = _ACTIVE_VIDEO_JOB_CALLBACKS.get()
+            if isinstance(callbacks, dict):
+                cb = callbacks.get("on_progress")
+                if callable(cb):
+                    try:
+                        res = cb(clamped)
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception:
+                        pass
+            return clamped
+
+        batch_mode = len(operations) > 1
+        batch_op_order: List[str] = []
+        batch_pending_ops: Dict[str, Dict[str, Any]] = {}
+        batch_resolved: Dict[str, Dict[str, Any]] = {}
+        batch_errors: Dict[str, str] = {}
+        if batch_mode:
+            for idx, op_item in enumerate(operations):
+                op_key = (
+                    str((op_item.get("operation") or {}).get("name") or "").strip()
+                    if isinstance(op_item, dict)
+                    else ""
+                ) or f"op_{idx}"
+                batch_op_order.append(op_key)
+                batch_pending_ops[op_key] = op_item
 
         for attempt in range(max_attempts):
             remaining = poll_deadline - time.monotonic()
@@ -6817,12 +6983,21 @@ class GenerationHandler:
                 break
 
             try:
+                ops_to_check = (
+                    [
+                        batch_pending_ops[k]
+                        for k in batch_op_order
+                        if k in batch_pending_ops
+                    ]
+                    if batch_mode
+                    else operations
+                )
                 # Include the status RPC itself in the wall-time budget. The outer
                 # deadline prevents slow retries from extending video_timeout.
                 result = await asyncio.wait_for(
                     self.flow_client.check_video_status(
                         token.at,
-                        operations,
+                        ops_to_check,
                         token_id=token.id,
                         google_cookies=getattr(token, "google_cookies", None),
                     ),
@@ -6836,22 +7011,193 @@ class GenerationHandler:
                     continue
 
                 operation = checked_operations[0]
-                status = operation.get("status")
+                status = str(operation.get("status") or "")
 
-                # 状态更新 - 每20秒报告一次 (poll_interval=3秒, 20秒约7次轮询)
+                # Incremental monotonic progress update on every poll attempt
+                curve_progress = min(
+                    90, 25 + int(65 * (1.0 - math.exp(-(attempt + 1) / 8.0)))
+                )
+                upstream_progress = _extract_upstream_progress(checked_operations)
+                candidate_progress = max(curve_progress, upstream_progress)
+                if batch_mode and batch_op_order:
+                    done_count = len(batch_resolved) + len(batch_errors)
+                    batch_progress = 25 + int(65 * (done_count / len(batch_op_order)))
+                    candidate_progress = max(candidate_progress, batch_progress)
+                reported_progress = await _notify_video_progress(
+                    candidate_progress,
+                    status_text="video_polling",
+                    upstream_status=status,
+                )
+
+                # 状态更新 - 每20秒报告一次流式进度 (poll_interval=3秒, 20秒约7次轮询)
                 progress_update_interval = 7  # 每7次轮询 = 21秒
-                if stream and attempt % progress_update_interval == 0:  # 每20秒报告一次
-                    progress = min(int((attempt / max_attempts) * 100), 95)
-                    await self._update_request_log_progress(
-                        request_log_state,
-                        token_id=token.id,
-                        status_text="video_polling",
-                        progress=max(45, progress),
-                        response_extra={"upstream_status": status},
-                    )
-                    yield self._create_stream_chunk(f"生成进度: {progress}%\n")
+                if stream and attempt % progress_update_interval == 0:
+                    yield self._create_stream_chunk(f"生成进度: {reported_progress}%\n")
 
-                # 检查状态
+                if batch_mode:
+                    for idx, checked_op in enumerate(checked_operations):
+                        if not isinstance(checked_op, dict):
+                            continue
+                        op_key = str(
+                            (checked_op.get("operation") or {}).get("name") or ""
+                        ).strip()
+                        if not op_key or op_key not in batch_pending_ops:
+                            pending_keys = [
+                                k for k in batch_op_order if k in batch_pending_ops
+                            ]
+                            if idx < len(pending_keys):
+                                op_key = pending_keys[idx]
+                            else:
+                                continue
+                        op_status = str(checked_op.get("status") or "")
+                        if op_status == "MEDIA_GENERATION_STATUS_SUCCESSFUL":
+                            try:
+                                resolved_item = await self._resolve_video_asset(
+                                    token, checked_op
+                                )
+                                v_url = resolved_item.get("video_url") or ""
+                                v_media_id = resolved_item.get("video_media_id") or ""
+                                if v_media_id:
+                                    await self._record_video_media_origin(
+                                        v_media_id,
+                                        getattr(token, "id", None),
+                                        project_id,
+                                    )
+                                if not v_url:
+                                    media_name_for_fetch = (
+                                        checked_op.get("mediaName")
+                                        or (checked_op.get("operation") or {}).get(
+                                            "name", ""
+                                        )
+                                    )
+                                    if media_name_for_fetch:
+                                        media_result = await self.flow_client.get_media(
+                                            token.at,
+                                            media_name_for_fetch,
+                                            token_id=token.id,
+                                            google_cookies=getattr(
+                                                token, "google_cookies", None
+                                            ),
+                                            project_id=project_id,
+                                        )
+                                        encoded_video = media_result.get(
+                                            "video", {}
+                                        ).get("encodedVideo", "")
+                                        if encoded_video:
+                                            cached_filename = await self.file_cache.cache_base64_video(
+                                                encoded_video
+                                            )
+                                            v_url = f"{self._get_base_url(response_state)}/tmp/{cached_filename}"
+                                            resolved_item["video_url"] = v_url
+                                if v_url:
+                                    batch_resolved[op_key] = resolved_item
+                                else:
+                                    batch_errors[op_key] = "视频生成成功但未获取到媒体地址"
+                            except Exception as item_err:
+                                batch_errors[op_key] = self._normalize_error_message(
+                                    item_err
+                                )
+                            batch_pending_ops.pop(op_key, None)
+                        elif op_status == "MEDIA_GENERATION_STATUS_FAILED":
+                            error_info = (checked_op.get("operation") or {}).get(
+                                "error", {}
+                            )
+                            error_code = error_info.get("code", "unknown")
+                            error_message = error_info.get("message", "未知错误")
+                            batch_errors[op_key] = f"{error_message} (code: {error_code})"
+                            batch_pending_ops.pop(op_key, None)
+                        elif op_status.startswith("MEDIA_GENERATION_STATUS_ERROR"):
+                            batch_errors[op_key] = f"视频生成失败: {op_status}"
+                            batch_pending_ops.pop(op_key, None)
+
+                    if batch_pending_ops:
+                        done_count = len(batch_resolved) + len(batch_errors)
+                        if done_count > 0:
+                            await _notify_video_progress(
+                                25 + int(65 * (done_count / len(batch_op_order))),
+                                status_text="video_polling",
+                            )
+                        continue
+
+                    ordered_resolved = [
+                        batch_resolved[k]
+                        for k in batch_op_order
+                        if k in batch_resolved
+                    ]
+                    if not ordered_resolved:
+                        first_err = next(iter(batch_errors.values()), "视频生成失败")
+                        await self._fail_video_task(operations, first_err)
+                        friendly_error = f"视频生成失败: {first_err}，请重试"
+                        self._mark_generation_failed(generation_result, friendly_error)
+                        if stream:
+                            yield self._create_stream_chunk(f"错误: {friendly_error}\n")
+                        yield self._create_error_response(
+                            friendly_error, status_code=502
+                        )
+                        return
+
+                    local_urls: List[str] = []
+                    media_ids: List[str] = []
+                    if config.cache_enabled:
+                        await _notify_video_progress(92, status_text="caching_video")
+                    for item in ordered_resolved:
+                        item_url = item["video_url"]
+                        if item.get("video_media_id"):
+                            media_ids.append(item["video_media_id"])
+                        if config.cache_enabled:
+                            try:
+                                cached_filename = (
+                                    await self.file_cache.download_and_cache(
+                                        item_url, "video"
+                                    )
+                                )
+                                item_url = f"{self._get_base_url(response_state)}/tmp/{cached_filename}"
+                            except Exception as cache_err:
+                                debug_logger.log_error(
+                                    f"Failed to cache batch video: {cache_err}"
+                                )
+                        local_urls.append(item_url)
+
+                    if primary_task_id and self.db is not None:
+                        await self.db.update_task(
+                            primary_task_id,
+                            status="completed",
+                            progress=100,
+                            result_urls=local_urls,
+                            completed_at=time.time(),
+                        )
+                    response_state["url"] = local_urls[0]
+                    response_state["urls"] = list(local_urls)
+                    first_resolved = ordered_resolved[0]
+                    response_state["generated_assets"] = {
+                        "type": "video",
+                        "final_video_url": local_urls[0],
+                        "final_video_urls": list(local_urls),
+                        "mediaGenerationId": first_resolved.get("video_media_id"),
+                        "mediaGenerationIds": media_ids,
+                        "mediaName": first_resolved.get("media_name"),
+                        "aspectRatio": first_resolved.get("aspect_ratio"),
+                        "model": first_resolved.get("model"),
+                        "duration": first_resolved.get("duration"),
+                    }
+                    self._mark_generation_succeeded(generation_result)
+                    if stream:
+                        video_tags = "\n".join(
+                            f"<video src='{u}' controls style='max-width:100%'></video>"
+                            for u in local_urls
+                        )
+                        yield self._create_stream_chunk(
+                            video_tags, finish_reason="stop"
+                        )
+                    else:
+                        yield self._create_completion_response(
+                            local_urls[0],
+                            media_type="video",
+                            urls=local_urls,
+                        )
+                    return
+
+                # 检查状态 (单任务模式)
                 if status == "MEDIA_GENERATION_STATUS_SUCCESSFUL":
                     try:
                         resolved_video = await self._resolve_video_asset(
@@ -6971,11 +7317,8 @@ class GenerationHandler:
                             resolution_name = "1080P"
                             upsample_status_text = "upsampling_1080p"
 
-                        await self._update_request_log_progress(
-                            request_log_state,
-                            token_id=token.id,
-                            status_text=upsample_status_text,
-                            progress=82,
+                        await _notify_video_progress(
+                            82, status_text=upsample_status_text
                         )
                         if stream:
                             yield self._create_stream_chunk(
@@ -7077,11 +7420,8 @@ class GenerationHandler:
                     # 缓存视频 (如果启用)
                     local_url = video_url
                     if config.cache_enabled:
-                        await self._update_request_log_progress(
-                            request_log_state,
-                            token_id=token.id,
-                            status_text="caching_video",
-                            progress=92,
+                        await _notify_video_progress(
+                            92, status_text="caching_video"
                         )
                         try:
                             if stream:
@@ -7271,6 +7611,18 @@ class GenerationHandler:
                     "message": {
                         "role": "assistant",
                         "content": f"![Generated Image]({u})",
+                    },
+                    "finish_reason": "stop",
+                }
+                for idx, u in enumerate(urls)
+            ]
+        elif media_type == "video" and urls and len(urls) > 1:
+            choices = [
+                {
+                    "index": idx,
+                    "message": {
+                        "role": "assistant",
+                        "content": f"```html\n<video src='{u}' controls></video>\n```",
                     },
                     "finish_reason": "stop",
                 }
