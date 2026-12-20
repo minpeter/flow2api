@@ -758,6 +758,46 @@ class TestZzl0zeGetMediaAndPredictMimeFixes(unittest.IsolatedAsyncioTestCase):
             "veo-3.1-lite-4s-landscape",
         )
 
+    async def test_openai_video_content_retries_stale_socket_reset(self):
+        from src.api import routes
+
+        fake_task = SimpleNamespace(
+            task_id="video_retry_1",
+            status="completed",
+            result_urls=["https://storage.googleapis.com/mock/video.mp4"],
+        )
+        fake_db = MagicMock()
+        fake_db.get_task = AsyncMock(return_value=fake_task)
+        fake_handler = MagicMock()
+        fake_handler.db = fake_db
+
+        broken_shared = MagicMock()
+        broken_shared.get = AsyncMock(
+            side_effect=ConnectionError("curl: (55) Recv failure: Connection reset by peer")
+        )
+        ok_resp = SimpleNamespace(status_code=200, content=b"\x00\x00\x00\x18ftypmp42DATA")
+        fresh_session = MagicMock()
+        fresh_session.get = AsyncMock(return_value=ok_resp)
+        fresh_session.close = AsyncMock()
+
+        orig_handler = routes.generation_handler
+        routes.set_generation_handler(fake_handler)
+        try:
+            with (
+                patch.object(routes, "_validate_remote_media_url", new=AsyncMock()),
+                patch.object(routes, "_get_shared_media_session", return_value=broken_shared),
+                patch.object(routes, "close_http_sessions", new=AsyncMock()) as mock_close,
+                patch.object(routes, "AsyncSession", return_value=fresh_session),
+            ):
+                resp = await routes.get_openai_video_content("video_retry_1", api_key="k")
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.body, ok_resp.content)
+                mock_close.assert_awaited_once()
+                fresh_session.get.assert_awaited_once()
+                fresh_session.close.assert_awaited_once()
+        finally:
+            routes.set_generation_handler(orig_handler)
+
 
 class TestP2DeadCodeRemoved(unittest.TestCase):
     def test_no_duplicate_methods_in_generation_handler_or_flow_client(self):

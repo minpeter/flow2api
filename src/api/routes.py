@@ -5102,8 +5102,37 @@ async def get_openai_video_content(
     )
     if not video_bytes:
         await _validate_remote_media_url(source_url)
-        session = _get_shared_media_session()
-        resp = await session.get(source_url, timeout=60, allow_redirects=True)
+        last_exc: Optional[Exception] = None
+        resp = None
+        for attempt in range(3):
+            fresh_session: Optional[AsyncSession] = None
+            try:
+                if attempt == 0:
+                    session = _get_shared_media_session()
+                else:
+                    fresh_session = AsyncSession()
+                    session = fresh_session
+                resp = await session.get(source_url, timeout=60, allow_redirects=True)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    # Drop the shared keep-alive session on stale socket reset (e.g. curl 55/56).
+                    await close_http_sessions()
+                if attempt < 2:
+                    await asyncio.sleep(0.2 * (attempt + 1))
+            finally:
+                if fresh_session is not None:
+                    try:
+                        await fresh_session.close()
+                    except Exception:
+                        pass
+        if last_exc is not None or resp is None:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to fetch video content: {last_exc}",
+            )
         if resp.status_code != 200 or not resp.content:
             raise HTTPException(
                 status_code=502,
