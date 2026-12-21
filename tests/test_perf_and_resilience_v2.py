@@ -1480,5 +1480,53 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
             fake_browser_svc.report_error.assert_awaited_once()
 
 
+class TestBrowserViewportCapping(unittest.TestCase):
+    def test_headed_xvfb_screen_caps_candidate_resolutions(self):
+        env = {"XVFB_SCREEN": "1440x900x24"}
+        with patch.dict(os.environ, env, clear=False):
+            os.environ.pop("FLOW2API_BROWSER_MAX_VIEWPORT", None)
+            with patch("src.services.browser_captcha.config._config", {"captcha": {"browser_headless": False}}):
+                candidates = TokenBrowser._resolve_candidate_resolutions()
+                self.assertTrue(candidates)
+                for w, h in candidates:
+                    self.assertLessEqual(w, 1440)
+                    self.assertLessEqual(h, 900)
+                self.assertNotIn((2736, 1824), candidates)
+                self.assertNotIn((3840, 2160), candidates)
+
+                tb = TokenBrowser(token_id=0, user_data_dir=tempfile.mkdtemp())
+                for _ in range(30):
+                    tb._refresh_browser_profile()
+                    self.assertLessEqual(tb._profile_viewport["width"], 1440)
+                    self.assertLessEqual(tb._profile_viewport["height"], 900)
+                    self.assertGreaterEqual(tb._profile_viewport["height"], 600)
+
+    def test_explicit_max_viewport_override_and_unlimited(self):
+        with patch.dict(
+            os.environ,
+            {"XVFB_SCREEN": "1440x900x24", "FLOW2API_BROWSER_MAX_VIEWPORT": "1920x1080"},
+            clear=False,
+        ):
+            candidates = TokenBrowser._resolve_candidate_resolutions()
+            self.assertIn((1920, 1080), candidates)
+            self.assertNotIn((2736, 1824), candidates)
+
+        with patch.dict(
+            os.environ,
+            {"XVFB_SCREEN": "1440x900x24", "FLOW2API_BROWSER_MAX_VIEWPORT": "unlimited"},
+            clear=False,
+        ):
+            candidates = TokenBrowser._resolve_candidate_resolutions()
+            self.assertEqual(candidates, list(TokenBrowser.RESOLUTIONS))
+
+        with patch.dict(
+            os.environ,
+            {"FLOW2API_BROWSER_MAX_VIEWPORT": "900x650"},
+            clear=False,
+        ):
+            candidates = TokenBrowser._resolve_candidate_resolutions()
+            self.assertEqual(candidates, [(900, 650)])
+
+
 if __name__ == "__main__":
     unittest.main()
