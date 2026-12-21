@@ -7388,7 +7388,13 @@ class BrowserCaptchaService:
 
             same_site = self._normalize_cdp_same_site(cookie.get("sameSite"))
             if same_site is not None:
-                cookie_kwargs["same_site"] = same_site
+                is_secure = (
+                    bool(cookie_kwargs["secure"])
+                    if "secure" in cookie_kwargs
+                    else str(cookie_kwargs.get("url") or "").strip().lower().startswith("https://")
+                )
+                if same_site != cdp.network.CookieSameSite.NONE or is_secure:
+                    cookie_kwargs["same_site"] = same_site
 
             expires = cookie.get("expires")
             if expires not in (None, ""):
@@ -7595,6 +7601,14 @@ class BrowserCaptchaService:
             serialized["url"] = (
                 f"https://{origin.netloc}/" if origin.netloc else "https://flow.google.com/"
             )
+
+        is_secure = (
+            bool(serialized["secure"])
+            if "secure" in serialized
+            else str(serialized.get("url") or "").strip().lower().startswith("https://")
+        )
+        if serialized.get("sameSite") == "None" and not is_secure:
+            serialized.pop("sameSite", None)
 
         return serialized
 

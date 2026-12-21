@@ -1070,6 +1070,33 @@ class PersonalCookieTargetTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertTrue(all(c["sameSite"] == "None" for c in google_cookies))
 
+    def test_serialize_browser_cookie_strips_invalid_non_secure_samesite_none(self):
+        non_secure = BrowserCaptchaService._serialize_browser_cookie_for_storage(
+            {
+                "name": "SID",
+                "value": "sid-val",
+                "domain": ".google.com",
+                "path": "/",
+                "secure": False,
+                "sameSite": "None",
+            }
+        )
+        self.assertIsNotNone(non_secure)
+        self.assertNotIn("sameSite", non_secure)
+
+        secure = BrowserCaptchaService._serialize_browser_cookie_for_storage(
+            {
+                "name": "NID",
+                "value": "nid-val",
+                "domain": ".google.com",
+                "path": "/",
+                "secure": True,
+                "sameSite": "None",
+            }
+        )
+        self.assertIsNotNone(secure)
+        self.assertEqual(secure["sameSite"], "None")
+
     async def test_warmup_initializes_browser_and_binds_project_token(self):
         db = MagicMock()
         db.get_project_by_id = AsyncMock(

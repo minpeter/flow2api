@@ -1531,6 +1531,107 @@ class ProtocolCookieMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(direct["__Secure-1PSIDTS"]["value"], "ts-new-login")
         self.assertEqual(direct["SIDCC"]["value"], "cc-ultra-fresh")
 
+    def test_non_secure_samesite_none_cookies_are_sanitized_for_chromium(self):
+        from src.services.browser_cookie_utils import merge_same_session_google_cookies
+
+        raw_cookies = json.dumps(
+            [
+                {
+                    "name": "SID",
+                    "value": "sid-val",
+                    "domain": ".google.com",
+                    "path": "/",
+                    "secure": False,
+                    "httpOnly": False,
+                    "sameSite": "None",
+                },
+                {
+                    "name": "HSID",
+                    "value": "hsid-val",
+                    "domain": ".google.com",
+                    "path": "/",
+                    "secure": False,
+                    "httpOnly": True,
+                    "sameSite": "no_restriction",
+                },
+                {
+                    "name": "APISID",
+                    "value": "apisid-val",
+                    "domain": ".google.com",
+                    "path": "/",
+                    "sameSite": "None",
+                },
+                {
+                    "name": "SEARCH_SAMESITE",
+                    "value": "strict-val",
+                    "domain": ".google.com",
+                    "path": "/",
+                    "secure": False,
+                    "sameSite": "Strict",
+                },
+                {
+                    "name": "NID",
+                    "value": "nid-val",
+                    "domain": ".google.com",
+                    "path": "/",
+                    "secure": True,
+                    "httpOnly": True,
+                    "sameSite": "None",
+                },
+                {
+                    "name": "__Secure-3PSID",
+                    "value": "3psid-val",
+                    "domain": ".google.com",
+                    "path": "/",
+                    "sameSite": "None",
+                },
+                {
+                    "name": "OSID",
+                    "value": "osid-val",
+                    "url": "https://flow.google.com/",
+                    "sameSite": "None",
+                },
+            ]
+        )
+
+        parsed = {c["name"]: c for c in parse_browser_cookie_payload(raw_cookies)}
+        self.assertNotIn("sameSite", parsed["SID"])
+        self.assertNotIn("sameSite", parsed["HSID"])
+        self.assertNotIn("sameSite", parsed["APISID"])
+        self.assertEqual(parsed["SEARCH_SAMESITE"]["sameSite"], "Strict")
+        self.assertEqual(parsed["NID"]["sameSite"], "None")
+        self.assertEqual(parsed["__Secure-3PSID"]["sameSite"], "None")
+        self.assertTrue(parsed["__Secure-3PSID"]["secure"])
+        self.assertEqual(parsed["OSID"]["sameSite"], "None")
+
+        targets = {c["name"]: c for c in build_browser_cookie_targets(raw_cookies)}
+        self.assertNotIn("sameSite", targets["SID"])
+        self.assertNotIn("sameSite", targets["HSID"])
+        self.assertNotIn("sameSite", targets["APISID"])
+        self.assertEqual(targets["NID"]["sameSite"], "None")
+
+        # Merging a stale DB entry carrying secure=False + sameSite="None" with a
+        # refreshed cookie must not re-introduce invalid SameSite=None.
+        refreshed = json.dumps(
+            [
+                {
+                    "name": "SID",
+                    "value": "sid-val",
+                    "domain": ".google.com",
+                    "path": "/",
+                    "secure": False,
+                    "httpOnly": False,
+                    "expires": 1899999999,
+                }
+            ]
+        )
+        merged = {
+            c["name"]: c
+            for c in json.loads(merge_same_session_google_cookies(raw_cookies, refreshed))
+        }
+        self.assertNotIn("sameSite", merged["SID"])
+        self.assertEqual(merged["NID"]["sameSite"], "None")
+
 
 if __name__ == "__main__":
     unittest.main()

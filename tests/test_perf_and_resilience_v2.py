@@ -1069,6 +1069,28 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
         self.assertEqual(tb._warm_page_solve_count, 0)
         self.assertTrue(tb._is_warm_page_reusable("proj-1", 1, "UPLOAD_IMAGE"))
 
+    async def test_token_browser_prewarm_warm_tab_rejects_about_marketing_redirect(self):
+        tb = TokenBrowser(2, "/tmp/test-prewarm-slot-2", db=None)
+        fake_page = SimpleNamespace(
+            url="https://flow.google.com/about",
+            is_closed=lambda: False,
+            add_init_script=AsyncMock(),
+            close=AsyncMock(),
+        )
+        fake_context = SimpleNamespace(new_page=AsyncMock(return_value=fake_page))
+        tb._get_or_create_shared_browser = AsyncMock(
+            return_value=("pw", "browser", fake_context)
+        )
+        tb._apply_browser_environment_patch = AsyncMock()
+        tb._prepare_flow_runtime_page = AsyncMock(return_value=True)
+
+        ok = await tb.prewarm_warm_tab(
+            "proj-4", "site-key", token_id=4, token_proxy_url=None
+        )
+        self.assertFalse(ok)
+        self.assertIsNone(tb._warm_page)
+        fake_page.close.assert_awaited_once()
+
     def test_warm_tab_ttl_defaults_survive_multi_token_gaps_and_precede_browser_idle_ttl(self):
         from src.core.config import Config
 

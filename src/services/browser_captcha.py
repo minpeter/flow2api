@@ -2712,6 +2712,16 @@ class TokenBrowser:
                 )
                 if not ready:
                     return False
+                final_url = getattr(page, "url", None)
+                if str(project_id or "").strip() and isinstance(final_url, str):
+                    final_path = urlparse(final_url).path.rstrip("/")
+                    if final_path == "/about" or final_path.startswith("/about/"):
+                        debug_logger.log_warning(
+                            f"[BrowserCaptcha] Token-{self.token_id} Warm Tab 预热落入 /about 营销页 "
+                            f"(token_id={effective_token_id}, project={str(project_id or '')[:16]}, "
+                            f"url={final_url[:160]})，不保留常驻以免空转 CPU"
+                        )
+                        return False
                 now_mono = time.monotonic()
                 self._warm_page = page
                 self._warm_page_project_id = str(project_id or "")
