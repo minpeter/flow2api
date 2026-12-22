@@ -10,7 +10,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from src.api import homelab_mcp_routes as mcp_routes
+from src.api import mcp_schema_compiler as schema_compiler
 from src.api import routes
+from src.services.generation_handler import MODEL_CONFIG
 
 NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 NON_USE_HINT_RE = re.compile(
@@ -510,6 +512,550 @@ class TestMcpCatalogConformanceAndExtensions(unittest.IsolatedAsyncioTestCase):
         call_body = json.loads(call_resp.body.decode("utf-8"))
         self.assertEqual(call_body["result"]["resultType"], "complete")
         self.assertGreater(call_body["result"]["structuredContent"]["count"], 0)
+
+        # 6. resources/list, resources/read, prompts/list, prompts/get, and bad arguments
+        #    also return complete 2026-07-28 envelopes (C41).
+        res_list = json.loads(
+            (
+                await mcp_routes.mcp_streamable_http_endpoint(
+                    _FakeRequest(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 207,
+                            "method": "resources/list",
+                            "params": {"_meta": stateless_meta},
+                        },
+                        headers=stateless_headers,
+                    ),
+                    api_key="test",
+                )
+            ).body.decode("utf-8")
+        )["result"]
+        self.assertEqual(res_list["resultType"], "complete")
+        self.assertGreater(res_list["ttlMs"], 0)
+        self.assertEqual(res_list["cacheScope"], "private")
+
+        res_read = json.loads(
+            (
+                await mcp_routes.mcp_streamable_http_endpoint(
+                    _FakeRequest(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 208,
+                            "method": "resources/read",
+                            "params": {
+                                "uri": "flow2api://models",
+                                "_meta": stateless_meta,
+                            },
+                        },
+                        headers=stateless_headers,
+                    ),
+                    api_key="test",
+                )
+            ).body.decode("utf-8")
+        )["result"]
+        self.assertEqual(res_read["resultType"], "complete")
+
+        prm_list = json.loads(
+            (
+                await mcp_routes.mcp_streamable_http_endpoint(
+                    _FakeRequest(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 209,
+                            "method": "prompts/list",
+                            "params": {"_meta": stateless_meta},
+                        },
+                        headers=stateless_headers,
+                    ),
+                    api_key="test",
+                )
+            ).body.decode("utf-8")
+        )["result"]
+        self.assertEqual(prm_list["resultType"], "complete")
+        self.assertGreater(prm_list["ttlMs"], 0)
+        self.assertEqual(prm_list["cacheScope"], "private")
+
+        prm_get = json.loads(
+            (
+                await mcp_routes.mcp_streamable_http_endpoint(
+                    _FakeRequest(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 210,
+                            "method": "prompts/get",
+                            "params": {
+                                "name": "image_to_video_pipeline",
+                                "arguments": {"subject": "mountain sunrise"},
+                                "_meta": stateless_meta,
+                            },
+                        },
+                        headers=stateless_headers,
+                    ),
+                    api_key="test",
+                )
+            ).body.decode("utf-8")
+        )["result"]
+        self.assertEqual(prm_get["resultType"], "complete")
+
+        bad_args_2026 = json.loads(
+            (
+                await mcp_routes.mcp_streamable_http_endpoint(
+                    _FakeRequest(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 211,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "list_models",
+                                "arguments": ["not-an-object"],
+                                "_meta": stateless_meta,
+                            },
+                        },
+                        headers=stateless_headers,
+                    ),
+                    api_key="test",
+                )
+            ).body.decode("utf-8")
+        )["result"]
+        self.assertEqual(bad_args_2026["resultType"], "complete")
+        self.assertTrue(bad_args_2026["isError"])
+
+        # 7. Conflicting header vs params._meta protocolVersion -> -32602
+        mismatch = json.loads(
+            (
+                await mcp_routes.mcp_streamable_http_endpoint(
+                    _FakeRequest(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 212,
+                            "method": "tools/list",
+                            "params": {"_meta": stateless_meta},
+                        },
+                        headers={"mcp-protocol-version": "2025-03-26"},
+                    ),
+                    api_key="test",
+                )
+            ).body.decode("utf-8")
+        )
+        self.assertEqual(mismatch["error"]["code"], -32602)
+
+        # 8. Non-object params -> -32602; missing method -> -32600
+        bad_params = json.loads(
+            (
+                await mcp_routes.mcp_streamable_http_endpoint(
+                    _FakeRequest({"jsonrpc": "2.0", "id": 213, "method": "ping", "params": ["bad"]}),
+                    api_key="test",
+                )
+            ).body.decode("utf-8")
+        )
+        self.assertEqual(bad_params["error"]["code"], -32602)
+
+        missing_method = json.loads(
+            (
+                await mcp_routes.mcp_streamable_http_endpoint(
+                    _FakeRequest({"jsonrpc": "2.0", "id": 214}),
+                    api_key="test",
+                )
+            ).body.decode("utf-8")
+        )
+        self.assertEqual(missing_method["error"]["code"], -32600)
+
+    def test_cross_provider_schema_compiler_and_budgets(self):
+        tools = mcp_routes._MCP_TOOLS
+
+        # Zero unions across entire catalog (generate_video.seconds is integer, not union)
+        mcp_audit = schema_compiler.audit_catalog_for_target(
+            tools, "mcp.2026-07-28.inputSchema"
+        )
+        self.assertTrue(mcp_audit["budgetOk"])
+        self.assertEqual(mcp_audit["totalUnionParams"], 0)
+        self.assertLessEqual(mcp_audit["maxOptionalPerTool"], 12)
+        self.assertLessEqual(mcp_audit["maxInputSchemaBytes"], 5000)
+        self.assertLessEqual(mcp_audit["catalogBytes"], 65536)
+
+        # OpenAI strict: every tool compiles with additionalProperties: false,
+        # explicit required (including [] on no-arg tools), null in enum, and reversible decoder.
+        oa_audit = schema_compiler.audit_catalog_for_target(
+            tools, "openai.responses.function.strict"
+        )
+        self.assertTrue(oa_audit["budgetOk"])
+        by_name = {r["toolName"]: r for r in oa_audit["tools"]}
+        self.assertEqual(by_name["get_capabilities"]["wireSchema"]["required"], [])
+        self.assertEqual(by_name["get_capabilities"]["fidelity"], "exact")
+
+        gen_img_oa = by_name["generate_image"]
+        self.assertEqual(gen_img_oa["fidelity"], "reversible")
+        self.assertIn(None, gen_img_oa["wireSchema"]["properties"]["output_format"]["enum"])
+        self.assertEqual(
+            gen_img_oa["wireSchema"]["properties"]["output_format"]["type"],
+            ["string", "null"],
+        )
+        decoded = schema_compiler.decode_wire_arguments(
+            {
+                "prompt": "sunset",
+                "model": None,
+                "n": 1,
+                "size": None,
+                "aspect_ratio": "16:9",
+                "quality": None,
+                "output_format": None,
+                "seed": None,
+                "project_id": None,
+                "project_name": None,
+                "idempotency_key": None,
+            },
+            gen_img_oa["decoder"],
+        )
+        self.assertEqual(decoded, {"prompt": "sunset", "n": 1, "aspect_ratio": "16:9"})
+
+        # C04 mixed sibling object: decoder strips null ONLY on optional non-nullable path,
+        # leaving required nullable sibling untouched.
+        mixed_source = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "status": {"type": "string", "enum": ["open", "closed"]},
+                "note": {"type": ["string", "null"]},
+            },
+            "required": ["note"],
+        }
+        mixed_res = schema_compiler.compile_input_schema_for_target(
+            mixed_source, "openai.responses.function.strict", tool_name="mixed"
+        )
+        self.assertEqual(mixed_res["fidelity"], "reversible")
+        self.assertIn(None, mixed_res["wireSchema"]["properties"]["status"]["enum"])
+        decoded_mixed = schema_compiler.decode_wire_arguments(
+            {"status": None, "note": None}, mixed_res["decoder"]
+        )
+        self.assertEqual(decoded_mixed, {"note": None})
+
+        # C05 optional nullable collapses missing vs null -> rejected with distinction_lost=True
+        lossy_source = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"note": {"type": ["string", "null"]}},
+            "required": [],
+        }
+        lossy_res = schema_compiler.compile_input_schema_for_target(
+            lossy_source, "openai.responses.function.strict", tool_name="lossy"
+        )
+        self.assertEqual(lossy_res["fidelity"], "unsupported")
+        self.assertIsNone(lossy_res["wireSchema"])
+        self.assertTrue(
+            any(
+                d["code"] == "OPTIONAL_NULLABLE_STATE_COLLAPSE" and d["distinction_lost"]
+                for d in lossy_res["diagnostics"]
+            )
+        )
+
+        # Anthropic strict: full 15-tool catalog emits explicit 24-optional budget diagnostic (C24),
+        # while the curated core strict subset fits cleanly within <= 24 optional params.
+        anth_full = schema_compiler.audit_catalog_for_target(
+            tools, "anthropic.messages.tool.strict.raw"
+        )
+        self.assertFalse(anth_full["budgetOk"])
+        self.assertGreater(anth_full["totalOptionalParams"], 24)
+        self.assertTrue(
+            any(
+                d["code"] == "CATALOG_OPTIONAL_BUDGET_EXCEEDED"
+                for d in anth_full["catalogDiagnostics"]
+            )
+        )
+        core_tools = [
+            t for t in tools if t["name"] in set(schema_compiler.ANTHROPIC_STRICT_CORE_TOOLS)
+        ]
+        anth_core = schema_compiler.audit_catalog_for_target(
+            core_tools, "anthropic.messages.tool.strict.raw"
+        )
+        self.assertTrue(anth_core["budgetOk"])
+        self.assertLessEqual(anth_core["totalOptionalParams"], 24)
+        self.assertEqual(anth_core["totalUnionParams"], 0)
+
+        # Bedrock strict: every tool <= 12 optional params, 0 unions, closed objects
+        bedrock_audit = schema_compiler.audit_catalog_for_target(
+            tools, "bedrock.converse.tool.strict"
+        )
+        self.assertTrue(bedrock_audit["budgetOk"])
+        self.assertLessEqual(bedrock_audit["maxOptionalPerTool"], 12)
+
+        # DeepSeek strict: strips unsupported length/item-count keywords with diagnostics
+        ds_audit = schema_compiler.audit_catalog_for_target(
+            tools, "deepseek.beta.chat.function.strict"
+        )
+        self.assertTrue(ds_audit["budgetOk"])
+        edit_img_ds = {r["toolName"]: r for r in ds_audit["tools"]}["edit_image"]
+        self.assertNotIn("minItems", edit_img_ds["wireSchema"]["properties"]["images"])
+        self.assertNotIn("maxLength", edit_img_ds["wireSchema"]["properties"]["prompt"])
+        self.assertTrue(
+            any(d["code"] == "KEYWORD_DROPPED_TO_RUNTIME" for d in edit_img_ds["diagnostics"])
+        )
+
+        # Cohere V2 strict: total fields <= 200; zero-required tools flagged unsupported (no dummy fields)
+        cohere_audit = schema_compiler.audit_catalog_for_target(
+            tools, "cohere.v2.chat.strict_tools"
+        )
+        self.assertLessEqual(cohere_audit["totalFields"], 200)
+        self.assertIn("get_capabilities", cohere_audit["unsupportedTools"])
+
+        # Gemini Interactions: 0 unions, all tools supported
+        gem_audit = schema_compiler.audit_catalog_for_target(
+            tools, "gemini.interactions.function.parameters"
+        )
+        self.assertTrue(gem_audit["budgetOk"])
+        self.assertEqual(gem_audit["totalUnionParams"], 0)
+
+    def test_mcp_schema_default_and_example_models_are_active_non_deprecated(self):
+        gen_img = mcp_routes._MCP_TOOLS_BY_NAME["generate_image"]
+        gen_vid = mcp_routes._MCP_TOOLS_BY_NAME["generate_video"]
+        for model_id in (
+            gen_img["inputSchema"]["properties"]["model"]["default"],
+            "nano-banana-3",
+            gen_vid["inputSchema"]["properties"]["model"]["default"],
+            "veo_3_1_t2v_lite_landscape",
+            "veo_3_1_i2v_lite_landscape",
+        ):
+            self.assertIn(model_id, MODEL_CONFIG)
+            self.assertFalse(MODEL_CONFIG[model_id].get("deprecated", False))
+        self.assertNotIn("imagen-4", gen_img["inputSchema"]["properties"]["model"]["description"])
+        self.assertNotIn(
+            "veo_3_1_t2v_fast_landscape",
+            gen_vid["inputSchema"]["properties"]["model"]["description"],
+        )
+
+    async def test_mcp_layer4_security_bounds_did_you_mean_and_noarg_tolerance(self):
+        # Blank string and null arguments accepted for zero-required tools (C01)
+        for arg_val in (None, "", "   "):
+            resp = await mcp_routes.mcp_streamable_http_endpoint(
+                _FakeRequest(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 301,
+                        "method": "tools/call",
+                        "params": {"name": "list_models", "arguments": arg_val},
+                    }
+                ),
+                api_key="test",
+            )
+            body = json.loads(resp.body.decode("utf-8"))
+            self.assertFalse(body["result"].get("isError", False))
+            self.assertGreater(body["result"]["structuredContent"]["count"], 0)
+
+        # Blank string rejected on required-arg tool
+        req_blank = json.loads(
+            (
+                await mcp_routes.mcp_streamable_http_endpoint(
+                    _FakeRequest(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 302,
+                            "method": "tools/call",
+                            "params": {"name": "generate_image", "arguments": ""},
+                        }
+                    ),
+                    api_key="test",
+                )
+            ).body.decode("utf-8")
+        )
+        self.assertTrue(req_blank["result"]["isError"])
+
+        # did_you_mean on unknown tool name
+        unk_tool = json.loads(
+            (
+                await mcp_routes.mcp_streamable_http_endpoint(
+                    _FakeRequest(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 303,
+                            "method": "tools/call",
+                            "params": {"name": "generate_images", "arguments": {}},
+                        }
+                    ),
+                    api_key="test",
+                )
+            ).body.decode("utf-8")
+        )
+        self.assertEqual(unk_tool["error"]["code"], -32602)
+        self.assertIn("generate_image", unk_tool["error"]["data"]["did_you_mean"])
+
+        # did_you_mean on camelCase unknown parameter name
+        camel_err = mcp_routes._validate_mcp_tool_arguments(
+            "generate_image", {"prompt": "cat", "aspectRatio": "16:9"}
+        )
+        self.assertIsNotNone(camel_err)
+        camel_payload = json.loads(camel_err["content"][0]["text"])
+        self.assertIn("aspect_ratio", camel_payload["error"]["details"]["did_you_mean"])
+
+        # Flag smuggling, path traversal, CRLF header injection, disallowed URI schemes, malformed ref:// (C30/C42)
+        security_cases = [
+            ("get_video_status", {"video_id": "--audit-tui"}),
+            ("get_video_status", {"video_id": "../etc/passwd"}),
+            ("generate_image", {"prompt": "ok", "idempotency_key": "k1\r\nX-Injected: 1"}),
+            ("generate_image", {"prompt": "ok\x00evil"}),
+            ("generate_image", {"prompt": "ok", "model": "-rf"}),
+            ("upload_media", {"image": "file:///etc/passwd"}),
+            ("upload_media", {"image": "gopher://127.0.0.1:6379/_INFO"}),
+            ("upload_media", {"image": "javascript:alert(1)"}),
+            ("upload_media", {"image": "ref://../../etc/passwd"}),
+            ("upload_media", {"image": "/tmp/../secret.png"}),
+            ("edit_image", {"prompt": "ok", "images": ["ftp://example.com/a.png"]}),
+            ("crop_image", {"media_id": "m1", "top": 0.8, "bottom": 0.2}),
+            ("crop_image", {"media_id": "m1", "left": 0.5, "right": 0.5}),
+            ("edit_video", {"prompt": "ok", "media_id": "v1", "trim_start_seconds": 5.0, "trim_end_seconds": 2.0}),
+            ("edit_video", {"prompt": "ok", "media_id": "v1", "mode": "invalid_mode"}),
+            ("edit_video", {"prompt": "ok", "media_id": "v1", "images": ["https://a.example/1.png"] * 3, "reference_media_ids": ["m1", "m2", "m3"]}),
+            ("generate_video", {"prompt": "ok", "seconds": "8"}),
+            ("generate_video", {"prompt": "ok", "seconds": 0}),
+            ("generate_video", {"prompt": "ok", "seconds": 999}),
+            ("generate_image", {"prompt": "x" * 20000}),
+            ("edit_image", {"prompt": "ok", "images": ["https://a.example/1.png"] * 11}),
+        ]
+        for tool_name, bad_args in security_cases:
+            err = mcp_routes._validate_mcp_tool_arguments(tool_name, bad_args)
+            self.assertIsNotNone(err, f"Expected VALIDATION_ERROR for {tool_name}({bad_args!r})")
+            self.assertTrue(err["isError"])
+            parsed = json.loads(err["content"][0]["text"])
+            self.assertEqual(parsed["error"]["code"], "VALIDATION_ERROR")
+
+        # Valid non-ASCII UTF-8 prompt passes Layer-4 cleanly (C43)
+        self.assertIsNone(
+            mcp_routes._validate_mcp_tool_arguments(
+                "generate_image", {"prompt": "서울 남산타워 노을 풍경 🌇", "aspect_ratio": "16:9"}
+            )
+        )
+
+    async def test_mcp_ambiguous_mutation_timeout_and_internal_field_stripping(self):
+        from fastapi import HTTPException
+
+        # C29: Non-idempotent mutation timeout WITHOUT idempotency_key -> retryable=False, outcome="ambiguous"
+        with patch.object(
+            routes,
+            "flow_upsample_image",
+            AsyncMock(side_effect=HTTPException(status_code=504, detail="Gateway timeout")),
+        ):
+            r_amb = json.loads(
+                (
+                    await mcp_routes.mcp_streamable_http_endpoint(
+                        _FakeRequest(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 401,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "upsample_image",
+                                    "arguments": {"media_id": "m1", "resolution": "2k"},
+                                },
+                            }
+                        ),
+                        api_key="test",
+                    )
+                ).body.decode("utf-8")
+            )
+            err_amb = json.loads(r_amb["result"]["content"][0]["text"])["error"]
+            self.assertEqual(err_amb["code"], "UPSTREAM_TIMEOUT")
+            self.assertFalse(err_amb["retryable"])
+            self.assertEqual(err_amb["outcome"], "ambiguous")
+
+            # Same mutation WITH idempotency_key -> retryable=True
+            r_idem = json.loads(
+                (
+                    await mcp_routes.mcp_streamable_http_endpoint(
+                        _FakeRequest(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 402,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "upsample_image",
+                                    "arguments": {
+                                        "media_id": "m1",
+                                        "resolution": "2k",
+                                        "idempotency_key": "idem-timeout-check-1",
+                                    },
+                                },
+                            }
+                        ),
+                        api_key="test",
+                    )
+                ).body.decode("utf-8")
+            )
+            err_idem = json.loads(r_idem["result"]["content"][0]["text"])["error"]
+            self.assertEqual(err_idem["code"], "UPSTREAM_TIMEOUT")
+            self.assertTrue(err_idem["retryable"])
+            self.assertNotIn("outcome", err_idem)
+
+        # Internal frontendRpc noise stripped from upsample_video & edit_video MCP outputs
+        with (
+            patch.object(
+                routes,
+                "flow_upsample_video",
+                AsyncMock(
+                    return_value={
+                        "mediaId": "v2",
+                        "sourceMediaId": "v1",
+                        "resolution": "VIDEO_RESOLUTION_1080P",
+                        "modelKey": "veo_3_1_upsampler_1080p",
+                        "aspectRatio": "VIDEO_ASPECT_RATIO_LANDSCAPE",
+                        "url": "https://cdn.example/v2.mp4",
+                        "frontendRpc": "p0UkFb",
+                    }
+                ),
+            ),
+            patch.object(
+                routes,
+                "flow_edit_video",
+                AsyncMock(
+                    return_value={
+                        "mediaId": "v3",
+                        "sourceMediaId": "v1",
+                        "modelKey": "macaron_cookie_edit",
+                        "aspectRatio": "VIDEO_ASPECT_RATIO_LANDSCAPE",
+                        "resolution": "VIDEO_RESOLUTION_720P",
+                        "url": "https://cdn.example/v3.mp4",
+                        "frontendRpc": "jIps6",
+                    }
+                ),
+            ),
+        ):
+            r_uv = json.loads(
+                (
+                    await mcp_routes.mcp_streamable_http_endpoint(
+                        _FakeRequest(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 403,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "upsample_video",
+                                    "arguments": {"media_id": "v1", "resolution": "1080p"},
+                                },
+                            }
+                        ),
+                        api_key="test",
+                    )
+                ).body.decode("utf-8")
+            )["result"]
+            self.assertNotIn("frontendRpc", r_uv["structuredContent"])
+
+            r_ev = json.loads(
+                (
+                    await mcp_routes.mcp_streamable_http_endpoint(
+                        _FakeRequest(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 404,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "edit_video",
+                                    "arguments": {"prompt": "add snow", "media_id": "v1", "mode": "standard"},
+                                },
+                            }
+                        ),
+                        api_key="test",
+                    )
+                ).body.decode("utf-8")
+            )["result"]
+            self.assertNotIn("frontendRpc", r_ev["structuredContent"])
 
 
 if __name__ == "__main__":
