@@ -811,7 +811,8 @@ async def _load_image_bytes_from_uri(uri: str) -> bytes:
             return image_bytes
         raise HTTPException(status_code=400, detail=f"Failed to load image from {cleaned}")
 
-    raise HTTPException(status_code=400, detail=f"Unsupported image URI: {cleaned}")
+    preview = cleaned[:40] + ("..." if len(cleaned) > 40 else "")
+    raise HTTPException(status_code=400, detail=f"Unsupported image URI: {preview}")
 
 
 def _coerce_gemini_contents(raw_contents: Optional[List[Any]]) -> List[GeminiContent]:

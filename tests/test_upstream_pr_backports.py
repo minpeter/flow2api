@@ -646,22 +646,27 @@ class TestMcpToolSchemaDesignConformance(unittest.TestCase):
         self.assertTrue(res_extra["isError"])
         err_extra = json.loads(res_extra["content"][0]["text"])
         self.assertEqual(err_extra["error"]["code"], "VALIDATION_ERROR")
-        self.assertTrue(err_extra["error"]["retryable"])
+        self.assertFalse(err_extra["error"]["retryable"])
+        self.assertTrue(err_extra["error"]["fixable"])
         self.assertIn("refresh", err_extra["error"]["retry_hint"])
 
-        # Invalid enum rejected
+        # Invalid enum rejected + long untrusted value truncated & stripped
+        long_bad = "x" * 200 + "\x1b[31m\u202e"
         r_enum = client.post(
             "/mcp",
             json={
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "list_models", "arguments": {"type": "invalid"}},
+                "params": {"name": "list_models", "arguments": {"type": long_bad}},
             },
         )
         err_enum = json.loads(r_enum.json()["result"]["content"][0]["text"])
         self.assertTrue(r_enum.json()["result"]["isError"])
         self.assertEqual(err_enum["error"]["code"], "VALIDATION_ERROR")
+        self.assertLess(len(err_enum["error"]["message"]), 120)
+        self.assertNotIn("\x1b", err_enum["error"]["message"])
+        self.assertNotIn("\u202e", err_enum["error"]["message"])
 
         # Out-of-bounds integer rejected
         r_bounds = client.post(
@@ -677,19 +682,66 @@ class TestMcpToolSchemaDesignConformance(unittest.TestCase):
         self.assertTrue(r_bounds.json()["result"]["isError"])
         self.assertEqual(err_bounds["error"]["code"], "VALIDATION_ERROR")
 
-        # Missing media_id/image rejected on crop_image
-        r_crop = client.post(
+        # Missing or whitespace-only media_id/image rejected on crop_image
+        for bad_crop_args in ({"top": 0.1, "bottom": 0.9}, {"media_id": "   "}):
+            r_crop = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "crop_image", "arguments": bad_crop_args},
+                },
+            )
+            err_crop = json.loads(r_crop.json()["result"]["content"][0]["text"])
+            self.assertTrue(r_crop.json()["result"]["isError"])
+            self.assertEqual(err_crop["error"]["code"], "VALIDATION_ERROR")
+            self.assertIn("media_id", err_crop["error"]["message"])
+
+        # Explicit null on non-nullable optional field rejected cleanly (no TypeError/INTERNAL_ERROR)
+        r_null = client.post(
             "/mcp",
             json={
                 "jsonrpc": "2.0",
-                "id": 5,
+                "id": 50,
                 "method": "tools/call",
-                "params": {"name": "crop_image", "arguments": {"top": 0.1, "bottom": 0.9}},
+                "params": {"name": "crop_image", "arguments": {"media_id": "m1", "top": None}},
             },
         )
-        err_crop = json.loads(r_crop.json()["result"]["content"][0]["text"])
-        self.assertTrue(r_crop.json()["result"]["isError"])
-        self.assertEqual(err_crop["error"]["code"], "VALIDATION_ERROR")
+        err_null = json.loads(r_null.json()["result"]["content"][0]["text"])
+        self.assertTrue(r_null.json()["result"]["isError"])
+        self.assertEqual(err_null["error"]["code"], "VALIDATION_ERROR")
+
+        # Array item type validation (no pydantic ValidationError -> INTERNAL_ERROR)
+        r_arr_item = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 51,
+                "method": "tools/call",
+                "params": {
+                    "name": "generate_svg",
+                    "arguments": {"prompt": "logo", "reference_media_ids": [123]},
+                },
+            },
+        )
+        err_arr_item = json.loads(r_arr_item.json()["result"]["content"][0]["text"])
+        self.assertTrue(r_arr_item.json()["result"]["isError"])
+        self.assertEqual(err_arr_item["error"]["code"], "VALIDATION_ERROR")
+
+        # Non-standard NaN rejected at JSON parse boundary AND in validator directly
+        r_nan = client.post(
+            "/mcp",
+            content=b'{"jsonrpc":"2.0","id":52,"method":"tools/call","params":{"name":"crop_image","arguments":{"media_id":"m1","top":NaN}}}',
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(r_nan.status_code, 400)
+        self.assertEqual(r_nan.json()["error"]["code"], -32700)
+        nan_err = routes._validate_mcp_tool_arguments(
+            "crop_image", {"media_id": "m1", "top": float("nan")}
+        )
+        self.assertIsNotNone(nan_err)
+        self.assertTrue(nan_err["isError"])
 
         # Non-object arguments rejected cleanly
         r_non_obj = client.post(
@@ -705,25 +757,166 @@ class TestMcpToolSchemaDesignConformance(unittest.TestCase):
         self.assertTrue(r_non_obj.json()["result"]["isError"])
         self.assertEqual(err_non_obj["error"]["code"], "VALIDATION_ERROR")
 
-        # HTTPException mapping -> structured error codes
+        # HTTPException status code mapping -> structured error codes
+        for status_code, expected_code, expected_retryable in (
+            (408, "UPSTREAM_TIMEOUT", True),
+            (409, "CONFLICT", False),
+            (410, "VALIDATION_ERROR", False),
+            (413, "VALIDATION_ERROR", False),
+            (429, "RATE_LIMITED", True),
+            (502, "UPSTREAM_UNAVAILABLE", True),
+            (504, "UPSTREAM_TIMEOUT", True),
+        ):
+            with patch.object(
+                routes,
+                "get_usage_summary",
+                new=AsyncMock(side_effect=HTTPException(status_code=status_code, detail="test err")),
+            ):
+                r_err = client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {"name": "get_usage", "arguments": {}},
+                    },
+                )
+                err_body = json.loads(r_err.json()["result"]["content"][0]["text"])
+                self.assertTrue(r_err.json()["result"]["isError"])
+                self.assertEqual(err_body["error"]["code"], expected_code)
+                self.assertEqual(err_body["error"]["retryable"], expected_retryable)
+
+        # Internal KeyError inside a tool handler must NOT become -32602 Unknown tool
         with patch.object(
             routes,
             "get_usage_summary",
-            new=AsyncMock(side_effect=HTTPException(status_code=429, detail="slow down")),
+            new=AsyncMock(side_effect=KeyError("missing_internal_key")),
         ):
-            r_429 = client.post(
+            r_keyerr = client.post(
                 "/mcp",
                 json={
                     "jsonrpc": "2.0",
-                    "id": 7,
+                    "id": 53,
                     "method": "tools/call",
                     "params": {"name": "get_usage", "arguments": {}},
                 },
             )
-            err_429 = json.loads(r_429.json()["result"]["content"][0]["text"])
-            self.assertTrue(r_429.json()["result"]["isError"])
-            self.assertEqual(err_429["error"]["code"], "RATE_LIMITED")
-            self.assertTrue(err_429["error"]["retryable"])
+            self.assertIn("result", r_keyerr.json())
+            self.assertNotIn("error", r_keyerr.json())
+            keyerr_body = json.loads(r_keyerr.json()["result"]["content"][0]["text"])
+            self.assertEqual(keyerr_body["error"]["code"], "INTERNAL_ERROR")
+            self.assertNotIn("missing_internal_key", keyerr_body["error"]["message"])
+
+        # generate_image non-200 JSONResponse normalized into _mcp_tool_error envelope
+        fake_503 = routes.JSONResponse(
+            status_code=503,
+            content={"error": {"message": "Draining", "code": "server_draining", "retry_after_seconds": 5}},
+        )
+        with patch.object(
+            routes,
+            "_execute_openai_images_request",
+            new=AsyncMock(return_value=fake_503),
+        ):
+            r_img_503 = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 54,
+                    "method": "tools/call",
+                    "params": {"name": "generate_image", "arguments": {"prompt": "red cube"}},
+                },
+            )
+            img_err = json.loads(r_img_503.json()["result"]["content"][0]["text"])
+            self.assertTrue(r_img_503.json()["result"]["isError"])
+            self.assertEqual(img_err["error"]["code"], "UPSTREAM_UNAVAILABLE")
+            self.assertTrue(img_err["error"]["retryable"])
+            self.assertEqual(img_err["error"]["details"]["retry_after_seconds"], 5)
+
+        # Realistic nullable outputs (crop url=None, svg mediaId=None) satisfy outputSchema
+        with patch.object(
+            routes,
+            "flow_crop_image",
+            new=AsyncMock(return_value={"mediaId": "c1", "url": None}),
+        ), patch.object(
+            routes,
+            "flow_generate_svg",
+            new=AsyncMock(return_value={"mediaId": None, "svg": "<svg/>", "layers": [], "embedded": False, "zip_url": None}),
+        ), patch.object(
+            routes,
+            "flow_decompose_image_layers",
+            new=AsyncMock(return_value={"mediaId": "d1", "layers": [{"name": "bg", "url": "https://x/bg.png", "raw": [1, 2, 3]}], "zip_url": None}),
+        ):
+            r_c = client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 55, "method": "tools/call", "params": {"name": "crop_image", "arguments": {"media_id": "m1"}}},
+            ).json()["result"]
+            self.assertEqual(r_c["structuredContent"], {"mediaId": "c1", "url": None})
+
+            r_s = client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 56, "method": "tools/call", "params": {"name": "generate_svg", "arguments": {"prompt": "icon"}}},
+            ).json()["result"]
+            self.assertEqual(r_s["structuredContent"]["mediaId"], None)
+
+            r_d = client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 57, "method": "tools/call", "params": {"name": "decompose_layers", "arguments": {"media_id": "m1"}}},
+            ).json()["result"]
+            self.assertNotIn("raw", r_d["structuredContent"]["layers"][0])
+
+        # Protocol version negotiation + legacy 2025-03-26 omits outputSchema/structuredContent
+        r_init_legacy = client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 58, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+        )
+        self.assertEqual(r_init_legacy.json()["result"]["protocolVersion"], "2025-03-26")
+
+        r_list_legacy = client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 59, "method": "tools/list"},
+            headers={"MCP-Protocol-Version": "2025-03-26"},
+        )
+        self.assertTrue(all("outputSchema" not in t for t in r_list_legacy.json()["result"]["tools"]))
+
+        r_call_legacy = client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 60, "method": "tools/call", "params": {"name": "list_models", "arguments": {"type": "image"}}},
+            headers={"MCP-Protocol-Version": "2025-03-26"},
+        )
+        self.assertNotIn("structuredContent", r_call_legacy.json()["result"])
+
+        # Other notifications return 202 Accepted (not -32601)
+        r_cancel = client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}},
+        )
+        self.assertEqual(r_cancel.status_code, 202)
+
+        # idempotency_key deduplicates generate_image retries
+        mock_img = AsyncMock(
+            return_value=routes.JSONResponse(
+                status_code=200,
+                content={"created": 123, "data": [{"url": "https://img/1.png"}]},
+            )
+        )
+        idem_k = f"mcp-test-{int(time.time() * 1000)}"
+        with patch.object(routes, "_execute_openai_images_request", new=mock_img):
+            for rid in (61, 62):
+                r_id = client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "generate_image",
+                            "arguments": {"prompt": "blue crane", "idempotency_key": idem_k},
+                        },
+                    },
+                )
+                self.assertEqual(r_id.status_code, 200)
+                self.assertFalse(r_id.json()["result"].get("isError", False))
+            self.assertEqual(mock_img.await_count, 1)
 
         # Valid call emits both text and structuredContent
         r_ok = client.post(

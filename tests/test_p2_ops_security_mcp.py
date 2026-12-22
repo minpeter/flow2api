@@ -364,20 +364,23 @@ class TestP2FlowRpcsCapabilitiesAndMcp(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("generate_image", cap["mcp"]["tools"])
                 self.assertGreater(cap["models"]["active"], 0)
 
-                # MCP initialize
+                # MCP initialize (defaults to latest supported protocol version)
                 r_init = client.post(
                     "/mcp",
                     json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
                 )
                 self.assertEqual(r_init.status_code, 200)
-                self.assertEqual(r_init.json()["result"]["protocolVersion"], "2025-03-26")
+                self.assertEqual(
+                    r_init.json()["result"]["protocolVersion"],
+                    routes._MCP_PROTOCOL_VERSION,
+                )
 
-                # MCP notifications/initialized -> 204
+                # MCP notifications/initialized -> 202 Accepted
                 r_notif = client.post(
                     "/mcp",
                     json={"jsonrpc": "2.0", "method": "notifications/initialized"},
                 )
-                self.assertEqual(r_notif.status_code, 204)
+                self.assertEqual(r_notif.status_code, 202)
 
                 # MCP tools/list
                 r_tools = client.post(

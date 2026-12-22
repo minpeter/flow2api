@@ -5,13 +5,17 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import json
-from typing import Any, Dict, List, Optional
+import math
+import re
+from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
+from pydantic import ValidationError as PydanticValidationError
 
 from ..core.auth import verify_api_key_flexible
+from ..core.logger import debug_logger
 from ..core.models import Task
 from ..services.generation_handler import MODEL_CONFIG
 from . import routes as _routes
@@ -19,7 +23,17 @@ from . import routes as _routes
 router = APIRouter()
 
 
-_MCP_PROTOCOL_VERSION = "2025-03-26"
+_MCP_PROTOCOL_VERSION = "2025-11-25"
+_MCP_SUPPORTED_PROTOCOL_VERSIONS: Tuple[str, ...] = (
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+)
+_MCP_STRUCTURED_OUTPUT_VERSIONS = {"2025-11-25", "2025-06-18"}
+
+_CONTROL_AND_BIDI_RE = re.compile(
+    r"(?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200d\ufeff\u202a-\u202e\u2066-\u2069])"
+)
 
 
 def _canonicalize_schema_obj(obj: Any) -> Any:
@@ -31,16 +45,36 @@ def _canonicalize_schema_obj(obj: Any) -> Any:
     return obj
 
 
+def _sanitize_error_fragment(val: Any, max_len: int = 40) -> str:
+    cleaned = _CONTROL_AND_BIDI_RE.sub("", str(val or "")).replace("\r", " ").replace("\n", " ").strip()
+    if len(cleaned) > max_len:
+        return cleaned[:max_len] + "..."
+    return cleaned
+
+
+def _sanitize_error_message(msg: Any, max_len: int = 240) -> str:
+    cleaned = _CONTROL_AND_BIDI_RE.sub("", str(msg or "")).strip()
+    if len(cleaned) > max_len:
+        return cleaned[:max_len] + "..."
+    return cleaned
+
+
 _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "generate_image",
         "description": (
-            "Generate one or more new images from a text prompt via Google Flow (Imagen / Nano Banana / Gemini Image). "
+            "Generate one or more new raster images from a text prompt via Google Flow (Imagen / Nano Banana / Gemini Image). "
             "Use for text-to-image creation. "
             "Do not use for modifying existing images or creating vector SVGs; use edit_image or generate_svg instead. "
-            "Consumes Flow image credits; latency is typically 5-25s. "
-            "Returns OpenAI-compatible image URLs and creation metadata."
+            "Consumes Flow image credits (latency 5-25s); pass idempotency_key for safe retries. "
+            "Returns created timestamp and a data array of image URLs."
         ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -75,7 +109,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 },
                 "output_format": {
                     "type": "string",
-                    "description": "Optional output image encoding.",
+                    "description": "Optional preferred image encoding when transcoding applies.",
                     "enum": ["png", "jpeg", "webp"],
                 },
                 "seed": {
@@ -90,6 +124,10 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional Flow project name hint.",
                 },
+                "idempotency_key": {
+                    "type": "string",
+                    "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
+                },
             },
             "required": ["prompt"],
         },
@@ -102,8 +140,8 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                     "items": {
                         "type": "object",
                         "properties": {
-                            "url": {"type": "string"},
-                            "revised_prompt": {"type": "string"},
+                            "url": {"type": ["string", "null"]},
+                            "revised_prompt": {"type": ["string", "null"]},
                         },
                     },
                 },
@@ -114,11 +152,17 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
         "name": "edit_image",
         "description": (
             "Edit, restyle, or compose an image using one or more reference images plus a text instruction. "
-            "Accepts HTTPS URLs, ref://<sha256> upload handles, or base64 data URIs. "
+            "Accepts HTTPS URLs, ref://<sha256> handles, base64 data URIs, or raw base64 images. "
             "Do not use for pure text-to-image, rectangular cropping, or layer extraction; use generate_image, crop_image, or decompose_layers instead. "
-            "Consumes Flow image credits; latency is 5-25s. "
-            "Returns OpenAI-compatible edited image URLs."
+            "Consumes Flow image credits (latency 5-25s); pass idempotency_key for safe retries. "
+            "Returns created timestamp and a data array of edited image URLs."
         ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -159,7 +203,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 },
                 "output_format": {
                     "type": "string",
-                    "description": "Optional output image encoding.",
+                    "description": "Optional preferred image encoding when transcoding applies.",
                     "enum": ["png", "jpeg", "webp"],
                 },
                 "seed": {
@@ -174,6 +218,10 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional Flow project name hint.",
                 },
+                "idempotency_key": {
+                    "type": "string",
+                    "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
+                },
             },
             "required": ["prompt", "images"],
         },
@@ -186,8 +234,8 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                     "items": {
                         "type": "object",
                         "properties": {
-                            "url": {"type": "string"},
-                            "revised_prompt": {"type": "string"},
+                            "url": {"type": ["string", "null"]},
+                            "revised_prompt": {"type": ["string", "null"]},
                         },
                     },
                 },
@@ -197,12 +245,18 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "generate_video",
         "description": (
-            "Submit an asynchronous text-to-video generation job via Google Flow (Veo 3.1 / Omni 1.2) and return a queued video_id. "
-            "Use when creating video clips; poll progress with get_video_status. "
+            "Submit an asynchronous text-to-video generation job via Google Flow (Veo 3.1 / Omni 1.2) and return a queued job id. "
+            "Use for text-to-video creation; poll completion every 5-15s with get_video_status using the returned id. "
             "Do not use for checking an existing job or generating still images; use get_video_status or generate_image instead. "
-            "Consumes Flow video credits and runs asynchronously in the background. "
-            "Returns the initial job object containing id, status, and model."
+            "Consumes Flow video credits and runs asynchronously (typically 30-180s); pass idempotency_key for safe retries. "
+            "Returns the initial job object with id, status, model, and progress."
         ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -213,16 +267,20 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 },
                 "model": {
                     "type": "string",
-                    "description": "Flow video model ID (e.g. omni-1.2-flash, veo_3_1_t2v_fast_landscape).",
+                    "description": "Flow text-to-video model ID (e.g. omni-1.2-flash, veo_3_1_t2v_fast_landscape).",
                     "default": "omni-1.2-flash",
                 },
                 "size": {
                     "type": "string",
-                    "description": "Optional WxH video resolution hint (e.g. 1280x720, 720x1280).",
+                    "description": "Optional WxH video resolution hint (e.g. 1280x720, 720x1280, 1024x1024).",
                 },
                 "seconds": {
+                    "type": ["integer", "string"],
+                    "description": "Optional clip duration in seconds (e.g. 5, 8, 10).",
+                },
+                "idempotency_key": {
                     "type": "string",
-                    "description": "Optional clip duration in seconds as string (e.g. '5', '8', '10').",
+                    "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
                 },
             },
             "required": ["prompt"],
@@ -232,28 +290,41 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "id": {"type": "string"},
                 "object": {"type": "string"},
-                "status": {"type": "string"},
+                "status": {
+                    "type": "string",
+                    "enum": ["queued", "in_progress", "completed", "failed"],
+                },
                 "model": {"type": "string"},
                 "progress": {"type": "integer"},
+                "url": {"type": ["string", "null"]},
+                "result_urls": {"type": "array", "items": {"type": "string"}},
+                "error": {"type": ["object", "string", "null"]},
+                "completed_at": {"type": ["integer", "string", "null"]},
             },
         },
     },
     {
         "name": "get_video_status",
         "description": (
-            "Retrieve the current status, progress percentage, and output video URLs for an existing async video job. "
-            "Use after generate_video with its returned video_id. "
+            "Retrieve the current status, progress percentage, error details, and output video URLs for an existing async video job. "
+            "Use after generate_video with its returned id (poll every 5-15s until completed or failed). "
             "Do not use for starting a new video job or inspecting global queue metrics; use generate_video or get_usage instead. "
             "Read-only; no credits consumed and safe to poll. "
             "Returns the serialized video job status object."
         ),
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "properties": {
                 "video_id": {
                     "type": "string",
-                    "description": "Video job ID returned by generate_video (e.g. video_abc123...).",
+                    "description": "Video job ID returned in generate_video's 'id' field (e.g. video_abc123...).",
                 },
             },
             "required": ["video_id"],
@@ -263,10 +334,16 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "id": {"type": "string"},
                 "object": {"type": "string"},
-                "status": {"type": "string"},
+                "status": {
+                    "type": "string",
+                    "enum": ["queued", "in_progress", "completed", "failed"],
+                },
                 "model": {"type": "string"},
                 "progress": {"type": "integer"},
-                "url": {"type": "string"},
+                "url": {"type": ["string", "null"]},
+                "result_urls": {"type": "array", "items": {"type": "string"}},
+                "error": {"type": ["object", "string", "null"]},
+                "completed_at": {"type": ["integer", "string", "null"]},
             },
         },
     },
@@ -279,6 +356,12 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
             "Read-only and instantaneous; no credits consumed. "
             "Returns a models array and total count."
         ),
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -305,7 +388,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                         "type": "object",
                         "properties": {
                             "id": {"type": "string"},
-                            "type": {"type": "string"},
+                            "type": {"type": ["string", "null"]},
                             "deprecated": {"type": "boolean"},
                         },
                     },
@@ -316,12 +399,18 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "get_capabilities",
         "description": (
-            "Return a live snapshot of Flow2API endpoints, MCP tool list, active model counts, token pool summary, and queue health. "
-            "Use for service discovery and health/readiness inspection. "
+            "Return a live snapshot of Flow2API service metadata, endpoints, MCP tools, active model counts, token pool summary, and queue health. "
+            "Use for service discovery and readiness inspection. "
             "Do not use for per-account credit balances or full model ID listings; use get_usage or list_models instead. "
             "Read-only and fast; no credits consumed. "
-            "Returns structured service, endpoints, mcp, models, tokens, and queue objects."
+            "Returns service name plus structured endpoints, mcp, models, tokens, and queue objects."
         ),
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -342,12 +431,18 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "segment_image",
         "description": (
-            "Detect and segment distinct objects in an image with normalized masks/bounding boxes (and optional cropped cutouts). "
-            "Provide either an existing Flow media_id or an image (URL, ref://<sha256>, or data URI). "
-            "Do not use for manual rectangular cropping or foreground/background PSD-style layer separation; use crop_image or decompose_layers instead. "
-            "Calls Google Flow CsdYNb RPC; latency is typically 3-12s. "
+            "Detect and segment distinct objects in an image with normalized bounding boxes, labels, priorities, and optional crop metadata. "
+            "Provide either an existing Flow media_id (from prior Flow media tools) or an image (HTTPS URL, ref://<sha256>, or data URI). "
+            "Do not use for manual rectangular cropping or foreground/background layer separation; use crop_image or decompose_layers instead. "
+            "Uploads image if media_id is omitted; latency is typically 3-12s. "
             "Returns mediaId and an array of detected segments."
         ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -374,7 +469,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
-                "mediaId": {"type": "string"},
+                "mediaId": {"type": ["string", "null"]},
                 "segments": {
                     "type": "array",
                     "items": {"type": "object"},
@@ -386,11 +481,17 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
         "name": "crop_image",
         "description": (
             "Crop a rectangular region from a Flow media_id or image using normalized coordinates [top, left, bottom, right] in [0, 1]. "
-            "Requires 0 <= top < bottom <= 1 and 0 <= left < right <= 1, plus media_id or image. "
+            "Requires 0 <= top < bottom <= 1 and 0 <= left < right <= 1, plus either media_id or image. "
             "Do not use for semantic object detection or generative edits; use segment_image or edit_image instead. "
-            "Calls Google Flow sAVZzc RPC and resolves the cropped media URL; latency is 3-10s. "
-            "Returns the new cropped mediaId and image URL."
+            "Creates a cropped Flow media item and resolves its URL (latency 3-10s). "
+            "Returns the cropped mediaId and resolved url (null if URL resolution is temporarily unavailable)."
         ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -440,20 +541,26 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
         "outputSchema": {
             "type": "object",
             "properties": {
-                "mediaId": {"type": "string"},
-                "url": {"type": "string"},
+                "mediaId": {"type": ["string", "null"]},
+                "url": {"type": ["string", "null"]},
             },
         },
     },
     {
         "name": "decompose_layers",
         "description": (
-            "Decompose an image into separate background and foreground transparent layers with resolved URLs and optional ZIP bundle. "
-            "Provide either media_id or image (URL, ref://<sha256>, or data URI). "
-            "Do not use for bounding-box object segmentation or SVG vector generation; use segment_image or generate_svg instead. "
-            "Calls Google Flow b7qELb + as29s RPCs; consumes Flow image credits and takes 10-30s. "
-            "Returns mediaId, layers array with URLs, and optional zip_url."
+            "Decompose an image into separate background and foreground transparent layers with resolved URLs and optional ZIP export. "
+            "Provide either media_id or image (HTTPS URL, ref://<sha256>, or data URI). "
+            "Do not use for bounding-box object detection or SVG vector generation; use segment_image or generate_svg instead. "
+            "Consumes Flow image credits (latency 10-30s); pass idempotency_key for safe retries. "
+            "Returns mediaId, layers array with resolved URLs, and optional zip_url."
         ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -479,29 +586,39 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                     "description": "When true, download layers locally and include a downloadable zip_url (default false).",
                     "default": False,
                 },
+                "idempotency_key": {
+                    "type": "string",
+                    "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
+                },
             },
         },
         "outputSchema": {
             "type": "object",
             "properties": {
-                "mediaId": {"type": "string"},
+                "mediaId": {"type": ["string", "null"]},
                 "layers": {
                     "type": "array",
                     "items": {"type": "object"},
                 },
-                "zip_url": {"type": "string"},
+                "zip_url": {"type": ["string", "null"]},
             },
         },
     },
     {
         "name": "generate_svg",
         "description": (
-            "Generate a layered scalable vector graphic (SVG) from a prompt via Google Flow NY6MHc, with optional raster embedding and ZIP export. "
+            "Generate a layered scalable vector graphic (SVG) from a text prompt, with optional raster embedding and ZIP export. "
             "Use for icons, logos, diagrams, and clean vector art. "
             "Do not use for photorealistic raster images or editing existing raster photos; use generate_image or edit_image instead. "
-            "Consumes Flow credits; latency is typically 8-25s. "
-            "Returns mediaId, SVG markup, layer URLs, and optional zip_url."
+            "Consumes Flow credits (latency 8-25s); pass idempotency_key for safe retries. "
+            "Returns mediaId (nullable), svg markup, layers array, and optional zip_url."
         ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -537,20 +654,24 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                     "description": "When true, package SVG and assets into a local ZIP and return zip_url (default false).",
                     "default": False,
                 },
+                "idempotency_key": {
+                    "type": "string",
+                    "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
+                },
             },
             "required": ["prompt"],
         },
         "outputSchema": {
             "type": "object",
             "properties": {
-                "mediaId": {"type": "string"},
-                "svg": {"type": "string"},
+                "mediaId": {"type": ["string", "null"]},
+                "svg": {"type": ["string", "null"]},
                 "layers": {
                     "type": "array",
                     "items": {"type": "object"},
                 },
                 "embedded": {"type": "boolean"},
-                "zip_url": {"type": "string"},
+                "zip_url": {"type": ["string", "null"]},
             },
         },
     },
@@ -558,18 +679,24 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
         "name": "get_usage",
         "description": (
             "Return active Flow account credit balances, paygate tiers, today's request usage breakdown, and generation queue status. "
-            "Set refresh=true to pull live credits directly from Google Flow. "
+            "Set refresh=true to fetch live credits from Google Flow and refresh cached token balances in the database. "
             "Do not use for model catalog listing or endpoint discovery; use list_models or get_capabilities instead. "
-            "Read-only; no credits consumed (refresh=true makes one upstream credit query per active token). "
+            "No credits consumed; refresh=false is read-only while refresh=true queries upstream once per active token. "
             "Returns accounts, today_usage, and generation_queue objects."
         ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "properties": {
                 "refresh": {
                     "type": "boolean",
-                    "description": "When true, fetch live credit balances from Google Flow instead of cached DB values (default false).",
+                    "description": "When true, fetch live credit balances from Google Flow and update cached DB balances (default false).",
                     "default": False,
                 },
             },
@@ -589,8 +716,40 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
 ]
 
 _MCP_TOOLS: List[Dict[str, Any]] = [_canonicalize_schema_obj(t) for t in _RAW_MCP_TOOLS]
+_MCP_TOOLS_LEGACY_2025_03: List[Dict[str, Any]] = [
+    _canonicalize_schema_obj({k: v for k, v in t.items() if k != "outputSchema"})
+    for t in _MCP_TOOLS
+]
 _MCP_TOOLS_BY_NAME: Dict[str, Dict[str, Any]] = {t["name"]: t for t in _MCP_TOOLS}
 
+
+class _IdempotentRequestProxy:
+    """Thin request wrapper injecting an Idempotency-Key header for MCP tool calls."""
+
+    def __init__(self, raw_request: Request, idempotency_key: str):
+        self._raw = raw_request
+        merged = dict(getattr(raw_request, "headers", {}) or {})
+        merged["idempotency-key"] = idempotency_key
+        self.headers = merged
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._raw, item)
+
+
+def _strip_layer_raw_noise(payload: Any) -> Any:
+    """Drop opaque upstream 'raw' RPC arrays from decompose_layers outputs for MCP hygiene."""
+    if not isinstance(payload, dict):
+        return payload
+    layers = payload.get("layers")
+    if not isinstance(layers, list):
+        return payload
+    cleaned_layers = []
+    for layer in layers:
+        if isinstance(layer, dict) and "raw" in layer:
+            cleaned_layers.append({k: v for k, v in layer.items() if k != "raw"})
+        else:
+            cleaned_layers.append(layer)
+    return {**payload, "layers": cleaned_layers}
 
 
 async def _build_flow_capabilities_snapshot() -> Dict[str, Any]:
@@ -713,6 +872,7 @@ async def _build_flow_capabilities_snapshot() -> Dict[str, Any]:
             "endpoint": "/mcp",
             "transport": "streamable-http",
             "protocolVersion": _MCP_PROTOCOL_VERSION,
+            "supportedProtocolVersions": list(_MCP_SUPPORTED_PROTOCOL_VERSIONS),
             "tools": [t["name"] for t in _MCP_TOOLS],
         },
         "models": {
@@ -728,14 +888,12 @@ async def _build_flow_capabilities_snapshot() -> Dict[str, Any]:
     }
 
 
-
 @router.get("/v1/flow/capabilities")
 async def get_flow_capabilities(
     api_key: str = Depends(verify_api_key_flexible),
 ):
     """Return Flow2API live capabilities, model counts, token pool summary, and endpoints."""
     return JSONResponse(content=await _build_flow_capabilities_snapshot())
-
 
 
 def _mcp_jsonrpc_result(req_id: Any, result: Any) -> Dict[str, Any]:
@@ -747,22 +905,91 @@ def _mcp_jsonrpc_error(req_id: Any, code: int, message: str) -> Dict[str, Any]:
 
 
 def _canonical_json_response(content: Any, *, status_code: int = 200) -> Response:
-    """Return deterministic, key-sorted compact JSON for prompt-cache stability (C35)."""
-    body = json.dumps(content, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    """Return deterministic, RFC 8259 compliant, key-sorted compact JSON (C35)."""
+    body = json.dumps(
+        content,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
     return Response(content=body, status_code=status_code, media_type="application/json")
 
 
-def _mcp_tool_content(payload: Any, *, is_error: bool = False) -> Dict[str, Any]:
+def _matches_schema_type(val: Any, expected: Any) -> bool:
+    if isinstance(expected, list):
+        return any(_matches_schema_type(val, t) for t in expected)
+    if expected == "null":
+        return val is None
+    if expected == "boolean":
+        return isinstance(val, bool)
+    if expected == "integer":
+        return isinstance(val, int) and not isinstance(val, bool)
+    if expected == "number":
+        return (
+            isinstance(val, (int, float))
+            and not isinstance(val, bool)
+            and math.isfinite(float(val))
+        )
+    if expected == "string":
+        return isinstance(val, str)
+    if expected == "array":
+        return isinstance(val, list)
+    if expected == "object":
+        return isinstance(val, dict)
+    return True
+
+
+def _matches_output_schema(payload: Any, schema: Optional[Dict[str, Any]]) -> bool:
+    """Lightweight runtime self-check so structuredContent never violates outputSchema."""
+    if not isinstance(schema, dict):
+        return True
+    expected_type = schema.get("type")
+    if expected_type is not None and not _matches_schema_type(payload, expected_type):
+        return False
+    if "enum" in schema and isinstance(schema["enum"], list) and payload not in schema["enum"]:
+        return False
+    if isinstance(payload, dict):
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        for req_k in schema.get("required") or []:
+            if req_k not in payload:
+                return False
+        for k, v in payload.items():
+            if k in props and isinstance(props[k], dict):
+                if not _matches_output_schema(v, props[k]):
+                    return False
+    elif isinstance(payload, list):
+        items_schema = schema.get("items")
+        if isinstance(items_schema, dict):
+            for item in payload:
+                if not _matches_output_schema(item, items_schema):
+                    return False
+    return True
+
+
+def _mcp_tool_content(
+    payload: Any,
+    *,
+    is_error: bool = False,
+    include_structured: bool = True,
+    output_schema: Optional[Dict[str, Any]] = None,
+    tool_name: Optional[str] = None,
+) -> Dict[str, Any]:
     text = (
         payload
         if isinstance(payload, str)
-        else json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        else json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False)
     )
     out: Dict[str, Any] = {"content": [{"type": "text", "text": text}]}
     if is_error:
         out["isError"] = True
-    elif isinstance(payload, dict):
-        out["structuredContent"] = payload
+    elif include_structured and isinstance(payload, dict):
+        if _matches_output_schema(payload, output_schema):
+            out["structuredContent"] = payload
+        else:
+            debug_logger.log_warning(
+                f"[MCP] Omitting structuredContent for '{tool_name or 'unknown'}': payload did not match outputSchema"
+            )
     return out
 
 
@@ -771,83 +998,122 @@ def _mcp_tool_error(
     message: str,
     *,
     retryable: bool = False,
+    fixable: Optional[bool] = None,
     retry_hint: str = "",
     details: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     err: Dict[str, Any] = {
         "code": str(code),
-        "message": str(message),
+        "message": _sanitize_error_message(message),
         "retryable": bool(retryable),
     }
+    if fixable is not None:
+        err["fixable"] = bool(fixable)
     if retry_hint:
-        err["retry_hint"] = str(retry_hint)
+        err["retry_hint"] = _sanitize_error_message(retry_hint)
     if details:
         err["details"] = details
     return _mcp_tool_content({"success": False, "error": err}, is_error=True)
 
 
-def _mcp_error_from_http_exception(exc: HTTPException) -> Dict[str, Any]:
-    status = int(getattr(exc, "status_code", 500) or 500)
-    detail = exc.detail
-    message = (
-        detail
-        if isinstance(detail, str)
-        else json.dumps(detail, sort_keys=True, ensure_ascii=False)
-    )
-    if status in (400, 422):
+def _mcp_error_from_status(
+    status: int,
+    message: str,
+    *,
+    details: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    safe_msg = _sanitize_error_message(message)
+    if status in (400, 410, 413, 422):
+        hint = "Fix the invalid or unsupported parameter values and retry."
+        if status == 410:
+            hint = "Call list_models to choose an active, non-deprecated model ID."
+        elif status == 413:
+            hint = "Reduce image size or upload a smaller asset before retrying."
         return _mcp_tool_error(
             "VALIDATION_ERROR",
-            message,
-            retryable=True,
-            retry_hint="Fix the invalid parameter values and retry.",
+            safe_msg,
+            retryable=False,
+            fixable=True,
+            retry_hint=hint,
+            details=details,
         )
     if status in (401, 403):
         return _mcp_tool_error(
             "AUTH_SCOPE_DENIED",
-            message,
+            safe_msg,
             retryable=False,
+            fixable=False,
             retry_hint="Check API key permissions or Flow account credentials.",
+            details=details,
         )
     if status == 404:
         return _mcp_tool_error(
             "NOT_FOUND",
-            message,
+            safe_msg,
             retryable=False,
+            fixable=True,
             retry_hint="Verify the requested resource ID exists before retrying.",
+            details=details,
+        )
+    if status == 408 or status == 504:
+        return _mcp_tool_error(
+            "UPSTREAM_TIMEOUT",
+            safe_msg,
+            retryable=True,
+            retry_hint="Upstream request timed out; retry after a short backoff (use idempotency_key for mutations).",
+            details=details,
+        )
+    if status == 409:
+        return _mcp_tool_error(
+            "CONFLICT",
+            safe_msg,
+            retryable=False,
+            fixable=True,
+            retry_hint="Use a fresh idempotency_key for a different payload, or resend the original payload.",
+            details=details,
         )
     if status == 429:
         return _mcp_tool_error(
             "RATE_LIMITED",
-            message,
+            safe_msg,
             retryable=True,
-            retry_hint="Wait briefly and retry, or check queue/usage via get_usage.",
+            retry_hint="Wait briefly and retry, or inspect queue/usage via get_usage.",
+            details=details,
         )
-    if status == 504:
-        return _mcp_tool_error(
-            "UPSTREAM_TIMEOUT",
-            message,
-            retryable=True,
-            retry_hint="Upstream Flow request timed out; retry after a short backoff.",
-        )
-    if status == 503:
+    if status in (502, 503):
         return _mcp_tool_error(
             "UPSTREAM_UNAVAILABLE",
-            message,
+            safe_msg,
             retryable=True,
-            retry_hint="Service or token pool is temporarily unavailable; check get_capabilities and retry shortly.",
+            retry_hint="Upstream service or token pool is temporarily unavailable; check get_capabilities and retry shortly.",
+            details=details,
         )
     return _mcp_tool_error(
         "INTERNAL_ERROR",
-        message,
+        safe_msg,
         retryable=(status >= 500),
+        details=details,
     )
+
+
+def _mcp_error_from_http_exception(exc: HTTPException) -> Dict[str, Any]:
+    status = int(getattr(exc, "status_code", 500) or 500)
+    detail = exc.detail
+    if isinstance(detail, dict):
+        err_obj = detail.get("error") if isinstance(detail.get("error"), dict) else detail
+        message = str(err_obj.get("message") or json.dumps(detail, sort_keys=True, ensure_ascii=False))
+    elif isinstance(detail, str):
+        message = detail
+    else:
+        message = json.dumps(detail, sort_keys=True, ensure_ascii=False)
+    return _mcp_error_from_status(status, message)
 
 
 def _validate_mcp_tool_arguments(
     tool_name: str,
     arguments: Dict[str, Any],
 ) -> Optional[Dict[str, Any]]:
-    """Enforce closed-object schema (C06) and basic type/enum/bound checks at runtime."""
+    """Enforce closed-object schema (C06), nullability (C04), array items, finite numbers, and bounds."""
     tool = _MCP_TOOLS_BY_NAME.get(tool_name)
     if tool is None:
         return None
@@ -858,12 +1124,14 @@ def _validate_mcp_tool_arguments(
     if schema.get("additionalProperties") is False:
         extra_keys = sorted(k for k in arguments if k not in props)
         if extra_keys:
+            safe_extras = [_sanitize_error_fragment(k) for k in extra_keys[:8]]
             return _mcp_tool_error(
                 "VALIDATION_ERROR",
-                f"Unknown argument(s) for '{tool_name}': {', '.join(extra_keys)}.",
-                retryable=True,
+                f"Unknown argument(s) for '{tool_name}': {', '.join(safe_extras)}.",
+                retryable=False,
+                fixable=True,
                 retry_hint=f"Remove unknown arguments. Allowed parameters for {tool_name}: {allowed_list}.",
-                details={"unknown_keys": extra_keys, "allowed_keys": sorted(props)},
+                details={"unknown_keys": safe_extras, "allowed_keys": sorted(props)},
             )
 
     for req_key in schema.get("required") or []:
@@ -871,99 +1139,180 @@ def _validate_mcp_tool_arguments(
             return _mcp_tool_error(
                 "VALIDATION_ERROR",
                 f"Missing required argument '{req_key}' for '{tool_name}'.",
-                retryable=True,
+                retryable=False,
+                fixable=True,
                 retry_hint=f"Provide '{req_key}' and retry.",
             )
         prop_schema = props.get(req_key) or {}
-        if prop_schema.get("type") == "string" and not str(arguments[req_key]).strip():
-            return _mcp_tool_error(
-                "VALIDATION_ERROR",
-                f"Argument '{req_key}' for '{tool_name}' must be a non-empty string.",
-                retryable=True,
-                retry_hint=f"Provide a non-empty string for '{req_key}'.",
-            )
+        if prop_schema.get("type") == "string":
+            if not isinstance(arguments[req_key], str) or not arguments[req_key].strip():
+                return _mcp_tool_error(
+                    "VALIDATION_ERROR",
+                    f"Argument '{req_key}' for '{tool_name}' must be a non-empty string.",
+                    retryable=False,
+                    fixable=True,
+                    retry_hint=f"Provide a non-empty string for '{req_key}'.",
+                )
 
     for key, val in arguments.items():
-        if val is None or key not in props:
+        if key not in props:
             continue
         ps = props[key]
         expected = ps.get("type")
-        if expected == "string" and not isinstance(val, str):
-            return _mcp_tool_error(
-                "VALIDATION_ERROR",
-                f"Argument '{key}' must be a string.",
-                retryable=True,
-                retry_hint=f"Pass a string value for '{key}'.",
-            )
-        if expected == "boolean" and not isinstance(val, bool):
-            return _mcp_tool_error(
-                "VALIDATION_ERROR",
-                f"Argument '{key}' must be a boolean.",
-                retryable=True,
-                retry_hint=f"Pass true or false for '{key}'.",
-            )
-        if expected == "integer" and (isinstance(val, bool) or not isinstance(val, int)):
-            return _mcp_tool_error(
-                "VALIDATION_ERROR",
-                f"Argument '{key}' must be an integer.",
-                retryable=True,
-                retry_hint=f"Pass an integer value for '{key}'.",
-            )
-        if expected == "number" and (isinstance(val, bool) or not isinstance(val, (int, float))):
-            return _mcp_tool_error(
-                "VALIDATION_ERROR",
-                f"Argument '{key}' must be a number.",
-                retryable=True,
-                retry_hint=f"Pass a numeric value for '{key}'.",
-            )
-        if expected == "array":
-            if not isinstance(val, list):
+        allows_null = expected == "null" or (isinstance(expected, list) and "null" in expected)
+        if val is None:
+            if not allows_null:
                 return _mcp_tool_error(
                     "VALIDATION_ERROR",
-                    f"Argument '{key}' must be an array.",
-                    retryable=True,
-                    retry_hint=f"Pass a JSON array for '{key}'.",
+                    f"Argument '{key}' cannot be null.",
+                    retryable=False,
+                    fixable=True,
+                    retry_hint=f"Omit '{key}' to use its default, or pass a valid {expected} value.",
                 )
+            continue
+
+        if expected is not None and not _matches_schema_type(val, expected):
+            if expected == "number" and isinstance(val, (int, float)) and not isinstance(val, bool) and not math.isfinite(float(val)):
+                return _mcp_tool_error(
+                    "VALIDATION_ERROR",
+                    f"Argument '{key}' must be a finite number (NaN/Infinity not allowed).",
+                    retryable=False,
+                    fixable=True,
+                    retry_hint=f"Pass a finite numeric value for '{key}'.",
+                )
+            type_desc = " or ".join(expected) if isinstance(expected, list) else str(expected)
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"Argument '{key}' must be of type {type_desc}.",
+                retryable=False,
+                fixable=True,
+                retry_hint=f"Pass a valid {type_desc} value for '{key}'.",
+            )
+
+        if expected == "array" or (isinstance(expected, list) and "array" in expected and isinstance(val, list)):
             min_items = ps.get("minItems")
             if min_items is not None and len(val) < int(min_items):
                 return _mcp_tool_error(
                     "VALIDATION_ERROR",
                     f"Argument '{key}' must contain at least {min_items} item(s).",
-                    retryable=True,
+                    retryable=False,
+                    fixable=True,
                     retry_hint=f"Provide at least {min_items} item(s) in '{key}'.",
                 )
+            items_schema = ps.get("items")
+            if isinstance(items_schema, dict):
+                item_type = items_schema.get("type")
+                for idx, item in enumerate(val):
+                    if item_type is not None and not _matches_schema_type(item, item_type):
+                        return _mcp_tool_error(
+                            "VALIDATION_ERROR",
+                            f"Element {idx} of '{key}' must be of type {item_type}.",
+                            retryable=False,
+                            fixable=True,
+                            retry_hint=f"Ensure every item in '{key}' is a valid {item_type}.",
+                        )
+                    if item_type == "string" and not str(item).strip():
+                        return _mcp_tool_error(
+                            "VALIDATION_ERROR",
+                            f"Element {idx} of '{key}' must be a non-empty string.",
+                            retryable=False,
+                            fixable=True,
+                            retry_hint=f"Remove empty strings from '{key}'.",
+                        )
+
         allowed_enum = ps.get("enum")
         if allowed_enum is not None and val not in allowed_enum:
             return _mcp_tool_error(
                 "VALIDATION_ERROR",
-                f"Invalid value '{val}' for '{key}'.",
-                retryable=True,
+                f"Invalid value '{_sanitize_error_fragment(val)}' for '{key}'.",
+                retryable=False,
+                fixable=True,
                 retry_hint=f"Allowed values for '{key}': {', '.join(map(str, allowed_enum))}.",
             )
-        if expected in ("integer", "number"):
+
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
             minimum = ps.get("minimum")
             maximum = ps.get("maximum")
             if minimum is not None and val < minimum:
                 return _mcp_tool_error(
                     "VALIDATION_ERROR",
                     f"Argument '{key}' ({val}) is below minimum {minimum}.",
-                    retryable=True,
+                    retryable=False,
+                    fixable=True,
                     retry_hint=f"Use a value >= {minimum} for '{key}'.",
                 )
             if maximum is not None and val > maximum:
                 return _mcp_tool_error(
                     "VALIDATION_ERROR",
                     f"Argument '{key}' ({val}) exceeds maximum {maximum}.",
-                    retryable=True,
+                    retryable=False,
+                    fixable=True,
                     retry_hint=f"Use a value <= {maximum} for '{key}'.",
                 )
     return None
+
+
+async def _run_mcp_with_optional_idempotency(
+    scope: str,
+    arguments: Dict[str, Any],
+    raw_request: Request,
+    executor,
+) -> Tuple[int, Dict[str, Any]]:
+    """Run an MCP mutation through Flow2API's SQLite-backed idempotency layer when idempotency_key is supplied."""
+    idem_key = str(arguments.get("idempotency_key") or "").strip()
+    if not idem_key:
+        status, body = await executor()
+        return status, body
+
+    proxy_req = _IdempotentRequestProxy(raw_request, idem_key)
+    payload_for_hash = {k: v for k, v in arguments.items() if k != "idempotency_key"}
+
+    async def _wrapped() -> JSONResponse:
+        status, body = await executor()
+        return JSONResponse(status_code=status, content=body)
+
+    resp = await _routes._run_with_idempotency(
+        scope,
+        proxy_req,
+        _wrapped,
+        request_payload=payload_for_hash,
+    )
+    body = json.loads(resp.body.decode("utf-8"))
+    return resp.status_code, body
+
+
+def _wrap_openai_image_resp_for_mcp(
+    status_code: int,
+    body: Any,
+    *,
+    include_structured: bool,
+    output_schema: Optional[Dict[str, Any]],
+    tool_name: str,
+) -> Dict[str, Any]:
+    if status_code == 200 and isinstance(body, dict):
+        return _mcp_tool_content(
+            body,
+            include_structured=include_structured,
+            output_schema=output_schema,
+            tool_name=tool_name,
+        )
+    msg = "Image generation failed"
+    details: Optional[Dict[str, Any]] = None
+    if isinstance(body, dict):
+        err_obj = body.get("error") if isinstance(body.get("error"), dict) else body
+        if err_obj.get("message"):
+            msg = str(err_obj["message"])
+        if err_obj.get("retry_after_seconds") is not None:
+            details = {"retry_after_seconds": err_obj["retry_after_seconds"]}
+    return _mcp_error_from_status(status_code, msg, details=details)
 
 
 async def _dispatch_mcp_tool(
     name: str,
     arguments: Dict[str, Any],
     raw_request: Request,
+    *,
+    protocol_version: str = _MCP_PROTOCOL_VERSION,
 ) -> Dict[str, Any]:
     if name not in _MCP_TOOLS_BY_NAME:
         raise KeyError(name)
@@ -971,6 +1320,17 @@ async def _dispatch_mcp_tool(
     validation_err = _validate_mcp_tool_arguments(name, arguments)
     if validation_err is not None:
         return validation_err
+
+    include_structured = protocol_version in _MCP_STRUCTURED_OUTPUT_VERSIONS
+    out_schema = _MCP_TOOLS_BY_NAME[name].get("outputSchema")
+
+    def _ok(payload: Any) -> Dict[str, Any]:
+        return _mcp_tool_content(
+            payload,
+            include_structured=include_structured,
+            output_schema=out_schema,
+            tool_name=name,
+        )
 
     if name == "list_models":
         filter_type = str(arguments.get("type") or "").strip().lower()
@@ -982,149 +1342,212 @@ async def _dispatch_mcp_tool(
             if filter_type and str(cfg.get("type") or "").lower() != filter_type:
                 continue
             models_out.append({"id": mid, "type": cfg.get("type"), "deprecated": bool(cfg.get("deprecated", False))})
-        return _mcp_tool_content({"models": models_out, "count": len(models_out)})
+        return _ok({"models": models_out, "count": len(models_out)})
 
     if name == "get_capabilities":
-        return _mcp_tool_content(await _build_flow_capabilities_snapshot())
+        return _ok(await _build_flow_capabilities_snapshot())
 
     if name == "get_usage":
         res = await _routes.get_usage_summary(
             refresh=bool(arguments.get("refresh", False)),
             api_key="mcp",
         )
-        return _mcp_tool_content(res)
+        return _ok(res)
 
     if name == "segment_image":
-        if not arguments.get("media_id") and not arguments.get("image"):
+        media_id = str(arguments.get("media_id") or "").strip() or None
+        image = str(arguments.get("image") or "").strip() or None
+        if not media_id and not image:
             return _mcp_tool_error(
                 "VALIDATION_ERROR",
                 "Either 'media_id' or 'image' must be provided for segment_image.",
-                retryable=True,
+                retryable=False,
+                fixable=True,
                 retry_hint="Pass an existing Flow media_id or an image URL / ref://<sha256> / data URI.",
             )
         req = _routes.FlowMediaToolRequest(
-            mediaId=arguments.get("media_id"),
-            image=arguments.get("image"),
+            mediaId=media_id,
+            image=image,
             aspectRatio=arguments.get("aspect_ratio"),
             include_crops=bool(arguments.get("include_crops", False)),
         )
         res = await _routes.flow_segment_image(
             req, http_request=raw_request, api_key="mcp"
         )
-        return _mcp_tool_content(res)
+        return _ok(res)
 
     if name == "crop_image":
-        if not arguments.get("media_id") and not arguments.get("image"):
+        media_id = str(arguments.get("media_id") or "").strip() or None
+        image = str(arguments.get("image") or "").strip() or None
+        if not media_id and not image:
             return _mcp_tool_error(
                 "VALIDATION_ERROR",
                 "Either 'media_id' or 'image' must be provided for crop_image.",
-                retryable=True,
+                retryable=False,
+                fixable=True,
                 retry_hint="Pass an existing Flow media_id or an image URL / ref://<sha256> / data URI.",
             )
+        top = 0.0 if arguments.get("top") is None else float(arguments["top"])
+        left = 0.0 if arguments.get("left") is None else float(arguments["left"])
+        bottom = 1.0 if arguments.get("bottom") is None else float(arguments["bottom"])
+        right = 1.0 if arguments.get("right") is None else float(arguments["right"])
         req = _routes.FlowCropRequest(
-            mediaId=arguments.get("media_id"),
-            image=arguments.get("image"),
-            top=float(arguments.get("top", 0.0)),
-            left=float(arguments.get("left", 0.0)),
-            bottom=float(arguments.get("bottom", 1.0)),
-            right=float(arguments.get("right", 1.0)),
+            mediaId=media_id,
+            image=image,
+            top=top,
+            left=left,
+            bottom=bottom,
+            right=right,
             aspectRatio=arguments.get("aspect_ratio"),
         )
         res = await _routes.flow_crop_image(
             req, http_request=raw_request, api_key="mcp"
         )
-        return _mcp_tool_content(res)
+        return _ok(res)
 
     if name == "decompose_layers":
-        if not arguments.get("media_id") and not arguments.get("image"):
+        media_id = str(arguments.get("media_id") or "").strip() or None
+        image = str(arguments.get("image") or "").strip() or None
+        if not media_id and not image:
             return _mcp_tool_error(
                 "VALIDATION_ERROR",
                 "Either 'media_id' or 'image' must be provided for decompose_layers.",
-                retryable=True,
+                retryable=False,
+                fixable=True,
                 retry_hint="Pass an existing Flow media_id or an image URL / ref://<sha256> / data URI.",
             )
-        req = _routes.FlowMediaToolRequest(
-            mediaId=arguments.get("media_id"),
-            image=arguments.get("image"),
-            prompt=arguments.get("prompt"),
-            aspectRatio=arguments.get("aspect_ratio"),
-            download_local=bool(arguments.get("download_local", False)),
+
+        async def _exec_decompose() -> Tuple[int, Dict[str, Any]]:
+            req = _routes.FlowMediaToolRequest(
+                mediaId=media_id,
+                image=image,
+                prompt=arguments.get("prompt"),
+                aspectRatio=arguments.get("aspect_ratio"),
+                download_local=bool(arguments.get("download_local", False)),
+            )
+            res = await _routes.flow_decompose_image_layers(
+                req, http_request=raw_request, api_key="mcp"
+            )
+            return 200, _strip_layer_raw_noise(res)
+
+        status, body = await _run_mcp_with_optional_idempotency(
+            "mcp:decompose_layers", arguments, raw_request, _exec_decompose
         )
-        res = await _routes.flow_decompose_image_layers(
-            req, http_request=raw_request, api_key="mcp"
-        )
-        return _mcp_tool_content(res)
+        if status != 200:
+            return _mcp_error_from_status(
+                status,
+                str((body.get("error") or {}).get("message") if isinstance(body, dict) else body),
+            )
+        return _ok(body)
 
     if name == "generate_svg":
         prompt = str(arguments.get("prompt") or "").strip()
-        req = _routes.FlowSvgGenerateRequest(
-            prompt=prompt,
-            aspectRatio=arguments.get("aspect_ratio"),
-            mediaId=arguments.get("media_id"),
-            image=arguments.get("image"),
-            referenceMediaIds=arguments.get("reference_media_ids"),
-            embed=bool(arguments.get("embed", False)),
-            download_local=bool(arguments.get("download_local", False)),
+
+        async def _exec_svg() -> Tuple[int, Dict[str, Any]]:
+            req = _routes.FlowSvgGenerateRequest(
+                prompt=prompt,
+                aspectRatio=arguments.get("aspect_ratio"),
+                mediaId=str(arguments.get("media_id") or "").strip() or None,
+                image=str(arguments.get("image") or "").strip() or None,
+                referenceMediaIds=arguments.get("reference_media_ids"),
+                embed=bool(arguments.get("embed", False)),
+                download_local=bool(arguments.get("download_local", False)),
+            )
+            res = await _routes.flow_generate_svg(
+                req, http_request=raw_request, api_key="mcp"
+            )
+            return 200, res
+
+        status, body = await _run_mcp_with_optional_idempotency(
+            "mcp:generate_svg", arguments, raw_request, _exec_svg
         )
-        res = await _routes.flow_generate_svg(
-            req, http_request=raw_request, api_key="mcp"
-        )
-        return _mcp_tool_content(res)
+        if status != 200:
+            return _mcp_error_from_status(
+                status,
+                str((body.get("error") or {}).get("message") if isinstance(body, dict) else body),
+            )
+        return _ok(body)
 
     if name == "generate_image":
         prompt = str(arguments.get("prompt") or "").strip()
-        resp = await _routes._execute_openai_images_request(
-            raw_model=str(arguments.get("model") or "gemini-3.1-flash-image-landscape"),
-            prompt=prompt,
-            images=[],
-            n=max(1, min(int(arguments.get("n") or 1), 4)),
-            size=arguments.get("size"),
-            quality=arguments.get("quality"),
-            response_format="url",
-            thinking_level=None,
-            aspect_ratio_explicit=arguments.get("aspect_ratio"),
-            raw_request=raw_request,
-            seed=arguments.get("seed"),
-            output_format=arguments.get("output_format"),
-            project_id=arguments.get("project_id"),
-            project_name=arguments.get("project_name"),
+
+        async def _exec_gen_img() -> Tuple[int, Dict[str, Any]]:
+            resp = await _routes._execute_openai_images_request(
+                raw_model=str(arguments.get("model") or "gemini-3.1-flash-image-landscape"),
+                prompt=prompt,
+                images=[],
+                n=max(1, min(int(arguments.get("n") or 1), 4)),
+                size=arguments.get("size"),
+                quality=arguments.get("quality"),
+                response_format="url",
+                thinking_level=None,
+                aspect_ratio_explicit=arguments.get("aspect_ratio"),
+                raw_request=raw_request,
+                seed=arguments.get("seed"),
+                output_format=arguments.get("output_format"),
+                project_id=arguments.get("project_id"),
+                project_name=arguments.get("project_name"),
+            )
+            return resp.status_code, json.loads(resp.body.decode("utf-8"))
+
+        status, body = await _run_mcp_with_optional_idempotency(
+            "mcp:generate_image", arguments, raw_request, _exec_gen_img
         )
-        body = json.loads(resp.body.decode("utf-8"))
-        return _mcp_tool_content(body, is_error=(resp.status_code != 200))
+        return _wrap_openai_image_resp_for_mcp(
+            status,
+            body,
+            include_structured=include_structured,
+            output_schema=out_schema,
+            tool_name=name,
+        )
 
     if name == "edit_image":
         prompt = str(arguments.get("prompt") or "").strip()
         raw_images = arguments.get("images") or []
+        loader = getattr(_routes, "_load_flow_tool_image_bytes", None) or _routes._load_image_bytes_from_uri
         decoded_images: List[bytes] = []
         for ref in raw_images:
-            img_bytes = await _routes._load_image_bytes_from_uri(str(ref))
+            img_bytes = await loader(str(ref))
             if img_bytes:
                 decoded_images.append(img_bytes)
         if not decoded_images:
             return _mcp_tool_error(
                 "VALIDATION_ERROR",
                 "Failed to load any reference images from 'images'.",
-                retryable=True,
+                retryable=False,
+                fixable=True,
                 retry_hint="Verify each entry is a reachable HTTPS URL, valid ref://<sha256>, or base64 data URI.",
             )
-        resp = await _routes._execute_openai_images_request(
-            raw_model=str(arguments.get("model") or "gemini-3.1-flash-image-landscape"),
-            prompt=prompt,
-            images=decoded_images,
-            n=max(1, min(int(arguments.get("n") or 1), 4)),
-            size=arguments.get("size"),
-            quality=arguments.get("quality"),
-            response_format="url",
-            thinking_level=None,
-            aspect_ratio_explicit=arguments.get("aspect_ratio"),
-            raw_request=raw_request,
-            seed=arguments.get("seed"),
-            output_format=arguments.get("output_format"),
-            project_id=arguments.get("project_id"),
-            project_name=arguments.get("project_name"),
+
+        async def _exec_edit_img() -> Tuple[int, Dict[str, Any]]:
+            resp = await _routes._execute_openai_images_request(
+                raw_model=str(arguments.get("model") or "gemini-3.1-flash-image-landscape"),
+                prompt=prompt,
+                images=decoded_images,
+                n=max(1, min(int(arguments.get("n") or 1), 4)),
+                size=arguments.get("size"),
+                quality=arguments.get("quality"),
+                response_format="url",
+                thinking_level=None,
+                aspect_ratio_explicit=arguments.get("aspect_ratio"),
+                raw_request=raw_request,
+                seed=arguments.get("seed"),
+                output_format=arguments.get("output_format"),
+                project_id=arguments.get("project_id"),
+                project_name=arguments.get("project_name"),
+            )
+            return resp.status_code, json.loads(resp.body.decode("utf-8"))
+
+        status, body = await _run_mcp_with_optional_idempotency(
+            "mcp:edit_image", arguments, raw_request, _exec_edit_img
         )
-        body = json.loads(resp.body.decode("utf-8"))
-        return _mcp_tool_content(body, is_error=(resp.status_code != 200))
+        return _wrap_openai_image_resp_for_mcp(
+            status,
+            body,
+            include_structured=include_structured,
+            output_schema=out_schema,
+            tool_name=name,
+        )
 
     if name == "generate_video":
         drain_err = _routes._check_generation_drain()
@@ -1138,10 +1561,12 @@ async def _dispatch_mcp_tool(
             )
         prompt = str(arguments.get("prompt") or "").strip()
         raw_model = str(arguments.get("model") or "omni-1.2-flash").strip()
+        raw_seconds = arguments.get("seconds")
+        seconds_str = str(raw_seconds).strip() if raw_seconds is not None else None
         resolved_model = _routes._resolve_openai_video_job_model(
             raw_model,
             size=arguments.get("size"),
-            seconds=arguments.get("seconds"),
+            seconds=seconds_str,
         )
         deprecated_msg = _routes._get_deprecated_model_error(
             resolved_model
@@ -1150,64 +1575,77 @@ async def _dispatch_mcp_tool(
             return _mcp_tool_error(
                 "VALIDATION_ERROR",
                 deprecated_msg,
-                retryable=True,
+                retryable=False,
+                fixable=True,
                 retry_hint="Call list_models(type='video') to choose an active video model.",
             )
         model_cfg = MODEL_CONFIG.get(resolved_model)
         if not model_cfg or model_cfg.get("type") != "video":
             return _mcp_tool_error(
                 "VALIDATION_ERROR",
-                f"Unsupported video model: {raw_model}",
-                retryable=True,
+                f"Unsupported video model: {_sanitize_error_fragment(raw_model)}",
+                retryable=False,
+                fixable=True,
                 retry_hint="Call list_models(type='video') to list valid video model IDs.",
             )
-        handler = _routes._ensure_generation_handler()
-        db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
-        if db is None:
-            return _mcp_tool_error(
-                "UPSTREAM_UNAVAILABLE",
-                "Database unavailable.",
-                retryable=True,
-                retry_hint="Retry shortly after checking service readiness via get_capabilities.",
+        validate_img_count = getattr(_routes, "_validate_openai_video_image_count", None)
+        if callable(validate_img_count):
+            validate_img_count(resolved_model, model_cfg, 0)
+
+        aspect_override = None
+        extract_aspect = getattr(_routes, "_extract_openai_video_aspect_ratio_override", None)
+        if callable(extract_aspect):
+            aspect_override = extract_aspect(arguments.get("size"), None)
+
+        async def _exec_gen_vid() -> Tuple[int, Dict[str, Any]]:
+            handler = _routes._ensure_generation_handler()
+            db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
+            if db is None:
+                return 503, {"error": {"message": "Database unavailable."}}
+            active_tokens = (
+                await db.get_active_tokens() if hasattr(db, "get_active_tokens") else []
             )
-        active_tokens = (
-            await db.get_active_tokens() if hasattr(db, "get_active_tokens") else []
-        )
-        owner_token_id = (
-            int(active_tokens[0].id)
-            if active_tokens and getattr(active_tokens[0], "id", None) is not None
-            else None
-        )
-        if owner_token_id is None:
-            return _mcp_tool_error(
-                "UPSTREAM_UNAVAILABLE",
-                "No active Flow token available.",
-                retryable=True,
-                retry_hint="Check token pool status via get_usage or get_capabilities.",
+            owner_token_id = (
+                int(active_tokens[0].id)
+                if active_tokens and getattr(active_tokens[0], "id", None) is not None
+                else None
             )
-        video_id = f"video_{uuid.uuid4().hex[:24]}"
-        task = Task(
-            task_id=video_id,
-            token_id=owner_token_id,
-            model=resolved_model,
-            prompt=prompt,
-            status="queued",
-            progress=0,
-            created_at=datetime.now(timezone.utc),
-        )
-        await db.create_task(task)
-        bg = asyncio.create_task(
-            _routes._run_openai_video_job(
-                video_id=video_id,
+            if owner_token_id is None:
+                return 503, {"error": {"message": "No active Flow token available."}}
+            video_id = f"video_{uuid.uuid4().hex[:24]}"
+            task = Task(
+                task_id=video_id,
+                token_id=owner_token_id,
                 model=resolved_model,
-                requested_model=raw_model,
                 prompt=prompt,
-                images=[],
-                base_url_override=_routes._get_request_base_url(raw_request),
+                status="queued",
+                progress=0,
+                created_at=datetime.now(timezone.utc),
             )
+            await db.create_task(task)
+            run_kwargs: Dict[str, Any] = {
+                "video_id": video_id,
+                "model": resolved_model,
+                "requested_model": raw_model,
+                "prompt": prompt,
+                "images": [],
+                "base_url_override": _routes._get_request_base_url(raw_request),
+            }
+            if aspect_override is not None:
+                run_kwargs["aspect_ratio_override"] = aspect_override
+            bg = asyncio.create_task(_routes._run_openai_video_job(**run_kwargs))
+            _routes._ACTIVE_VIDEO_JOBS[video_id] = bg
+            return 200, _routes._serialize_openai_video_job(task)
+
+        status, body = await _run_mcp_with_optional_idempotency(
+            "mcp:generate_video", arguments, raw_request, _exec_gen_vid
         )
-        _routes._ACTIVE_VIDEO_JOBS[video_id] = bg
-        return _mcp_tool_content(_routes._serialize_openai_video_job(task))
+        if status != 200:
+            return _mcp_error_from_status(
+                status,
+                str((body.get("error") or {}).get("message") if isinstance(body, dict) else body),
+            )
+        return _ok(body)
 
     if name == "get_video_status":
         video_id = str(arguments.get("video_id") or "").strip()
@@ -1224,13 +1662,21 @@ async def _dispatch_mcp_tool(
         if not task:
             return _mcp_tool_error(
                 "NOT_FOUND",
-                f"Video job '{video_id}' not found.",
+                f"Video job '{_sanitize_error_fragment(video_id)}' not found.",
                 retryable=False,
-                retry_hint="Check the video_id returned by generate_video.",
+                fixable=True,
+                retry_hint="Check the 'id' field returned by generate_video.",
             )
-        return _mcp_tool_content(_routes._serialize_openai_video_job(task))
+        return _ok(_routes._serialize_openai_video_job(task))
 
     raise KeyError(name)
+
+
+def _resolve_request_protocol_version(raw_request: Request) -> str:
+    hdr = str(raw_request.headers.get("mcp-protocol-version") or "").strip()
+    if hdr in _MCP_SUPPORTED_PROTOCOL_VERSIONS:
+        return hdr
+    return _MCP_PROTOCOL_VERSION
 
 
 @router.post("/mcp")
@@ -1240,31 +1686,45 @@ async def mcp_streamable_http_endpoint(
 ):
     """Built-in Streamable HTTP MCP server (JSON-RPC 2.0)."""
     try:
-        payload = await raw_request.json()
+        raw_body = await raw_request.body()
+        payload = json.loads(
+            raw_body.decode("utf-8"),
+            parse_constant=lambda c: (_ for _ in ()).throw(
+                ValueError(f"Non-standard JSON constant not allowed: {c}")
+            ),
+        )
     except Exception as exc:
-        return JSONResponse(
+        return _canonical_json_response(
+            _mcp_jsonrpc_error(None, -32700, f"Parse error: {_sanitize_error_message(exc)}"),
             status_code=400,
-            content=_mcp_jsonrpc_error(None, -32700, f"Parse error: {exc}"),
         )
     if not isinstance(payload, dict):
-        return JSONResponse(
+        return _canonical_json_response(
+            _mcp_jsonrpc_error(None, -32600, "Invalid Request: expected JSON object"),
             status_code=400,
-            content=_mcp_jsonrpc_error(None, -32600, "Invalid Request: expected JSON object"),
         )
 
+    has_id = "id" in payload
     req_id = payload.get("id")
     method = str(payload.get("method") or "").strip()
     params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
 
-    if method == "notifications/initialized":
-        return Response(status_code=204)
+    # JSON-RPC 2.0 / Streamable HTTP notifications carry no 'id' and receive 202 Accepted
+    if method.startswith("notifications/") or not has_id:
+        return Response(status_code=202)
 
     if method == "initialize":
+        requested_ver = str(params.get("protocolVersion") or "").strip()
+        negotiated_ver = (
+            requested_ver
+            if requested_ver in _MCP_SUPPORTED_PROTOCOL_VERSIONS
+            else _MCP_PROTOCOL_VERSION
+        )
         return _canonical_json_response(
             _mcp_jsonrpc_result(
                 req_id,
                 {
-                    "protocolVersion": _MCP_PROTOCOL_VERSION,
+                    "protocolVersion": negotiated_ver,
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "flow2api", "version": "1.0.0"},
                 },
@@ -1274,13 +1734,31 @@ async def mcp_streamable_http_endpoint(
     if method == "ping":
         return _canonical_json_response(_mcp_jsonrpc_result(req_id, {}))
 
+    req_proto_ver = _resolve_request_protocol_version(raw_request)
+
     if method == "tools/list":
+        tools_payload = (
+            _MCP_TOOLS
+            if req_proto_ver in _MCP_STRUCTURED_OUTPUT_VERSIONS
+            else _MCP_TOOLS_LEGACY_2025_03
+        )
         return _canonical_json_response(
-            _mcp_jsonrpc_result(req_id, {"tools": _MCP_TOOLS})
+            _mcp_jsonrpc_result(req_id, {"tools": tools_payload})
         )
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "").strip()
+        if not tool_name:
+            return _canonical_json_response(
+                _mcp_jsonrpc_error(req_id, -32602, "Missing tool name")
+            )
+        if tool_name not in _MCP_TOOLS_BY_NAME:
+            return _canonical_json_response(
+                _mcp_jsonrpc_error(
+                    req_id, -32602, f"Unknown tool: {_sanitize_error_fragment(tool_name)}"
+                )
+            )
+
         raw_args = params.get("arguments")
         if raw_args is None:
             tool_args: Dict[str, Any] = {}
@@ -1293,35 +1771,51 @@ async def mcp_streamable_http_endpoint(
                     _mcp_tool_error(
                         "VALIDATION_ERROR",
                         "Tool arguments must be a JSON object.",
-                        retryable=True,
+                        retryable=False,
+                        fixable=True,
                         retry_hint="Pass an object mapping parameter names to values, or omit arguments for no-arg tools.",
                     ),
                 )
             )
-        if not tool_name:
-            return JSONResponse(
-                content=_mcp_jsonrpc_error(req_id, -32602, "Missing tool name")
-            )
         try:
-            result = await _dispatch_mcp_tool(tool_name, tool_args, raw_request)
-            return _canonical_json_response(_mcp_jsonrpc_result(req_id, result))
-        except KeyError:
-            return JSONResponse(
-                content=_mcp_jsonrpc_error(req_id, -32602, f"Unknown tool: {tool_name}")
+            result = await _dispatch_mcp_tool(
+                tool_name,
+                tool_args,
+                raw_request,
+                protocol_version=req_proto_ver,
             )
+            return _canonical_json_response(_mcp_jsonrpc_result(req_id, result))
         except HTTPException as exc:
             return _canonical_json_response(
                 _mcp_jsonrpc_result(req_id, _mcp_error_from_http_exception(exc))
             )
-        except Exception as exc:
+        except PydanticValidationError as exc:
             return _canonical_json_response(
                 _mcp_jsonrpc_result(
                     req_id,
-                    _mcp_tool_error("INTERNAL_ERROR", str(exc), retryable=False),
+                    _mcp_tool_error(
+                        "VALIDATION_ERROR",
+                        f"Invalid parameter values for '{tool_name}': {_sanitize_error_message(exc, 160)}",
+                        retryable=False,
+                        fixable=True,
+                        retry_hint="Check parameter types and bounds against the tool inputSchema and retry.",
+                    ),
+                )
+            )
+        except Exception as exc:
+            debug_logger.log_error(f"[MCP] Unhandled error in tool '{tool_name}': {exc}")
+            return _canonical_json_response(
+                _mcp_jsonrpc_result(
+                    req_id,
+                    _mcp_tool_error(
+                        "INTERNAL_ERROR",
+                        "Internal server error while executing tool.",
+                        retryable=True,
+                        retry_hint="Retry shortly; if the issue persists, check server health via get_capabilities.",
+                    ),
                 )
             )
 
-    return JSONResponse(
-        content=_mcp_jsonrpc_error(req_id, -32601, f"Method not found: {method}")
+    return _canonical_json_response(
+        _mcp_jsonrpc_error(req_id, -32601, f"Method not found: {_sanitize_error_fragment(method)}")
     )
-
