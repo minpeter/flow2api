@@ -810,6 +810,158 @@ class TestZzl0zeGetMediaAndPredictMimeFixes(unittest.IsolatedAsyncioTestCase):
         finally:
             routes.set_generation_handler(orig_handler)
 
+    async def test_video_content_get_retries_transient_http_and_empty_body(self):
+        from src.api import homelab_media_routes, routes
+
+        fake_task = SimpleNamespace(
+            task_id="video_retry_http",
+            status="completed",
+            result_urls=["https://flow-content.google/video/abc?sig=secret_token_do_not_log"],
+        )
+        fake_db = MagicMock()
+        fake_db.get_task = AsyncMock(return_value=fake_task)
+        fake_handler = MagicMock()
+        fake_handler.db = fake_db
+
+        # Attempt 0: transient 404 (post-completion propagation lag)
+        # Attempt 1: 200 with empty body
+        # Attempt 2: 503 Service Unavailable
+        # Attempt 3: 200 with MP4 bytes
+        shared_session = MagicMock()
+        shared_session.get = AsyncMock(
+            return_value=SimpleNamespace(status_code=404, content=b"", aclose=AsyncMock())
+        )
+        fresh_sessions = [
+            MagicMock(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(status_code=200, content=b"", aclose=AsyncMock())
+                ),
+                close=AsyncMock(),
+            ),
+            MagicMock(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(status_code=503, content=b"unavailable", aclose=AsyncMock())
+                ),
+                close=AsyncMock(),
+            ),
+            MagicMock(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(status_code=200, content=b"\x00\x00\x00\x18ftypmp42OK")
+                ),
+                close=AsyncMock(),
+            ),
+        ]
+
+        orig_handler = routes.generation_handler
+        routes.set_generation_handler(fake_handler)
+        try:
+            with (
+                patch.object(routes, "_validate_remote_media_url", new=AsyncMock()),
+                patch.object(routes, "_get_shared_media_session", return_value=shared_session),
+                patch.object(routes, "close_http_sessions", new=AsyncMock()),
+                patch.object(routes, "AsyncSession", side_effect=fresh_sessions),
+                patch.object(homelab_media_routes.asyncio, "sleep", new=AsyncMock()) as mock_sleep,
+                patch.object(homelab_media_routes.debug_logger, "log_ops") as mock_log_ops,
+            ):
+                resp = await routes.get_openai_video_content("video_retry_http", api_key="k")
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.body, b"\x00\x00\x00\x18ftypmp42OK")
+                self.assertEqual(mock_sleep.await_count, 3)
+                for s in fresh_sessions:
+                    s.close.assert_awaited_once()
+                mock_log_ops.assert_called_once()
+                logged_msg = mock_log_ops.call_args[0][0]
+                self.assertIn("video_retry_http", logged_msg)
+                self.assertIn("flow-content.google", logged_msg)
+                self.assertNotIn("secret_token_do_not_log", logged_msg)
+        finally:
+            routes.set_generation_handler(orig_handler)
+
+    async def test_video_content_get_does_not_retry_non_transient_403_and_logs_safely(self):
+        from fastapi import HTTPException
+        from src.api import homelab_media_routes, routes
+
+        fake_task = SimpleNamespace(
+            task_id="video_403_fail",
+            status="completed",
+            result_urls=["https://flow-content.google/video/xyz?token=super_secret_sig"],
+        )
+        fake_db = MagicMock()
+        fake_db.get_task = AsyncMock(return_value=fake_task)
+        fake_handler = MagicMock()
+        fake_handler.db = fake_db
+
+        shared_session = MagicMock()
+        shared_session.get = AsyncMock(
+            return_value=SimpleNamespace(status_code=403, content=b"forbidden", aclose=AsyncMock())
+        )
+
+        orig_handler = routes.generation_handler
+        routes.set_generation_handler(fake_handler)
+        try:
+            with (
+                patch.object(routes, "_validate_remote_media_url", new=AsyncMock()),
+                patch.object(routes, "_get_shared_media_session", return_value=shared_session),
+                patch.object(homelab_media_routes.asyncio, "sleep", new=AsyncMock()) as mock_sleep,
+                patch.object(homelab_media_routes.debug_logger, "log_ops") as mock_log_ops,
+            ):
+                with self.assertRaises(HTTPException) as ctx:
+                    await routes.get_openai_video_content("video_403_fail", api_key="k")
+                self.assertEqual(ctx.exception.status_code, 502)
+                self.assertEqual(shared_session.get.await_count, 1)
+                mock_sleep.assert_not_awaited()
+                mock_log_ops.assert_called_once()
+                logged_msg = mock_log_ops.call_args[0][0]
+                self.assertIn("HTTP 403", logged_msg)
+                self.assertNotIn("super_secret_sig", logged_msg)
+        finally:
+            routes.set_generation_handler(orig_handler)
+
+    async def test_video_content_head_retries_transient_503_before_succeeding(self):
+        from src.api import homelab_media_routes, routes
+
+        fake_task = SimpleNamespace(
+            task_id="video_head_retry",
+            status="completed",
+            result_urls=["https://flow-content.google/video/head123"],
+        )
+        fake_db = MagicMock()
+        fake_db.get_task = AsyncMock(return_value=fake_task)
+        fake_handler = MagicMock()
+        fake_handler.db = fake_db
+
+        shared_session = MagicMock()
+        shared_session.head = AsyncMock(
+            return_value=SimpleNamespace(status_code=503, headers={}, aclose=AsyncMock())
+        )
+        fresh_session = MagicMock()
+        fresh_session.head = AsyncMock(
+            return_value=SimpleNamespace(status_code=200, headers={"Content-Length": "4096"}, aclose=AsyncMock())
+        )
+        fresh_session.close = AsyncMock()
+
+        orig_handler = routes.generation_handler
+        routes.set_generation_handler(fake_handler)
+        try:
+            with (
+                patch.object(routes, "_validate_remote_media_url", new=AsyncMock()),
+                patch.object(routes, "_get_shared_media_session", return_value=shared_session),
+                patch.object(routes, "close_http_sessions", new=AsyncMock()) as mock_close,
+                patch.object(routes, "AsyncSession", return_value=fresh_session),
+                patch.object(homelab_media_routes.asyncio, "sleep", new=AsyncMock()) as mock_sleep,
+            ):
+                req = SimpleNamespace(method="HEAD", headers={})
+                resp = await routes.get_openai_video_content(
+                    "video_head_retry", raw_request=req, api_key="k"
+                )
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.headers.get("content-length"), "4096")
+                mock_close.assert_awaited_once()
+                mock_sleep.assert_awaited_once()
+                fresh_session.close.assert_awaited_once()
+        finally:
+            routes.set_generation_handler(orig_handler)
+
 
 class TestP2DeadCodeRemoved(unittest.TestCase):
     def test_no_duplicate_methods_in_generation_handler_or_flow_client(self):

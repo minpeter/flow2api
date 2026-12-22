@@ -10,6 +10,7 @@ import inspect
 import json
 import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -17,6 +18,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
 from ..core.auth import verify_api_key_flexible
+from ..core.logger import debug_logger
 from ..core.model_resolver import resolve_model_name
 from ..core.models import Task
 from ..services.flow_entities import extract_character_and_audio_refs
@@ -979,6 +981,19 @@ async def get_openai_video(
 
 
 
+_TRANSIENT_VIDEO_CONTENT_STATUS_CODES = frozenset(
+    {404, 408, 425, 429, 500, 502, 503, 504}
+)
+_VIDEO_CONTENT_RETRY_DELAYS = (0.3, 0.7, 1.5)
+
+
+def _safe_media_host(url: str) -> str:
+    try:
+        return urlparse(str(url or "")).netloc or "unknown"
+    except Exception:
+        return "unknown"
+
+
 @router.api_route("/v1/videos/{video_id}/content", methods=["GET", "HEAD"])
 async def get_openai_video_content(
     video_id: str,
@@ -999,6 +1014,8 @@ async def get_openai_video_content(
             detail=f"Video job '{video_id}' is not completed (status={task.status})",
         )
     source_url = task.result_urls[0]
+    safe_host = _safe_media_host(source_url)
+    max_attempts = len(_VIDEO_CONTENT_RETRY_DELAYS) + 1
     is_head = (
         raw_request is not None
         and str(getattr(raw_request, "method", "GET") or "GET").upper() == "HEAD"
@@ -1035,7 +1052,7 @@ async def get_openai_video_content(
         ) -> Any:
             last_exc: Optional[Exception] = None
             resp = None
-            for attempt in range(3):
+            for attempt in range(max_attempts):
                 fresh_session: Optional[_routes.AsyncSession] = None
                 try:
                     if attempt == 0:
@@ -1054,7 +1071,23 @@ async def get_openai_video_content(
                         method=method,
                         **req_kwargs,
                     )
+                    status_code = int(getattr(resp, "status_code", 0) or 0)
+                    if (
+                        status_code in _TRANSIENT_VIDEO_CONTENT_STATUS_CODES
+                        and attempt < len(_VIDEO_CONTENT_RETRY_DELAYS)
+                    ):
+                        await _routes._close_http_response_quietly(resp)
+                        if attempt == 0 and status_code >= 500:
+                            await _routes.close_http_sessions()
+                        await asyncio.sleep(_VIDEO_CONTENT_RETRY_DELAYS[attempt])
+                        continue
                     last_exc = None
+                    if attempt > 0 and status_code in {200, 206}:
+                        debug_logger.log_ops(
+                            f"[VIDEO_CONTENT] {method} {video_id} recovered on attempt {attempt + 1}/{max_attempts} "
+                            f"(HTTP {status_code}, host={safe_host})",
+                            level="info",
+                        )
                     break
                 except HTTPException:
                     raise
@@ -1062,8 +1095,8 @@ async def get_openai_video_content(
                     last_exc = exc
                     if attempt == 0:
                         await _routes.close_http_sessions()
-                    if attempt < 2:
-                        await asyncio.sleep(0.2 * (attempt + 1))
+                    if attempt < len(_VIDEO_CONTENT_RETRY_DELAYS):
+                        await asyncio.sleep(_VIDEO_CONTENT_RETRY_DELAYS[attempt])
                 finally:
                     if fresh_session is not None:
                         try:
@@ -1071,6 +1104,12 @@ async def get_openai_video_content(
                         except Exception:
                             pass
             if last_exc is not None or resp is None:
+                debug_logger.log_ops(
+                    f"[VIDEO_CONTENT] {method} {video_id} failed after {max_attempts} attempts "
+                    f"(host={safe_host}): {type(last_exc).__name__ if last_exc else 'NoResponse'}: "
+                    f"{str(last_exc)[:200]}",
+                    level="warning",
+                )
                 raise HTTPException(
                     status_code=502,
                     detail=f"Failed to fetch video content: {last_exc}",
@@ -1097,6 +1136,10 @@ async def get_openai_video_content(
         await _routes._close_http_response_quietly(head_resp)
 
         if head_status not in {200, 206, 403, 405, 501}:
+            debug_logger.log_ops(
+                f"[VIDEO_CONTENT] HEAD {video_id} upstream HTTP {head_status} (host={safe_host})",
+                level="warning",
+            )
             raise HTTPException(
                 status_code=502,
                 detail=f"Failed to fetch video content (HTTP {head_status})",
@@ -1123,6 +1166,10 @@ async def get_openai_video_content(
                         pass
             await _routes._close_http_response_quietly(range_resp)
             if head_status not in {200, 206} and range_status not in {200, 206}:
+                debug_logger.log_ops(
+                    f"[VIDEO_CONTENT] HEAD-range-fallback {video_id} upstream HTTP {range_status} (host={safe_host})",
+                    level="warning",
+                )
                 raise HTTPException(
                     status_code=502,
                     detail=f"Failed to fetch video content (HTTP {range_status})",
@@ -1167,7 +1214,7 @@ async def get_openai_video_content(
         await _routes._validate_remote_media_url(source_url)
         last_exc: Optional[Exception] = None
         resp = None
-        for attempt in range(3):
+        for attempt in range(max_attempts):
             fresh_session: Optional[_routes.AsyncSession] = None
             try:
                 if attempt == 0:
@@ -1178,7 +1225,24 @@ async def get_openai_video_content(
                 resp = await _routes._request_validated_remote_media(
                     session, source_url, method="GET", timeout=60
                 )
+                status_code = int(getattr(resp, "status_code", 0) or 0)
+                body_bytes = getattr(resp, "content", b"") or b""
+                is_empty_ok = status_code == 200 and not body_bytes
+                if (
+                    status_code in _TRANSIENT_VIDEO_CONTENT_STATUS_CODES or is_empty_ok
+                ) and attempt < len(_VIDEO_CONTENT_RETRY_DELAYS):
+                    await _routes._close_http_response_quietly(resp)
+                    if attempt == 0 and (status_code >= 500 or is_empty_ok):
+                        await _routes.close_http_sessions()
+                    await asyncio.sleep(_VIDEO_CONTENT_RETRY_DELAYS[attempt])
+                    continue
                 last_exc = None
+                if attempt > 0 and status_code == 200 and body_bytes:
+                    debug_logger.log_ops(
+                        f"[VIDEO_CONTENT] GET {video_id} recovered on attempt {attempt + 1}/{max_attempts} "
+                        f"(host={safe_host})",
+                        level="info",
+                    )
                 break
             except HTTPException:
                 raise
@@ -1187,8 +1251,8 @@ async def get_openai_video_content(
                 if attempt == 0:
                     # Drop the shared keep-alive session on stale socket reset (e.g. curl 55/56).
                     await _routes.close_http_sessions()
-                if attempt < 2:
-                    await asyncio.sleep(0.2 * (attempt + 1))
+                if attempt < len(_VIDEO_CONTENT_RETRY_DELAYS):
+                    await asyncio.sleep(_VIDEO_CONTENT_RETRY_DELAYS[attempt])
             finally:
                 if fresh_session is not None:
                     try:
@@ -1196,16 +1260,30 @@ async def get_openai_video_content(
                     except Exception:
                         pass
         if last_exc is not None or resp is None:
+            debug_logger.log_ops(
+                f"[VIDEO_CONTENT] GET {video_id} failed after {max_attempts} attempts "
+                f"(host={safe_host}): {type(last_exc).__name__ if last_exc else 'NoResponse'}: "
+                f"{str(last_exc)[:200]}",
+                level="warning",
+            )
             raise HTTPException(
                 status_code=502,
                 detail=f"Failed to fetch video content: {last_exc}",
             )
-        if resp.status_code != 200 or not resp.content:
+        final_status = int(getattr(resp, "status_code", 0) or 0)
+        final_content = getattr(resp, "content", b"") or b""
+        if final_status != 200 or not final_content:
+            await _routes._close_http_response_quietly(resp)
+            debug_logger.log_ops(
+                f"[VIDEO_CONTENT] GET {video_id} upstream HTTP {final_status} "
+                f"(empty_body={not bool(final_content)}, host={safe_host})",
+                level="warning",
+            )
             raise HTTPException(
                 status_code=502,
-                detail=f"Failed to fetch video content (HTTP {resp.status_code})",
+                detail=f"Failed to fetch video content (HTTP {final_status})",
             )
-        video_bytes = bytes(resp.content)
+        video_bytes = bytes(final_content)
 
     total_size = len(video_bytes)
 
