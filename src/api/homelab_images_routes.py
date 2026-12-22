@@ -427,6 +427,29 @@ async def create_image_generation(
 
 
 async def _read_upload_image_bytes(upload_obj: Any, *, field_name: str) -> bytes:
+    if isinstance(upload_obj, dict):
+        for key in (
+            "url",
+            "image_url",
+            "imageUrl",
+            "b64_json",
+            "base64",
+            "data",
+            "image",
+        ):
+            val = upload_obj.get(key)
+            if isinstance(val, dict):
+                val = (
+                    val.get("url")
+                    or val.get("b64_json")
+                    or val.get("base64")
+                    or val.get("data")
+                )
+            if isinstance(val, str) and val.strip():
+                return await _routes._load_flow_tool_image_bytes(val)
+        raise HTTPException(
+            status_code=400, detail=f"Unsupported {field_name} payload format"
+        )
     if isinstance(upload_obj, str):
         return await _routes._load_flow_tool_image_bytes(upload_obj)
     read_fn = getattr(upload_obj, "read", None)

@@ -225,6 +225,7 @@ def _resolve_openai_video_job_model(
     seconds: Optional[Any] = None,
     image_size: Optional[str] = None,
     has_images: bool = False,
+    images: Optional[List[bytes]] = None,
     remix: bool = False,
 ) -> str:
     raw = str(raw_model or "").strip()
@@ -295,10 +296,13 @@ def _resolve_openai_video_job_model(
             }
             self.__pydantic_extra__ = dict(self.model_extra)
 
+    effective_images = (
+        images if images is not None else ([b"1"] if has_images else None)
+    )
     resolved = resolve_model_name(
         base,
         request=_VideoReqStub(aspect, dur, inferred_res),
-        images=[b"1"] if has_images else None,
+        images=effective_images,
         model_config=MODEL_CONFIG,
     )
     if resolved not in MODEL_CONFIG:
@@ -479,6 +483,156 @@ async def _run_openai_video_job(
 
 
 
+_OPENAI_VIDEO_JSON_IMAGE_FIELD_GROUPS = (
+    # First frame / primary reference
+    (
+        "input_reference",
+        "first_frame",
+        "start_frame",
+        "first_frame_url",
+        "start_frame_url",
+        "firstFrame",
+        "startFrame",
+    ),
+    # Last / end frame
+    (
+        "last_frame",
+        "end_frame",
+        "last_frame_url",
+        "end_frame_url",
+        "lastFrame",
+        "endFrame",
+    ),
+    # Additional / generic image & reference fields
+    (
+        "input_references",
+        "reference_images",
+        "reference_image",
+        "reference_image_urls",
+        "referenceImages",
+        "images",
+        "image",
+        "image_url",
+        "image_urls",
+        "imageUrl",
+        "imageUrls",
+    ),
+)
+
+_OPENAI_VIDEO_FORM_IMAGE_FIELDS = (
+    # First frame / primary reference
+    "input_reference",
+    "input_reference[]",
+    "first_frame",
+    "start_frame",
+    "first_frame_url",
+    "start_frame_url",
+    "firstFrame",
+    "startFrame",
+    # Last / end frame
+    "last_frame",
+    "end_frame",
+    "last_frame_url",
+    "end_frame_url",
+    "lastFrame",
+    "endFrame",
+    # Additional / generic image & reference fields
+    "input_references",
+    "input_references[]",
+    "reference_image",
+    "reference_images",
+    "reference_images[]",
+    "referenceImages",
+    "images",
+    "images[]",
+    "image",
+    "image[]",
+    "image_url",
+    "image_urls",
+)
+
+
+async def _extract_openai_video_images_from_json(body: Dict[str, Any]) -> List[bytes]:
+    extracted: List[bytes] = []
+    for field_group in _OPENAI_VIDEO_JSON_IMAGE_FIELD_GROUPS:
+        for field_name in field_group:
+            val = body.get(field_name)
+            if val is None or val == "" or val == []:
+                continue
+            items = val if isinstance(val, list) else [val]
+            for item in items:
+                if item is None or (isinstance(item, str) and not item.strip()):
+                    continue
+                extracted.append(
+                    await _routes._read_upload_image_bytes(
+                        item, field_name=field_name
+                    )
+                )
+    return extracted
+
+
+async def _extract_openai_video_images_from_form(form: Any) -> List[bytes]:
+    extracted: List[bytes] = []
+    for field_name in _OPENAI_VIDEO_FORM_IMAGE_FIELDS:
+        entries = list(form.getlist(field_name)) if hasattr(form, "getlist") else []
+        for entry in entries:
+            if entry is None:
+                continue
+            if isinstance(entry, str):
+                cleaned = entry.strip()
+                if not cleaned:
+                    continue
+                if cleaned.startswith("["):
+                    try:
+                        parsed = json.loads(cleaned)
+                    except Exception:
+                        parsed = None
+                    if isinstance(parsed, list):
+                        for item in parsed:
+                            if item is None or (
+                                isinstance(item, str) and not item.strip()
+                            ):
+                                continue
+                            extracted.append(
+                                await _routes._read_upload_image_bytes(
+                                    item, field_name=field_name
+                                )
+                            )
+                        continue
+            extracted.append(
+                await _routes._read_upload_image_bytes(entry, field_name=field_name)
+            )
+    return extracted
+
+
+def _validate_openai_video_image_count(
+    resolved_model: str, model_cfg: Dict[str, Any], image_count: int
+) -> None:
+    video_type = model_cfg.get("video_type")
+    min_images = model_cfg.get("min_images", 0) or 0
+    max_images = model_cfg.get("max_images")
+    if video_type == "i2v":
+        if image_count < min_images or (
+            max_images is not None and image_count > max_images
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Model '{resolved_model}' requires {min_images}-{max_images} "
+                    f"input image(s), got {image_count}"
+                ),
+            )
+    elif video_type in {"omni", "r2v", "edit"}:
+        if max_images is not None and image_count > max_images:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Model '{resolved_model}' supports at most {max_images} "
+                    f"input image(s), got {image_count}"
+                ),
+            )
+
+
 @router.post("/v1/videos")
 async def create_openai_video(
     raw_request: Request,
@@ -513,7 +667,19 @@ async def create_openai_video(
             raise HTTPException(status_code=400, detail="JSON body must be an object")
         prompt = str(body.get("prompt") or "").strip()
         raw_model = str(body.get("model") or "omni-1.2-flash").strip()
-        seconds = body.get("seconds") if body.get("seconds") is not None else body.get("duration")
+        seconds = (
+            body.get("seconds")
+            if body.get("seconds") is not None
+            else (
+                body.get("duration_seconds")
+                if body.get("duration_seconds") is not None
+                else (
+                    body.get("durationSeconds")
+                    if body.get("durationSeconds") is not None
+                    else body.get("duration")
+                )
+            )
+        )
         explicit_aspect = body.get("aspect_ratio") or body.get("aspectRatio")
         size = body.get("size") or explicit_aspect
         image_size = (
@@ -564,13 +730,7 @@ async def create_openai_video(
         )
         project_id = body.get("project_id") or body.get("projectId")
         project_name = body.get("project_name") or body.get("projectName")
-        ref = body.get("input_reference") or body.get("image")
-        if ref:
-            if isinstance(ref, list):
-                for item in ref:
-                    images.append(await _routes._read_upload_image_bytes(item, field_name="input_reference"))
-            else:
-                images.append(await _routes._read_upload_image_bytes(ref, field_name="input_reference"))
+        images = await _extract_openai_video_images_from_json(body)
     else:
         try:
             form = await raw_request.form()
@@ -578,7 +738,12 @@ async def create_openai_video(
             raise HTTPException(status_code=400, detail=f"Failed to parse form: {exc}") from exc
         prompt = str(form.get("prompt") or "").strip()
         raw_model = str(form.get("model") or "omni-1.2-flash").strip()
-        seconds = form.get("seconds") or form.get("duration")
+        seconds = (
+            form.get("seconds")
+            or form.get("duration_seconds")
+            or form.get("durationSeconds")
+            or form.get("duration")
+        )
         explicit_aspect = (
             str(form.get("aspect_ratio") or form.get("aspectRatio") or "").strip()
             or None
@@ -625,9 +790,7 @@ async def create_openai_video(
         )
         project_id = str(form.get("project_id") or "").strip() or None
         project_name = str(form.get("project_name") or "").strip() or None
-        for entry in list(form.getlist("input_reference")) + list(form.getlist("image")):
-            if entry:
-                images.append(await _routes._read_upload_image_bytes(entry, field_name="input_reference"))
+        images = await _extract_openai_video_images_from_form(form)
 
     if not prompt:
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
@@ -641,6 +804,7 @@ async def create_openai_video(
         seconds=seconds,
         image_size=image_size,
         has_images=bool(images),
+        images=images if images else None,
     )
     model_cfg = MODEL_CONFIG.get(resolved_model)
     if not model_cfg or model_cfg.get("type") != "video":
@@ -651,6 +815,7 @@ async def create_openai_video(
             status_code=410,
             content={"error": {"message": deprecated_msg, "type": "invalid_request_error", "code": "model_deprecated"}},
         )
+    _validate_openai_video_image_count(resolved_model, model_cfg, len(images))
 
     handler = _routes._ensure_generation_handler()
     db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)

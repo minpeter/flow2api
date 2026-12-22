@@ -705,5 +705,201 @@ class P1HandlerAndRoutesTests(unittest.IsolatedAsyncioTestCase):
                 await db.close()
 
 
+class TestOpenAIVideoInputFieldsAndValidation(unittest.IsolatedAsyncioTestCase):
+    async def test_post_videos_extracts_frame_and_reference_fields_and_validates_count(self):
+        import base64
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from fastapi import HTTPException
+
+        from src.api import routes
+        from src.core.database import Database
+        from src.core.models import Token
+
+        img_a = b"\x89PNG\r\n\x1a\nFRAME_A"
+        img_b = b"\x89PNG\r\n\x1a\nFRAME_B"
+        b64_a = "data:image/png;base64," + base64.b64encode(img_a).decode("ascii")
+        b64_b = "data:image/png;base64," + base64.b64encode(img_b).decode("ascii")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Database(db_path=str(Path(tmpdir) / "test.db"))
+            await db.init_db()
+            try:
+                tok_id = await db.add_token(
+                    Token(st="st", at="at", email="vid-test@example.com", is_active=True)
+                )
+                self.assertIsNotNone(tok_id)
+                handler = SimpleNamespace(db=db)
+                old_handler = routes.generation_handler
+                routes.set_generation_handler(handler)
+                captured_calls = []
+
+                async def _fake_collect(model, prompt, images, **kwargs):
+                    captured_calls.append((model, list(images or []), kwargs))
+                    return json.dumps(
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "content": "<video src='https://cdn.example.com/v.mp4'></video>"
+                                    }
+                                }
+                            ]
+                        }
+                    )
+
+                class _FakeJsonReq:
+                    def __init__(self, payload):
+                        self._payload = payload
+                        self.headers = {
+                            "content-type": "application/json",
+                            "host": "localhost",
+                        }
+                        self.url = SimpleNamespace(scheme="http")
+
+                    async def json(self):
+                        return self._payload
+
+                class _FakeForm:
+                    def __init__(self, pairs):
+                        self._pairs = pairs
+
+                    def get(self, key, default=None):
+                        for k, v in self._pairs:
+                            if k == key:
+                                return v
+                        return default
+
+                    def getlist(self, key):
+                        return [v for k, v in self._pairs if k == key]
+
+                class _FakeUpload:
+                    def __init__(self, payload: bytes):
+                        self._payload = payload
+
+                    async def read(self, _limit=-1):
+                        return self._payload
+
+                class _FakeMultipartReq:
+                    def __init__(self, pairs):
+                        self._pairs = pairs
+                        self.headers = {
+                            "content-type": "multipart/form-data; boundary=---test",
+                            "host": "localhost",
+                        }
+                        self.url = SimpleNamespace(scheme="http")
+
+                    async def form(self):
+                        return _FakeForm(self._pairs)
+
+                try:
+                    with patch.object(
+                        routes, "_check_generation_drain", return_value=None
+                    ), patch.object(
+                        routes, "_collect_non_stream_result", new=_fake_collect
+                    ):
+                        # 1. Fail-fast HTTP 400 when FL model gets 0 images (no DB task created)
+                        with self.assertRaises(HTTPException) as fl_zero_ctx:
+                            await routes.create_openai_video(
+                                _FakeJsonReq(
+                                    {
+                                        "model": "omni-1.2-flash-fl",
+                                        "prompt": "rainy pond loop",
+                                    }
+                                ),
+                                api_key="k",
+                            )
+                        self.assertEqual(fl_zero_ctx.exception.status_code, 400)
+                        self.assertEqual(len(await db.list_tasks(limit=10)), 0)
+
+                        # 2. Fail-fast HTTP 400 when I2V model gets 0 images
+                        with self.assertRaises(HTTPException) as i2v_zero_ctx:
+                            await routes.create_openai_video(
+                                _FakeJsonReq(
+                                    {
+                                        "model": "omni-1.2-flash-i2v",
+                                        "prompt": "rainy pond loop",
+                                    }
+                                ),
+                                api_key="k",
+                            )
+                        self.assertEqual(i2v_zero_ctx.exception.status_code, 400)
+
+                        # 3. JSON first_frame + last_frame + duration_seconds -> FL succeeds with [img_a, img_b]
+                        resp1 = await routes.create_openai_video(
+                            _FakeJsonReq(
+                                {
+                                    "model": "omni-1.2-flash-fl",
+                                    "prompt": "rainy pond loop",
+                                    "duration_seconds": 10,
+                                    "first_frame": b64_a,
+                                    "last_frame": b64_b,
+                                }
+                            ),
+                            api_key="k",
+                        )
+                        self.assertEqual(resp1.status_code, 200)
+                        vid1 = json.loads(resp1.body.decode("utf-8"))["id"]
+                        await routes._ACTIVE_VIDEO_JOBS[vid1]
+                        self.assertEqual(captured_calls[-1][0], "omni-1.2-flash-fl-10s-landscape")
+                        self.assertEqual(captured_calls[-1][1], [img_a, img_b])
+
+                        # 4. JSON input_reference + last_frame (Leaseline/OpenAI FL style)
+                        resp2 = await routes.create_openai_video(
+                            _FakeJsonReq(
+                                {
+                                    "model": "omni-1.2-flash-fl",
+                                    "prompt": "rainy pond loop",
+                                    "input_reference": b64_a,
+                                    "last_frame": b64_b,
+                                }
+                            ),
+                            api_key="k",
+                        )
+                        self.assertEqual(resp2.status_code, 200)
+                        vid2 = json.loads(resp2.body.decode("utf-8"))["id"]
+                        await routes._ACTIVE_VIDEO_JOBS[vid2]
+                        self.assertEqual(captured_calls[-1][1], [img_a, img_b])
+
+                        # 5. JSON images / reference_images with dict objects -> I2V succeeds
+                        resp3 = await routes.create_openai_video(
+                            _FakeJsonReq(
+                                {
+                                    "model": "omni-1.2-flash-i2v",
+                                    "prompt": "rainy pond loop",
+                                    "reference_images": [{"url": b64_a}],
+                                }
+                            ),
+                            api_key="k",
+                        )
+                        self.assertEqual(resp3.status_code, 200)
+                        vid3 = json.loads(resp3.body.decode("utf-8"))["id"]
+                        await routes._ACTIVE_VIDEO_JOBS[vid3]
+                        self.assertEqual(captured_calls[-1][1], [img_a])
+
+                        # 6. Multipart first_frame + last_frame preserves order
+                        resp4 = await routes.create_openai_video(
+                            _FakeMultipartReq(
+                                [
+                                    ("model", "omni-1.2-flash-fl"),
+                                    ("prompt", "rainy pond loop"),
+                                    ("first_frame", _FakeUpload(img_a)),
+                                    ("last_frame", _FakeUpload(img_b)),
+                                ]
+                            ),
+                            api_key="k",
+                        )
+                        self.assertEqual(resp4.status_code, 200)
+                        vid4 = json.loads(resp4.body.decode("utf-8"))["id"]
+                        await routes._ACTIVE_VIDEO_JOBS[vid4]
+                        self.assertEqual(captured_calls[-1][1], [img_a, img_b])
+                finally:
+                    routes.set_generation_handler(old_handler)
+            finally:
+                await db.close()
+
+
 if __name__ == "__main__":
     unittest.main()
