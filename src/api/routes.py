@@ -679,8 +679,18 @@ async def retrieve_image_data(
     *,
     max_bytes: Optional[int] = None,
 ) -> Optional[bytes]:
-    """Read media bytes from local /tmp cache or a validated remote URL."""
+    """Read media bytes from local ref:// store, /tmp cache, or a validated remote URL."""
     cleaned = str(url or "").strip()
+    if cleaned.lower().startswith("ref://"):
+        ref_bytes = _resolve_ref_upload_bytes(cleaned)
+        if ref_bytes is None:
+            return None
+        if max_bytes is not None and len(ref_bytes) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Media reference exceeds maximum allowed size ({max_bytes} bytes)",
+            )
+        return ref_bytes
     if "/tmp/" in cleaned:
         cached = await _read_local_tmp_cache_bytes(cleaned, max_bytes=max_bytes)
         if cached is not None:
@@ -774,20 +784,34 @@ async def retrieve_image_data(
 
 
 async def _load_image_bytes_from_uri(uri: str) -> bytes:
-    if not uri:
+    cleaned = str(uri or "").strip()
+    if not cleaned:
         raise HTTPException(status_code=400, detail="Image URI cannot be empty")
 
-    if uri.startswith("data:image"):
-        _, image_bytes = _decode_data_url(uri, max_bytes=MAX_IMAGE_UPLOAD_BYTES)
+    if cleaned.lower().startswith("ref://"):
+        ref_bytes = _resolve_ref_upload_bytes(cleaned)
+        if ref_bytes is None:
+            raise HTTPException(
+                status_code=404, detail=f"Media reference not found: {cleaned}"
+            )
+        if len(ref_bytes) > MAX_IMAGE_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Media reference exceeds maximum allowed size ({MAX_IMAGE_UPLOAD_BYTES} bytes)",
+            )
+        return ref_bytes
+
+    if cleaned.startswith("data:image"):
+        _, image_bytes = _decode_data_url(cleaned, max_bytes=MAX_IMAGE_UPLOAD_BYTES)
         return image_bytes
 
-    if uri.startswith("http://") or uri.startswith("https://") or "/tmp/" in uri:
-        image_bytes = await retrieve_image_data(uri, max_bytes=MAX_IMAGE_UPLOAD_BYTES)
+    if cleaned.startswith("http://") or cleaned.startswith("https://") or "/tmp/" in cleaned:
+        image_bytes = await retrieve_image_data(cleaned, max_bytes=MAX_IMAGE_UPLOAD_BYTES)
         if image_bytes:
             return image_bytes
-        raise HTTPException(status_code=400, detail=f"Failed to load image from {uri}")
+        raise HTTPException(status_code=400, detail=f"Failed to load image from {cleaned}")
 
-    raise HTTPException(status_code=400, detail=f"Unsupported image URI: {uri}")
+    raise HTTPException(status_code=400, detail=f"Unsupported image URI: {cleaned}")
 
 
 def _coerce_gemini_contents(raw_contents: Optional[List[Any]]) -> List[GeminiContent]:
@@ -1077,7 +1101,11 @@ async def _append_openai_reference_images(
                 continue
 
             for image_url in reversed(matches):
-                if not image_url.startswith("http") and "/tmp/" not in image_url:
+                if (
+                    not image_url.startswith("http")
+                    and not image_url.lower().startswith("ref://")
+                    and "/tmp/" not in image_url
+                ):
                     continue
                 try:
                     downloaded_bytes = await retrieve_image_data(image_url)

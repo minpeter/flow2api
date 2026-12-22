@@ -50,7 +50,7 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "edit_image",
-        "description": "Edit or compose an image using reference image URLs or data URIs.",
+        "description": "Edit or compose an image using reference image URLs, ref://<sha256> handles, or data URIs.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -58,7 +58,7 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
                 "images": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "List of reference image URLs or base64 data URIs.",
+                    "description": "List of reference image URLs, ref://<sha256> handles, or base64 data URIs.",
                 },
                 "model": {"type": "string", "default": "gemini-3.1-flash-image-landscape"},
                 "n": {"type": "integer", "minimum": 1, "maximum": 4, "default": 1},
@@ -111,6 +111,76 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
         "name": "get_capabilities",
         "description": "Return live Flow2API capabilities, token pool summary, queue status, and supported endpoints.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "segment_image",
+        "description": "Detect and segment objects in a Flow mediaId or image (URL, data URI, or ref://<sha256>).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "media_id": {"type": "string", "description": "Existing Flow mediaId."},
+                "image": {"type": "string", "description": "Image URL, data URI, base64, or ref://<sha256>."},
+                "aspect_ratio": {"type": "string"},
+                "include_crops": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "crop_image",
+        "description": "Crop a Flow mediaId or image using normalized bounds [top, left, bottom, right] in [0, 1].",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "media_id": {"type": "string", "description": "Existing Flow mediaId."},
+                "image": {"type": "string", "description": "Image URL, data URI, base64, or ref://<sha256>."},
+                "top": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0},
+                "left": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0},
+                "bottom": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0},
+                "right": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0},
+                "aspect_ratio": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "decompose_layers",
+        "description": "Decompose a Flow mediaId or image into background + foreground layers with resolved URLs (and optional ZIP).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "media_id": {"type": "string", "description": "Existing Flow mediaId."},
+                "image": {"type": "string", "description": "Image URL, data URI, base64, or ref://<sha256>."},
+                "prompt": {"type": "string"},
+                "aspect_ratio": {"type": "string"},
+                "download_local": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "generate_svg",
+        "description": "Generate a layered SVG vector graphic via Google Flow NY6MHc (with optional base64 raster embed and ZIP export).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Vector graphic prompt."},
+                "aspect_ratio": {"type": "string", "description": "Optional aspect ratio (e.g. 1:1, 16:9)."},
+                "media_id": {"type": "string"},
+                "image": {"type": "string", "description": "Optional reference image URL, data URI, or ref://<sha256>."},
+                "reference_media_ids": {"type": "array", "items": {"type": "string"}},
+                "embed": {"type": "boolean", "default": False},
+                "download_local": {"type": "boolean", "default": False},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "get_usage",
+        "description": "Return active Flow account credits/tiers, today's request usage breakdown, and generation queue status.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "refresh": {"type": "boolean", "default": False, "description": "If true, fetch live credits from Google Flow."},
+            },
+        },
     },
 ]
 
@@ -217,6 +287,16 @@ async def _build_flow_capabilities_snapshot() -> Dict[str, Any]:
             "flow_media": "/v1/flow/media/{media_id}",
             "flow_media_archive": "/v1/flow/media/archive",
             "flow_media_restore": "/v1/flow/media/restore",
+            "flow_image_segments": "/v1/flow/images/segments",
+            "flow_image_crop": "/v1/flow/images/crop",
+            "flow_image_decompose_layers": "/v1/flow/images/decompose-layers",
+            "flow_image_svg": "/v1/flow/images/svg",
+            "flow_image_upsample": "/v1/flow/images/upsample",
+            "flow_video_upsample": "/v1/flow/videos/upsample",
+            "flow_video_edit": "/v1/flow/videos/edit",
+            "media_upload": "/v1/media/upload",
+            "media_ref_head": "/v1/media/{ref_id}",
+            "usage": "/v1/usage",
             "flow_capabilities": "/v1/flow/capabilities",
             "mcp": "/mcp",
             "ready": "/ready",
@@ -289,6 +369,72 @@ async def _dispatch_mcp_tool(
 
     if name == "get_capabilities":
         return _mcp_tool_content(await _build_flow_capabilities_snapshot())
+
+    if name == "get_usage":
+        res = await _routes.get_usage_summary(
+            refresh=bool(arguments.get("refresh", False)),
+            api_key="mcp",
+        )
+        return _mcp_tool_content(res)
+
+    if name == "segment_image":
+        req = _routes.FlowMediaToolRequest(
+            mediaId=arguments.get("media_id") or arguments.get("mediaId"),
+            image=arguments.get("image"),
+            aspectRatio=arguments.get("aspect_ratio") or arguments.get("aspectRatio"),
+            include_crops=bool(arguments.get("include_crops", False)),
+        )
+        res = await _routes.flow_segment_image(
+            req, http_request=raw_request, api_key="mcp"
+        )
+        return _mcp_tool_content(res)
+
+    if name == "crop_image":
+        req = _routes.FlowCropRequest(
+            mediaId=arguments.get("media_id") or arguments.get("mediaId"),
+            image=arguments.get("image"),
+            top=float(arguments.get("top", 0.0)),
+            left=float(arguments.get("left", 0.0)),
+            bottom=float(arguments.get("bottom", 1.0)),
+            right=float(arguments.get("right", 1.0)),
+            aspectRatio=arguments.get("aspect_ratio") or arguments.get("aspectRatio"),
+        )
+        res = await _routes.flow_crop_image(
+            req, http_request=raw_request, api_key="mcp"
+        )
+        return _mcp_tool_content(res)
+
+    if name == "decompose_layers":
+        req = _routes.FlowMediaToolRequest(
+            mediaId=arguments.get("media_id") or arguments.get("mediaId"),
+            image=arguments.get("image"),
+            prompt=arguments.get("prompt"),
+            aspectRatio=arguments.get("aspect_ratio") or arguments.get("aspectRatio"),
+            download_local=bool(arguments.get("download_local", False)),
+        )
+        res = await _routes.flow_decompose_image_layers(
+            req, http_request=raw_request, api_key="mcp"
+        )
+        return _mcp_tool_content(res)
+
+    if name == "generate_svg":
+        prompt = str(arguments.get("prompt") or "").strip()
+        if not prompt:
+            return _mcp_tool_content("prompt is required", is_error=True)
+        req = _routes.FlowSvgGenerateRequest(
+            prompt=prompt,
+            aspectRatio=arguments.get("aspect_ratio") or arguments.get("aspectRatio"),
+            mediaId=arguments.get("media_id") or arguments.get("mediaId"),
+            image=arguments.get("image"),
+            referenceMediaIds=arguments.get("reference_media_ids")
+            or arguments.get("referenceMediaIds"),
+            embed=bool(arguments.get("embed", False)),
+            download_local=bool(arguments.get("download_local", False)),
+        )
+        res = await _routes.flow_generate_svg(
+            req, http_request=raw_request, api_key="mcp"
+        )
+        return _mcp_tool_content(res)
 
     if name == "generate_image":
         prompt = str(arguments.get("prompt") or "").strip()

@@ -395,6 +395,11 @@ class TestP2FlowRpcsCapabilitiesAndMcp(unittest.IsolatedAsyncioTestCase):
                         "get_video_status",
                         "list_models",
                         "get_capabilities",
+                        "segment_image",
+                        "crop_image",
+                        "decompose_layers",
+                        "generate_svg",
+                        "get_usage",
                     ],
                 )
 

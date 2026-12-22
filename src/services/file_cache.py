@@ -298,12 +298,92 @@ class FileCache:
                     f"evicted {evicted_count} files for size cap ({max_mb:.0f}MB)"
                 )
 
+            uploads_dir_raw = str(
+                os.environ.get("FLOW2API_MEDIA_UPLOADS_DIR") or ""
+            ).strip()
+            uploads_dir = (
+                Path(uploads_dir_raw)
+                if uploads_dir_raw
+                else (self.cache_dir / "media_uploads")
+            )
+            uploads_ttl_raw = os.environ.get(
+                "FLOW2API_MEDIA_UPLOADS_TTL_SECONDS", "86400"
+            ).strip()
+            uploads_max_mb_raw = os.environ.get(
+                "FLOW2API_MEDIA_UPLOADS_MAX_MB", "512"
+            ).strip()
+            try:
+                uploads_ttl = float(uploads_ttl_raw)
+            except ValueError:
+                uploads_ttl = 86400.0
+            try:
+                uploads_max_mb = float(uploads_max_mb_raw)
+            except ValueError:
+                uploads_max_mb = 512.0
+            if uploads_dir.exists() and (uploads_ttl > 0 or uploads_max_mb > 0):
+                u_expired, u_evicted = await asyncio.to_thread(
+                    self._cleanup_media_uploads_dir_sync,
+                    uploads_dir,
+                    ttl_seconds=uploads_ttl,
+                    max_bytes=int(max(0.0, uploads_max_mb) * 1024 * 1024),
+                )
+                if u_expired > 0 or u_evicted > 0:
+                    debug_logger.log_info(
+                        f"Cleanup(media_uploads): removed {u_expired} expired refs, "
+                        f"evicted {u_evicted} refs for size cap ({uploads_max_mb:.0f}MB)"
+                    )
+
         except Exception as e:
             debug_logger.log_error(
                 error_message=f"Failed to cleanup expired files: {str(e)}",
                 status_code=0,
                 response_text="",
             )
+
+    @staticmethod
+    def _cleanup_media_uploads_dir_sync(
+        uploads_dir: Path,
+        *,
+        ttl_seconds: float = 86400.0,
+        max_bytes: int = 512 * 1024 * 1024,
+    ) -> tuple[int, int]:
+        """Evict expired and over-cap ref://<sha256> objects from media_uploads."""
+        if not uploads_dir.exists():
+            return (0, 0)
+        now = time.time()
+        expired = 0
+        entries = []
+        total_size = 0
+        for p in uploads_dir.iterdir():
+            if not p.is_file() or p.name.startswith("."):
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if ttl_seconds > 0 and (now - st.st_mtime) > ttl_seconds:
+                try:
+                    p.unlink()
+                    expired += 1
+                except OSError:
+                    pass
+                continue
+            total_size += st.st_size
+            entries.append((st.st_mtime, st.st_size, p))
+
+        evicted = 0
+        if max_bytes > 0 and total_size > max_bytes:
+            entries.sort(key=lambda item: item[0])
+            for _, sz, p in entries:
+                if total_size <= max_bytes:
+                    break
+                try:
+                    p.unlink()
+                    total_size -= sz
+                    evicted += 1
+                except OSError:
+                    pass
+        return (expired, evicted)
 
     @staticmethod
     def _enforce_size_cap_sync(cache_dir: Path, max_bytes: int) -> int:

@@ -475,5 +475,98 @@ class TestPR209AdminStatelessSession(unittest.TestCase):
                 self.assertFalse(admin.is_admin_session_token_valid(tok))
 
 
+class TestMcpCapabilitiesGlobalRefAndUploadsEviction(unittest.IsolatedAsyncioTestCase):
+    async def test_global_ref_resolution_across_uri_loaders(self):
+        png = _make_minimal_png(10, 10)
+        sha = hashlib.sha256(png).hexdigest()
+        ref = f"ref://{sha}"
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"FLOW2API_MEDIA_UPLOADS_DIR": tmp}):
+                (Path(tmp) / f"{sha}.bin").write_bytes(png)
+                self.assertEqual(await routes._load_image_bytes_from_uri(ref), png)
+                self.assertEqual(await routes.retrieve_image_data(ref), png)
+                with self.assertRaises(HTTPException) as ctx404:
+                    await routes._load_image_bytes_from_uri(f"ref://{'0' * 64}")
+                self.assertEqual(ctx404.exception.status_code, 404)
+                with self.assertRaises(HTTPException) as ctx413:
+                    await routes.retrieve_image_data(ref, max_bytes=4)
+                self.assertEqual(ctx413.exception.status_code, 413)
+
+    async def test_media_uploads_cleanup_evicts_expired_and_over_cap_skipping_tmp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            udir = Path(tmp)
+            p_expired = udir / "expired.bin"
+            p_old = udir / "old.bin"
+            p_new = udir / "new.bin"
+            p_hidden = udir / ".inflight.tmp"
+            p_expired.write_bytes(b"e" * 500)
+            p_old.write_bytes(b"o" * 1000)
+            p_new.write_bytes(b"n" * 1000)
+            p_hidden.write_bytes(b"h" * 5000)
+            now = time.time()
+            os.utime(p_expired, (now - 7200, now - 7200))
+            os.utime(p_old, (now - 300, now - 300))
+            os.utime(p_new, (now - 60, now - 60))
+            os.utime(p_hidden, (now - 7200, now - 7200))
+
+            expired, evicted = FileCache._cleanup_media_uploads_dir_sync(
+                udir, ttl_seconds=3600, max_bytes=1500
+            )
+            self.assertEqual((expired, evicted), (1, 1))
+            self.assertFalse(p_expired.exists())
+            self.assertFalse(p_old.exists())
+            self.assertTrue(p_new.exists())
+            self.assertTrue(p_hidden.exists())
+
+    async def test_mcp_dispatches_new_flow_tools_and_capabilities_lists_endpoints(self):
+        app = FastAPI()
+        app.include_router(routes.router)
+        app.dependency_overrides[routes.verify_api_key_flexible] = lambda: "k"
+        client = TestClient(app)
+
+        caps = client.get("/v1/flow/capabilities").json()
+        for ep_key in (
+            "flow_image_segments",
+            "flow_image_crop",
+            "flow_image_decompose_layers",
+            "flow_image_svg",
+            "media_upload",
+            "usage",
+        ):
+            self.assertIn(ep_key, caps["endpoints"])
+        for tool in ("segment_image", "crop_image", "decompose_layers", "generate_svg", "get_usage"):
+            self.assertIn(tool, caps["mcp"]["tools"])
+
+        with (
+            patch.object(routes, "flow_segment_image", AsyncMock(return_value={"segments": []})),
+            patch.object(routes, "flow_crop_image", AsyncMock(return_value={"mediaId": "c1"})),
+            patch.object(routes, "flow_decompose_image_layers", AsyncMock(return_value={"layers": []})),
+            patch.object(routes, "flow_generate_svg", AsyncMock(return_value={"svg": "<svg/>"})),
+            patch.object(routes, "get_usage_summary", AsyncMock(return_value={"accounts": [], "today_usage": {"total": 0}})),
+        ):
+            for idx, (tool_name, args) in enumerate(
+                [
+                    ("segment_image", {"media_id": "m1"}),
+                    ("crop_image", {"media_id": "m1", "top": 0.1, "left": 0.1, "bottom": 0.9, "right": 0.9}),
+                    ("decompose_layers", {"media_id": "m1", "download_local": True}),
+                    ("generate_svg", {"prompt": "red star", "embed": True}),
+                    ("get_usage", {"refresh": False}),
+                ],
+                start=10,
+            ):
+                r = client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": idx,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": args},
+                    },
+                )
+                self.assertEqual(r.status_code, 200)
+                res = r.json()["result"]
+                self.assertFalse(res.get("isError", False))
+
+
 if __name__ == "__main__":
     unittest.main()
