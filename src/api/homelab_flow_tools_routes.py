@@ -1638,6 +1638,30 @@ async def flow_crop_image(
 
 
 
+async def _store_media_ref_bytes(raw_bytes: bytes) -> Dict[str, Any]:
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Empty upload payload")
+    if len(raw_bytes) > _MAX_MEDIA_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413, detail="Image exceeds maximum 32MB limit"
+        )
+
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    uploads_dir = _get_media_uploads_dir()
+    target = uploads_dir / f"{sha}.bin"
+    if not target.exists():
+        tmp_path = uploads_dir / f".{sha}.{uuid.uuid4().hex[:8]}.tmp"
+        await asyncio.to_thread(tmp_path.write_bytes, raw_bytes)
+        await asyncio.to_thread(tmp_path.replace, target)
+
+    return {
+        "id": f"ref://{sha}",
+        "sha256": sha,
+        "size_bytes": len(raw_bytes),
+        "mime_type": _sniff_image_mime(raw_bytes),
+    }
+
+
 @router.post("/v1/media/upload")
 async def upload_media_ref(
     http_request: Request,
@@ -1665,27 +1689,7 @@ async def upload_media_ref(
     else:
         raw_bytes = await http_request.body()
 
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Empty upload payload")
-    if len(raw_bytes) > _MAX_MEDIA_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=413, detail="Image exceeds maximum 32MB limit"
-        )
-
-    sha = hashlib.sha256(raw_bytes).hexdigest()
-    uploads_dir = _get_media_uploads_dir()
-    target = uploads_dir / f"{sha}.bin"
-    if not target.exists():
-        tmp_path = uploads_dir / f".{sha}.{uuid.uuid4().hex[:8]}.tmp"
-        await asyncio.to_thread(tmp_path.write_bytes, raw_bytes)
-        await asyncio.to_thread(tmp_path.replace, target)
-
-    return {
-        "id": f"ref://{sha}",
-        "sha256": sha,
-        "size_bytes": len(raw_bytes),
-        "mime_type": _sniff_image_mime(raw_bytes),
-    }
+    return await _store_media_ref_bytes(raw_bytes)
 
 
 

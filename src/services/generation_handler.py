@@ -6200,6 +6200,13 @@ class GenerationHandler:
 
             for item_idx, (item_media_id, item_image_url) in enumerate(target_entries):
                 origin_urls.append(item_image_url)
+                if item_media_id and hasattr(self, "_record_video_media_origin"):
+                    try:
+                        await self._record_video_media_origin(
+                            str(item_media_id), token.id, project_id
+                        )
+                    except Exception:
+                        pass
                 item_final_url: Optional[str] = None
 
                 # 检查是否需要 upsample (原生 2K 成功时跳过 SPrCad)
@@ -6482,6 +6489,11 @@ class GenerationHandler:
             response_state["url"] = primary_url
             if len(final_urls) > 1:
                 response_state["urls"] = list(final_urls)
+            item_media_ids: List[Optional[str]] = [
+                (str(mid).strip() if mid else None) for mid, _ in target_entries
+            ]
+            if any(item_media_ids):
+                response_state["media_ids"] = list(item_media_ids)
             final_assets: Dict[str, Any] = {
                 "type": "image",
                 "origin_image_url": origin_urls[0],
@@ -6506,6 +6518,7 @@ class GenerationHandler:
                 yield self._create_completion_response(
                     final_urls if len(final_urls) > 1 else primary_url,
                     media_type="image",
+                    media_ids=item_media_ids if any(item_media_ids) else None,
                 )
 
         finally:
@@ -8095,6 +8108,7 @@ class GenerationHandler:
         media_type: str = "image",
         is_availability_check: bool = False,
         urls: Optional[List[str]] = None,
+        media_ids: Optional[List[Optional[str]]] = None,
     ) -> str:
         """创建非流式响应
 
@@ -8189,6 +8203,8 @@ class GenerationHandler:
         }
         if extra_urls:
             response["urls"] = extra_urls
+        if media_ids and any(media_ids):
+            response["media_ids"] = list(media_ids)
 
         return json.dumps(response, ensure_ascii=False)
 

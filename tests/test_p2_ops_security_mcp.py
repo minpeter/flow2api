@@ -403,6 +403,10 @@ class TestP2FlowRpcsCapabilitiesAndMcp(unittest.IsolatedAsyncioTestCase):
                         "decompose_layers",
                         "generate_svg",
                         "get_usage",
+                        "upload_media",
+                        "upsample_image",
+                        "upsample_video",
+                        "edit_video",
                     ],
                 )
 

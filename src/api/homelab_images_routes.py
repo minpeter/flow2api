@@ -325,7 +325,17 @@ async def _execute_openai_images_request(
                 },
             )
 
-        for image_url in batch_urls[:remaining]:
+        batch_media_ids = (
+            payload.get("media_ids")
+            if isinstance(payload.get("media_ids"), list)
+            else []
+        )
+        for idx, image_url in enumerate(batch_urls[:remaining]):
+            item_media_id = (
+                str(batch_media_ids[idx]).strip()
+                if idx < len(batch_media_ids) and batch_media_ids[idx]
+                else None
+            )
             if resp_fmt == "b64_json":
                 if image_url.startswith("data:image"):
                     match = _routes.DATA_URL_RE.match(image_url)
@@ -369,9 +379,14 @@ async def _execute_openai_images_request(
                 }
                 if output_format:
                     item_obj["output_format"] = output_format
+                if item_media_id:
+                    item_obj["media_id"] = item_media_id
                 items.append(item_obj)
             else:
-                items.append({"url": image_url, "revised_prompt": cleaned_prompt})
+                item_obj = {"url": image_url, "revised_prompt": cleaned_prompt}
+                if item_media_id:
+                    item_obj["media_id"] = item_media_id
+                items.append(item_obj)
 
         got_count = min(len(batch_urls), remaining)
         remaining -= got_count

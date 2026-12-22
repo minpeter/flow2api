@@ -583,7 +583,7 @@ class TestMcpToolSchemaDesignConformance(unittest.TestCase):
         boundary_re = re.compile(r"do not use for .+ use .+ instead", re.IGNORECASE)
 
         tools = mcp_mod._MCP_TOOLS
-        self.assertEqual(len(tools), 11)
+        self.assertEqual(len(tools), 15)
         seen = set()
         for tool in tools:
             name = tool["name"]
@@ -932,6 +932,139 @@ class TestMcpToolSchemaDesignConformance(unittest.TestCase):
         self.assertFalse(res_ok.get("isError", False))
         self.assertIn("structuredContent", res_ok)
         self.assertEqual(res_ok["structuredContent"], json.loads(res_ok["content"][0]["text"]))
+
+        # New parity tools: upload_media, upsample_image, upsample_video, edit_video
+        tiny_png = _make_minimal_png(2, 2)
+        png_b64 = "data:image/png;base64," + base64.b64encode(tiny_png).decode("ascii")
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(
+                routes, "_get_media_uploads_dir", return_value=Path(td)
+            ), patch.object(
+                routes,
+                "flow_upsample_image",
+                new=AsyncMock(
+                    return_value={
+                        "mediaId": "m-img-1",
+                        "resolution": "UPSAMPLE_IMAGE_RESOLUTION_2K",
+                        "result": "https://img/2k.png",
+                    }
+                ),
+            ) as mock_up_img, patch.object(
+                routes,
+                "flow_upsample_video",
+                new=AsyncMock(
+                    return_value={
+                        "mediaId": "m-vid-2",
+                        "sourceMediaId": "m-vid-1",
+                        "resolution": "VIDEO_RESOLUTION_1080P",
+                        "modelKey": "veo_3_1_upsampler_1080p",
+                        "aspectRatio": "16:9",
+                        "url": "https://vid/1080p.mp4",
+                    }
+                ),
+            ) as mock_up_vid, patch.object(
+                routes,
+                "flow_edit_video",
+                new=AsyncMock(
+                    return_value={
+                        "mediaId": "m-vid-3",
+                        "sourceMediaId": "m-vid-1",
+                        "modelKey": "macaron_cookie_edit",
+                        "aspectRatio": "16:9",
+                        "resolution": "VIDEO_RESOLUTION_720P",
+                        "url": "https://vid/edited.mp4",
+                    }
+                ),
+            ) as mock_edit_vid:
+                r_up = client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 70,
+                        "method": "tools/call",
+                        "params": {"name": "upload_media", "arguments": {"image": png_b64}},
+                    },
+                ).json()["result"]
+                self.assertFalse(r_up.get("isError", False))
+                self.assertTrue(r_up["structuredContent"]["id"].startswith("ref://"))
+                self.assertEqual(r_up["structuredContent"]["mime_type"], "image/png")
+
+                r_ui = client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 71,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "upsample_image",
+                            "arguments": {"media_id": "m-img-1", "resolution": "2k"},
+                        },
+                    },
+                ).json()["result"]
+                self.assertFalse(r_ui.get("isError", False))
+                self.assertEqual(r_ui["structuredContent"]["mediaId"], "m-img-1")
+                mock_up_img.assert_awaited_once()
+
+                r_uv = client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 72,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "upsample_video",
+                            "arguments": {"media_id": "m-vid-1", "resolution": "1080p"},
+                        },
+                    },
+                ).json()["result"]
+                self.assertFalse(r_uv.get("isError", False))
+                self.assertEqual(r_uv["structuredContent"]["url"], "https://vid/1080p.mp4")
+                mock_up_vid.assert_awaited_once()
+
+                r_ev = client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 73,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "edit_video",
+                            "arguments": {
+                                "prompt": "add snow",
+                                "media_id": "m-vid-1",
+                                "resolution": "720p",
+                            },
+                        },
+                    },
+                ).json()["result"]
+                self.assertFalse(r_ev.get("isError", False))
+                self.assertEqual(r_ev["structuredContent"]["mediaId"], "m-vid-3")
+                mock_edit_vid.assert_awaited_once()
+
+        # generate_image propagates media_id into OpenAI data[] for zero-reupload chaining
+        fake_payload = {
+            "urls": ["https://img/gen1.png"],
+            "media_ids": ["media-gen-uuid-1"],
+        }
+        with patch.object(
+            routes,
+            "_collect_non_stream_result",
+            new=AsyncMock(return_value=json.dumps(fake_payload)),
+        ):
+            r_chain = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 74,
+                    "method": "tools/call",
+                    "params": {"name": "generate_image", "arguments": {"prompt": "red cube"}},
+                },
+            ).json()["result"]
+            self.assertFalse(r_chain.get("isError", False))
+            self.assertEqual(
+                r_chain["structuredContent"]["data"][0]["media_id"],
+                "media-gen-uuid-1",
+            )
 
 
 if __name__ == "__main__":

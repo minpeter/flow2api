@@ -3272,6 +3272,7 @@ from .homelab_flow_tools_routes import (
     flow_upsample_image,
     flow_upsample_video,
     head_media_ref,
+    _store_media_ref_bytes,
     upload_media_ref,
     router as _homelab_flow_tools_routes_router,
 )

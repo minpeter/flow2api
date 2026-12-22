@@ -67,7 +67,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
             "Use for text-to-image creation. "
             "Do not use for modifying existing images or creating vector SVGs; use edit_image or generate_svg instead. "
             "Consumes Flow image credits (latency 5-25s); pass idempotency_key for safe retries. "
-            "Returns created timestamp and a data array of image URLs."
+            "Returns created timestamp and a data array with image url and Flow media_id for direct chaining."
         ),
         "annotations": {
             "readOnlyHint": False,
@@ -141,6 +141,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                         "type": "object",
                         "properties": {
                             "url": {"type": ["string", "null"]},
+                            "media_id": {"type": ["string", "null"]},
                             "revised_prompt": {"type": ["string", "null"]},
                         },
                     },
@@ -155,7 +156,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
             "Accepts HTTPS URLs, ref://<sha256> handles, base64 data URIs, or raw base64 images. "
             "Do not use for pure text-to-image, rectangular cropping, or layer extraction; use generate_image, crop_image, or decompose_layers instead. "
             "Consumes Flow image credits (latency 5-25s); pass idempotency_key for safe retries. "
-            "Returns created timestamp and a data array of edited image URLs."
+            "Returns created timestamp and a data array with edited image url and Flow media_id for chaining."
         ),
         "annotations": {
             "readOnlyHint": False,
@@ -235,6 +236,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                         "type": "object",
                         "properties": {
                             "url": {"type": ["string", "null"]},
+                            "media_id": {"type": ["string", "null"]},
                             "revised_prompt": {"type": ["string", "null"]},
                         },
                     },
@@ -245,9 +247,9 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "generate_video",
         "description": (
-            "Submit an asynchronous text-to-video generation job via Google Flow (Veo 3.1 / Omni 1.2) and return a queued job id. "
-            "Use for text-to-video creation; poll completion every 5-15s with get_video_status using the returned id. "
-            "Do not use for checking an existing job or generating still images; use get_video_status or generate_image instead. "
+            "Submit an asynchronous video generation job (text-to-video, image-to-video, or reference-to-video) via Google Flow (Veo 3.1 / Omni 1.2) and return a queued job id. "
+            "Use for creating new video clips; pass images for I2V/R2V models, and poll every 5-15s with get_video_status using the returned id. "
+            "Do not use for checking an existing job, editing an existing video, or upscaling video; use get_video_status, edit_video, or upsample_video instead. "
             "Consumes Flow video credits and runs asynchronously (typically 30-180s); pass idempotency_key for safe retries. "
             "Returns the initial job object with id, status, model, and progress."
         ),
@@ -267,16 +269,44 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 },
                 "model": {
                     "type": "string",
-                    "description": "Flow text-to-video model ID (e.g. omni-1.2-flash, veo_3_1_t2v_fast_landscape).",
+                    "description": "Flow video model ID (e.g. omni-1.2-flash, veo_3_1_t2v_fast_landscape, veo_3_1_i2v_s_fast_fl).",
                     "default": "omni-1.2-flash",
+                },
+                "images": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional start/end/reference images (HTTPS URLs, ref://<sha256> handles, or data URIs) for I2V/R2V models.",
                 },
                 "size": {
                     "type": "string",
                     "description": "Optional WxH video resolution hint (e.g. 1280x720, 720x1280, 1024x1024).",
                 },
+                "aspect_ratio": {
+                    "type": "string",
+                    "description": "Optional explicit video aspect ratio (e.g. 16:9, 9:16, 1:1).",
+                },
                 "seconds": {
                     "type": ["integer", "string"],
                     "description": "Optional clip duration in seconds (e.g. 5, 8, 10).",
+                },
+                "n": {
+                    "type": "integer",
+                    "description": "Optional number of video variations (1-4, default 1).",
+                    "minimum": 1,
+                    "maximum": 4,
+                    "default": 1,
+                },
+                "seed": {
+                    "type": "integer",
+                    "description": "Optional deterministic generation seed.",
+                },
+                "project_id": {
+                    "type": "string",
+                    "description": "Optional existing Flow project ID.",
+                },
+                "project_name": {
+                    "type": "string",
+                    "description": "Optional Flow project name hint.",
                 },
                 "idempotency_key": {
                     "type": "string",
@@ -710,6 +740,240 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 },
                 "today_usage": {"type": "object"},
                 "generation_queue": {"type": "object"},
+            },
+        },
+    },
+    {
+        "name": "upload_media",
+        "description": (
+            "Store an image locally by SHA-256 and return a compact reusable ref://<sha256> handle for passing across multiple MCP calls. "
+            "Use once when reusing the same external URL or base64 image across edit_image, segment_image, crop_image, decompose_layers, or generate_video. "
+            "Do not use for generating or editing images; use generate_image or edit_image instead. "
+            "Local disk write only (max 32MB, idempotent by content hash); consumes no Flow credits. "
+            "Returns id (ref://<sha256>), sha256, size_bytes, and mime_type."
+        ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "image": {
+                    "type": "string",
+                    "description": "Source image HTTPS URL, base64 data URI, raw base64, or existing ref://<sha256>.",
+                },
+            },
+            "required": ["image"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "sha256": {"type": "string"},
+                "size_bytes": {"type": "integer"},
+                "mime_type": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "upsample_image",
+        "description": (
+            "Upscale a Flow image media_id or uploaded image to 2K, 4K, or 8K resolution. "
+            "Provide either an existing Flow media_id (such as data[].media_id from generate_image) or an image URL / ref://<sha256> / data URI. "
+            "Do not use for upscaling videos or modifying image content; use upsample_video or edit_image instead. "
+            "Consumes Flow credits (latency 5-25s); pass idempotency_key for safe retries. "
+            "Returns mediaId, target resolution enum, and upscaled result payload."
+        ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "media_id": {
+                    "type": "string",
+                    "description": "Existing Flow mediaId (provide either media_id or image).",
+                },
+                "image": {
+                    "type": "string",
+                    "description": "Image HTTPS URL, ref://<sha256> handle, or base64 data URI.",
+                },
+                "resolution": {
+                    "type": "string",
+                    "description": "Target upscale resolution tier (default 2k).",
+                    "enum": ["2k", "4k", "8k"],
+                    "default": "2k",
+                },
+                "aspect_ratio": {
+                    "type": "string",
+                    "description": "Optional aspect ratio hint when uploading an image.",
+                },
+                "idempotency_key": {
+                    "type": "string",
+                    "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
+                },
+            },
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "mediaId": {"type": ["string", "null"]},
+                "resolution": {"type": "string"},
+                "result": {"type": ["string", "object", "null"]},
+            },
+        },
+    },
+    {
+        "name": "upsample_video",
+        "description": (
+            "Upscale an existing Flow video media_id to 720p, 1080p, or 4K resolution and wait for the completed video URL. "
+            "Requires a Flow video media_id from a completed video generation. "
+            "Do not use for upscaling still images or editing video content; use upsample_image or edit_video instead. "
+            "Consumes Flow video credits (latency 20-120s); pass idempotency_key for safe retries. "
+            "Returns the new upscaled mediaId, sourceMediaId, resolution, modelKey, and url."
+        ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "media_id": {
+                    "type": "string",
+                    "description": "Source Flow video mediaId to upscale.",
+                },
+                "resolution": {
+                    "type": "string",
+                    "description": "Target video upscale resolution (default 720p).",
+                    "enum": ["720p", "1080p", "4k"],
+                    "default": "720p",
+                },
+                "aspect_ratio": {
+                    "type": "string",
+                    "description": "Optional video aspect ratio (default 16:9).",
+                    "default": "16:9",
+                },
+                "model_key": {
+                    "type": "string",
+                    "description": "Optional explicit Flow video upsampler model key override.",
+                },
+                "idempotency_key": {
+                    "type": "string",
+                    "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
+                },
+            },
+            "required": ["media_id"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "mediaId": {"type": ["string", "null"]},
+                "sourceMediaId": {"type": "string"},
+                "resolution": {"type": "string"},
+                "modelKey": {"type": "string"},
+                "aspectRatio": {"type": "string"},
+                "url": {"type": ["string", "null"]},
+            },
+        },
+    },
+    {
+        "name": "edit_video",
+        "description": (
+            "Edit an existing Flow video media_id or uploaded video using a text prompt and optional reference images (Omni 1.2 video-to-video). "
+            "Provide prompt plus either media_id or video (URL/data URI). "
+            "Do not use for generating a brand-new video from scratch or resolution upscaling; use generate_video or upsample_video instead. "
+            "Consumes Flow video credits (latency 30-150s); pass idempotency_key for safe retries. "
+            "Returns the edited mediaId, sourceMediaId, resolution, modelKey, and url."
+        ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "description": "Editing instructions describing changes to apply to the video.",
+                },
+                "media_id": {
+                    "type": "string",
+                    "description": "Existing Flow video mediaId (provide either media_id or video).",
+                },
+                "video": {
+                    "type": "string",
+                    "description": "Source video HTTPS URL or base64 data URI.",
+                },
+                "images": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional reference images (HTTPS URLs, ref://<sha256> handles, or data URIs).",
+                },
+                "reference_media_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional existing Flow reference image mediaIds.",
+                },
+                "aspect_ratio": {
+                    "type": "string",
+                    "description": "Output video aspect ratio (default 16:9).",
+                    "default": "16:9",
+                },
+                "resolution": {
+                    "type": "string",
+                    "description": "Output video resolution (default 720p).",
+                    "enum": ["360p", "720p"],
+                    "default": "720p",
+                },
+                "mode": {
+                    "type": "string",
+                    "description": "Optional edit mode (e.g. standard or entry).",
+                },
+                "model_key": {
+                    "type": "string",
+                    "description": "Optional explicit Flow video edit model key override.",
+                },
+                "trim_start_seconds": {
+                    "type": "number",
+                    "description": "Optional trim start offset in seconds (>= 0).",
+                    "minimum": 0.0,
+                },
+                "trim_end_seconds": {
+                    "type": "number",
+                    "description": "Optional trim end offset in seconds (> trim_start_seconds).",
+                    "minimum": 0.0,
+                },
+                "idempotency_key": {
+                    "type": "string",
+                    "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
+                },
+            },
+            "required": ["prompt"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "mediaId": {"type": ["string", "null"]},
+                "sourceMediaId": {"type": "string"},
+                "modelKey": {"type": "string"},
+                "aspectRatio": {"type": "string"},
+                "resolution": {"type": "string"},
+                "url": {"type": ["string", "null"]},
             },
         },
     },
@@ -1588,14 +1852,37 @@ async def _dispatch_mcp_tool(
                 fixable=True,
                 retry_hint="Call list_models(type='video') to list valid video model IDs.",
             )
+        raw_images = arguments.get("images") or []
+        decoded_video_images: List[bytes] = []
+        if raw_images:
+            loader = getattr(_routes, "_load_flow_tool_image_bytes", None) or _routes._load_image_bytes_from_uri
+            for ref in raw_images:
+                img_bytes = await loader(str(ref))
+                if img_bytes:
+                    decoded_video_images.append(img_bytes)
+            if not decoded_video_images:
+                return _mcp_tool_error(
+                    "VALIDATION_ERROR",
+                    "Failed to load any reference images from 'images'.",
+                    retryable=False,
+                    fixable=True,
+                    retry_hint="Verify each entry is a reachable HTTPS URL, valid ref://<sha256>, or base64 data URI.",
+                )
+
         validate_img_count = getattr(_routes, "_validate_openai_video_image_count", None)
         if callable(validate_img_count):
-            validate_img_count(resolved_model, model_cfg, 0)
+            validate_img_count(resolved_model, model_cfg, len(decoded_video_images))
 
         aspect_override = None
         extract_aspect = getattr(_routes, "_extract_openai_video_aspect_ratio_override", None)
         if callable(extract_aspect):
-            aspect_override = extract_aspect(arguments.get("size"), None)
+            aspect_override = extract_aspect(
+                arguments.get("size"), arguments.get("aspect_ratio")
+            )
+        video_count = max(1, min(int(arguments.get("n") or 1), 4))
+        video_seed = arguments.get("seed")
+        video_project_id = str(arguments.get("project_id") or "").strip() or None
+        video_project_name = str(arguments.get("project_name") or "").strip() or None
 
         async def _exec_gen_vid() -> Tuple[int, Dict[str, Any]]:
             handler = _routes._ensure_generation_handler()
@@ -1628,11 +1915,18 @@ async def _dispatch_mcp_tool(
                 "model": resolved_model,
                 "requested_model": raw_model,
                 "prompt": prompt,
-                "images": [],
+                "images": decoded_video_images,
                 "base_url_override": _routes._get_request_base_url(raw_request),
+                "count": video_count,
             }
             if aspect_override is not None:
                 run_kwargs["aspect_ratio_override"] = aspect_override
+            if video_seed is not None:
+                run_kwargs["seed"] = int(video_seed)
+            if video_project_id is not None:
+                run_kwargs["project_id_override"] = video_project_id
+            if video_project_name is not None:
+                run_kwargs["project_name_override"] = video_project_name
             bg = asyncio.create_task(_routes._run_openai_video_job(**run_kwargs))
             _routes._ACTIVE_VIDEO_JOBS[video_id] = bg
             return 200, _routes._serialize_openai_video_job(task)
@@ -1668,6 +1962,106 @@ async def _dispatch_mcp_tool(
                 retry_hint="Check the 'id' field returned by generate_video.",
             )
         return _ok(_routes._serialize_openai_video_job(task))
+
+    if name == "upload_media":
+        loader = getattr(_routes, "_load_flow_tool_image_bytes", None) or _routes._load_image_bytes_from_uri
+        raw_bytes = await loader(str(arguments["image"]))
+        res = await _routes._store_media_ref_bytes(raw_bytes)
+        return _ok(res)
+
+    if name == "upsample_image":
+        media_id = str(arguments.get("media_id") or "").strip() or None
+        image = str(arguments.get("image") or "").strip() or None
+        if not media_id and not image:
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                "Either 'media_id' or 'image' must be provided for upsample_image.",
+                retryable=False,
+                fixable=True,
+                retry_hint="Pass an existing Flow media_id or an image URL / ref://<sha256> / data URI.",
+            )
+
+        async def _exec_upsample_img() -> Tuple[int, Dict[str, Any]]:
+            req = _routes.FlowUpsampleRequest(
+                mediaId=media_id,
+                image=image,
+                resolution=str(arguments.get("resolution") or "2k"),
+                aspectRatio=arguments.get("aspect_ratio"),
+            )
+            res = await _routes.flow_upsample_image(req, api_key="mcp")
+            return 200, res
+
+        status, body = await _run_mcp_with_optional_idempotency(
+            "mcp:upsample_image", arguments, raw_request, _exec_upsample_img
+        )
+        if status != 200:
+            return _mcp_error_from_status(
+                status,
+                str((body.get("error") or {}).get("message") if isinstance(body, dict) else body),
+            )
+        return _ok(body)
+
+    if name == "upsample_video":
+        media_id = str(arguments.get("media_id") or "").strip()
+
+        async def _exec_upsample_vid() -> Tuple[int, Dict[str, Any]]:
+            req = _routes.FlowVideoUpsampleRequest(
+                mediaId=media_id,
+                resolution=str(arguments.get("resolution") or "720p"),
+                aspectRatio=str(arguments.get("aspect_ratio") or "16:9"),
+                modelKey=arguments.get("model_key"),
+            )
+            res = await _routes.flow_upsample_video(req, api_key="mcp")
+            return 200, res
+
+        status, body = await _run_mcp_with_optional_idempotency(
+            "mcp:upsample_video", arguments, raw_request, _exec_upsample_vid
+        )
+        if status != 200:
+            return _mcp_error_from_status(
+                status,
+                str((body.get("error") or {}).get("message") if isinstance(body, dict) else body),
+            )
+        return _ok(body)
+
+    if name == "edit_video":
+        media_id = str(arguments.get("media_id") or "").strip() or None
+        video = str(arguments.get("video") or "").strip() or None
+        if not media_id and not video:
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                "Either 'media_id' or 'video' must be provided for edit_video.",
+                retryable=False,
+                fixable=True,
+                retry_hint="Pass an existing Flow video media_id or a video URL / base64 data URI.",
+            )
+
+        async def _exec_edit_vid() -> Tuple[int, Dict[str, Any]]:
+            req = _routes.FlowVideoEditRequest(
+                prompt=str(arguments["prompt"]).strip(),
+                mediaId=media_id,
+                video=video,
+                images=arguments.get("images"),
+                referenceMediaIds=arguments.get("reference_media_ids"),
+                aspectRatio=str(arguments.get("aspect_ratio") or "16:9"),
+                resolution=str(arguments.get("resolution") or "720p"),
+                mode=arguments.get("mode"),
+                modelKey=arguments.get("model_key"),
+                trimStartSeconds=arguments.get("trim_start_seconds"),
+                trimEndSeconds=arguments.get("trim_end_seconds"),
+            )
+            res = await _routes.flow_edit_video(req, api_key="mcp")
+            return 200, res
+
+        status, body = await _run_mcp_with_optional_idempotency(
+            "mcp:edit_video", arguments, raw_request, _exec_edit_vid
+        )
+        if status != 200:
+            return _mcp_error_from_status(
+                status,
+                str((body.get("error") or {}).get("message") if isinstance(body, dict) else body),
+            )
+        return _ok(body)
 
     raise KeyError(name)
 
