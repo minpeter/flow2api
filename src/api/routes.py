@@ -30,6 +30,10 @@ try:
 except ImportError:  # pragma: no cover - optional fallback outside Starlette runtime
     anyio = None
 
+try:
+    from curl_cffi import CurlOpt as _CurlOpt
+except Exception:  # pragma: no cover - defensive fallback
+    _CurlOpt = None
 from curl_cffi.requests import AsyncSession
 from pydantic import BaseModel
 from fastapi import (
@@ -304,11 +308,25 @@ async def shutdown_active_video_jobs(timeout: float = 10.0) -> int:
     return len(tasks_to_await)
 
 
+def _media_session_curl_options() -> Dict[Any, int]:
+    """Prevent libcurl from pooling idle HTTP/2 sockets dropped by flow-content.google."""
+    if _CurlOpt is not None and hasattr(_CurlOpt, "FORBID_REUSE"):
+        return {_CurlOpt.FORBID_REUSE: 1}
+    return {}
+
+
+def _create_media_session() -> AsyncSession:
+    curl_options = _media_session_curl_options()
+    if curl_options:
+        return AsyncSession(curl_options=curl_options)
+    return AsyncSession()
+
+
 def _get_shared_media_session() -> AsyncSession:
     global _SHARED_MEDIA_SESSION, _SHARED_MEDIA_SESSION_LOOP
     loop = asyncio.get_running_loop()
     if _SHARED_MEDIA_SESSION is None or _SHARED_MEDIA_SESSION_LOOP is not loop:
-        _SHARED_MEDIA_SESSION = AsyncSession()
+        _SHARED_MEDIA_SESSION = _create_media_session()
         _SHARED_MEDIA_SESSION_LOOP = loop
     return _SHARED_MEDIA_SESSION
 
@@ -837,77 +855,104 @@ async def retrieve_image_data(
     except Exception as exc:
         debug_logger.log_warning(f"[CONTEXT] 图片下载代理解析失败: {str(exc)}")
 
-    try:
-        session = _get_shared_media_session()
-        response = await _request_validated_remote_media(
-            session,
-            cleaned,
-            method="GET",
-            timeout=60,
-            proxies={"http": proxy_url, "https": proxy_url} if proxy_url else None,
-            headers={
-                "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-                "Accept-Encoding": "gzip, deflate, br",
-                "Connection": "keep-alive",
-                "Referer": "https://flow.google.com/",
-            },
-            impersonate="chrome120",
-            verify=True,
-            stream=True if max_bytes is not None else False,
-        )
-        if response.status_code != 200:
-            if hasattr(response, "aclose"):
-                await response.aclose()
-            debug_logger.log_warning(
-                f"[CONTEXT] 图片下载失败，状态码: {response.status_code}"
+    first_exc: Optional[Exception] = None
+    for attempt in range(2):
+        fresh_session: Optional[AsyncSession] = None
+        try:
+            if attempt == 0:
+                session = _get_shared_media_session()
+            else:
+                fresh_session = _create_media_session()
+                session = fresh_session
+            response = await _request_validated_remote_media(
+                session,
+                cleaned,
+                method="GET",
+                timeout=60,
+                proxies={"http": proxy_url, "https": proxy_url} if proxy_url else None,
+                headers={
+                    "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                    "Accept-Encoding": "gzip, deflate, br",
+                    "Referer": "https://flow.google.com/",
+                },
+                impersonate="chrome120",
+                verify=True,
+                stream=True if max_bytes is not None else False,
             )
-            return None
-        if max_bytes is not None:
-            content_length_raw = (getattr(response, "headers", None) or {}).get(
-                "content-length"
-            )
-            if content_length_raw is not None:
-                try:
-                    if int(content_length_raw) > max_bytes:
-                        if hasattr(response, "aclose"):
-                            await response.aclose()
-                        raise HTTPException(
-                            status_code=413,
-                            detail=f"Remote media exceeds maximum allowed size of {max_bytes} bytes",
-                        )
-                except ValueError:
-                    pass
-            if hasattr(response, "aiter_content"):
-                chunks: List[bytes] = []
-                total = 0
-                try:
-                    async for chunk in response.aiter_content():
-                        if not chunk:
-                            continue
-                        total += len(chunk)
-                        if total > max_bytes:
+            if response.status_code != 200:
+                await _close_http_response_quietly(response)
+                debug_logger.log_warning(
+                    f"[CONTEXT] 图片下载失败，状态码: {response.status_code}"
+                )
+                return None
+            if max_bytes is not None:
+                content_length_raw = (getattr(response, "headers", None) or {}).get(
+                    "content-length"
+                )
+                if content_length_raw is not None:
+                    try:
+                        if int(content_length_raw) > max_bytes:
+                            await _close_http_response_quietly(response)
                             raise HTTPException(
                                 status_code=413,
                                 detail=f"Remote media exceeds maximum allowed size of {max_bytes} bytes",
                             )
-                        chunks.append(bytes(chunk))
-                finally:
-                    if hasattr(response, "aclose"):
-                        await response.aclose()
-                data = b"".join(chunks)
-                return data or None
-        data = bytes(getattr(response, "content", b"") or b"")
-        if max_bytes is not None and len(data) > max_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail=f"Remote media exceeds maximum allowed size of {max_bytes} bytes",
-            )
-        return data or None
-    except HTTPException:
-        raise
-    except Exception as exc:
-        debug_logger.log_error(f"[CONTEXT] 图片下载异常: {str(exc)}")
+                    except ValueError:
+                        pass
+                if hasattr(response, "aiter_content"):
+                    chunks: List[bytes] = []
+                    total = 0
+                    try:
+                        async for chunk in response.aiter_content():
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise HTTPException(
+                                    status_code=413,
+                                    detail=f"Remote media exceeds maximum allowed size of {max_bytes} bytes",
+                                )
+                            chunks.append(bytes(chunk))
+                    finally:
+                        await _close_http_response_quietly(response)
+                    data = b"".join(chunks)
+                    if attempt > 0 and data:
+                        safe_host = urlparse(cleaned).netloc or "unknown"
+                        debug_logger.log_ops(
+                            f"[MEDIA_FETCH] retrieve_image_data recovered on retry "
+                            f"(host={safe_host}, first_error={type(first_exc).__name__ if first_exc else 'unknown'})",
+                            level="info",
+                        )
+                    return data or None
+            data = bytes(getattr(response, "content", b"") or b"")
+            if max_bytes is not None and len(data) > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Remote media exceeds maximum allowed size of {max_bytes} bytes",
+                )
+            if attempt > 0 and data:
+                safe_host = urlparse(cleaned).netloc or "unknown"
+                debug_logger.log_ops(
+                    f"[MEDIA_FETCH] retrieve_image_data recovered on retry "
+                    f"(host={safe_host}, first_error={type(first_exc).__name__ if first_exc else 'unknown'})",
+                    level="info",
+                )
+            return data or None
+        except HTTPException:
+            raise
+        except Exception as exc:
+            if attempt == 0:
+                first_exc = exc
+                await close_http_sessions()
+                continue
+            debug_logger.log_error(f"[CONTEXT] 图片下载异常: {str(exc)}")
+        finally:
+            if fresh_session is not None:
+                try:
+                    await fresh_session.close()
+                except Exception:
+                    pass
 
     return None
 

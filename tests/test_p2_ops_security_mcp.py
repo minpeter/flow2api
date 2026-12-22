@@ -962,6 +962,132 @@ class TestZzl0zeGetMediaAndPredictMimeFixes(unittest.IsolatedAsyncioTestCase):
         finally:
             routes.set_generation_handler(orig_handler)
 
+    async def test_shared_media_session_disables_connection_reuse(self):
+        from curl_cffi import CurlOpt
+        from src.api import routes
+
+        await routes.close_http_sessions()
+        try:
+            with patch.object(routes, "AsyncSession") as mock_session_cls:
+                mock_session = MagicMock()
+                mock_session.close = AsyncMock()
+                mock_session_cls.return_value = mock_session
+
+                session = routes._get_shared_media_session()
+                self.assertIs(session, mock_session)
+                mock_session_cls.assert_called_once_with(
+                    curl_options={CurlOpt.FORBID_REUSE: 1}
+                )
+        finally:
+            await routes.close_http_sessions()
+
+    async def test_retrieve_image_data_retries_once_on_stale_socket_reset(self):
+        from src.api import routes
+
+        broken_shared = MagicMock()
+        broken_shared.get = AsyncMock(
+            side_effect=ConnectionError("curl: (55) Recv failure: Connection reset by peer")
+        )
+        fresh_session = MagicMock()
+        fresh_session.get = AsyncMock(
+            return_value=SimpleNamespace(status_code=200, content=b"\x89PNG\r\nOK")
+        )
+        fresh_session.close = AsyncMock()
+
+        orig_handler = routes.generation_handler
+        routes.set_generation_handler(SimpleNamespace(file_cache=None))
+        try:
+            with (
+                patch.object(routes, "_validate_remote_media_url", new=AsyncMock()),
+                patch.object(routes, "_get_shared_media_session", return_value=broken_shared),
+                patch.object(routes, "close_http_sessions", new=AsyncMock()) as mock_close,
+                patch.object(routes, "AsyncSession", return_value=fresh_session),
+                patch.object(routes.debug_logger, "log_ops") as mock_log_ops,
+            ):
+                data = await routes.retrieve_image_data(
+                    "https://flow-content.google/image/img1?sig=secret_query_token"
+                )
+                self.assertEqual(data, b"\x89PNG\r\nOK")
+                mock_close.assert_awaited_once()
+                fresh_session.get.assert_awaited_once()
+                fresh_session.close.assert_awaited_once()
+                mock_log_ops.assert_called_once()
+                logged = mock_log_ops.call_args[0][0]
+                self.assertIn("flow-content.google", logged)
+                self.assertIn("ConnectionError", logged)
+                self.assertNotIn("secret_query_token", logged)
+        finally:
+            routes.set_generation_handler(orig_handler)
+
+    async def test_video_content_recovery_and_failure_logs_include_sanitized_cause(self):
+        from fastapi import HTTPException
+        from src.api import homelab_media_routes, routes
+
+        fake_task = SimpleNamespace(
+            task_id="video_cause_log",
+            status="completed",
+            result_urls=["https://flow-content.google/video/vid1?sig=top_secret_sig"],
+        )
+        fake_db = MagicMock()
+        fake_db.get_task = AsyncMock(return_value=fake_task)
+        fake_handler = MagicMock()
+        fake_handler.db = fake_db
+
+        broken_shared = MagicMock()
+        broken_shared.get = AsyncMock(
+            side_effect=ConnectionError(
+                "curl: (55) Recv failure for https://flow-content.google/video/vid1?sig=top_secret_sig"
+            )
+        )
+        fresh_session = MagicMock()
+        fresh_session.get = AsyncMock(
+            return_value=SimpleNamespace(status_code=200, content=b"\x00\x00\x00\x18ftypmp42OK")
+        )
+        fresh_session.close = AsyncMock()
+
+        orig_handler = routes.generation_handler
+        routes.set_generation_handler(fake_handler)
+        try:
+            with (
+                patch.object(routes, "_validate_remote_media_url", new=AsyncMock()),
+                patch.object(routes, "_get_shared_media_session", return_value=broken_shared),
+                patch.object(routes, "close_http_sessions", new=AsyncMock()),
+                patch.object(routes, "AsyncSession", return_value=fresh_session),
+                patch.object(homelab_media_routes.asyncio, "sleep", new=AsyncMock()),
+                patch.object(homelab_media_routes.debug_logger, "log_ops") as mock_log_ops,
+            ):
+                resp = await routes.get_openai_video_content("video_cause_log", api_key="k")
+                self.assertEqual(resp.status_code, 200)
+                logged_msg = mock_log_ops.call_args[0][0]
+                self.assertIn("first_failure=ConnectionError: curl: (55)", logged_msg)
+                self.assertIn("?<redacted>", logged_msg)
+                self.assertNotIn("top_secret_sig", logged_msg)
+
+            # Final failure also redacts signed query string in both ops log and HTTPException detail
+            always_fail = MagicMock()
+            always_fail.get = AsyncMock(
+                side_effect=ConnectionError(
+                    "curl: (56) failure on https://flow-content.google/video/vid1?sig=top_secret_sig"
+                )
+            )
+            always_fail.close = AsyncMock()
+            with (
+                patch.object(routes, "_validate_remote_media_url", new=AsyncMock()),
+                patch.object(routes, "_get_shared_media_session", return_value=always_fail),
+                patch.object(routes, "close_http_sessions", new=AsyncMock()),
+                patch.object(routes, "AsyncSession", return_value=always_fail),
+                patch.object(homelab_media_routes.asyncio, "sleep", new=AsyncMock()),
+                patch.object(homelab_media_routes.debug_logger, "log_ops") as mock_log_ops,
+            ):
+                with self.assertRaises(HTTPException) as ctx:
+                    await routes.get_openai_video_content("video_cause_log", api_key="k")
+                self.assertEqual(ctx.exception.status_code, 502)
+                self.assertNotIn("top_secret_sig", ctx.exception.detail)
+                self.assertIn("?<redacted>", ctx.exception.detail)
+                self.assertNotIn("top_secret_sig", mock_log_ops.call_args[0][0])
+        finally:
+            routes.set_generation_handler(orig_handler)
+
 
 class TestP2DeadCodeRemoved(unittest.TestCase):
     def test_no_duplicate_methods_in_generation_handler_or_flow_client(self):

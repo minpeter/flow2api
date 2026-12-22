@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import hashlib
 import inspect
 import json
+import re
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
@@ -994,6 +995,24 @@ def _safe_media_host(url: str) -> str:
         return "unknown"
 
 
+_SIGNED_URL_QUERY_RE = re.compile(r"(https?://[^\s?\"'<>]+)\?[^\s\"'<>]+")
+
+
+def _sanitize_media_error_reason(
+    exc: Optional[Exception],
+    *,
+    max_len: int = 160,
+) -> str:
+    if exc is None:
+        return "NoResponse"
+    raw = f"{type(exc).__name__}: {str(exc)}"
+    redacted = _SIGNED_URL_QUERY_RE.sub(r"\1?<redacted>", raw)
+    redacted = re.sub(r"[\r\n]+", " ", redacted).strip()
+    if len(redacted) > max_len:
+        return f"{redacted[: max_len - 3]}..."
+    return redacted
+
+
 @router.api_route("/v1/videos/{video_id}/content", methods=["GET", "HEAD"])
 async def get_openai_video_content(
     video_id: str,
@@ -1051,6 +1070,7 @@ async def get_openai_video_content(
             stream: bool = False,
         ) -> Any:
             last_exc: Optional[Exception] = None
+            first_failure_reason: Optional[str] = None
             resp = None
             for attempt in range(max_attempts):
                 fresh_session: Optional[_routes.AsyncSession] = None
@@ -1058,7 +1078,7 @@ async def get_openai_video_content(
                     if attempt == 0:
                         session = _routes._get_shared_media_session()
                     else:
-                        fresh_session = _routes.AsyncSession()
+                        fresh_session = _routes._create_media_session()
                         session = fresh_session
                     req_kwargs: Dict[str, Any] = {"timeout": 60}
                     if headers:
@@ -1076,6 +1096,8 @@ async def get_openai_video_content(
                         status_code in _TRANSIENT_VIDEO_CONTENT_STATUS_CODES
                         and attempt < len(_VIDEO_CONTENT_RETRY_DELAYS)
                     ):
+                        if first_failure_reason is None:
+                            first_failure_reason = f"HTTP {status_code}"
                         await _routes._close_http_response_quietly(resp)
                         if attempt == 0 and status_code >= 500:
                             await _routes.close_http_sessions()
@@ -1085,7 +1107,7 @@ async def get_openai_video_content(
                     if attempt > 0 and status_code in {200, 206}:
                         debug_logger.log_ops(
                             f"[VIDEO_CONTENT] {method} {video_id} recovered on attempt {attempt + 1}/{max_attempts} "
-                            f"(HTTP {status_code}, host={safe_host})",
+                            f"(HTTP {status_code}, host={safe_host}, first_failure={first_failure_reason or 'unknown'})",
                             level="info",
                         )
                     break
@@ -1093,6 +1115,8 @@ async def get_openai_video_content(
                     raise
                 except Exception as exc:
                     last_exc = exc
+                    if first_failure_reason is None:
+                        first_failure_reason = _sanitize_media_error_reason(exc)
                     if attempt == 0:
                         await _routes.close_http_sessions()
                     if attempt < len(_VIDEO_CONTENT_RETRY_DELAYS):
@@ -1104,15 +1128,15 @@ async def get_openai_video_content(
                         except Exception:
                             pass
             if last_exc is not None or resp is None:
+                safe_reason = _sanitize_media_error_reason(last_exc, max_len=200)
                 debug_logger.log_ops(
                     f"[VIDEO_CONTENT] {method} {video_id} failed after {max_attempts} attempts "
-                    f"(host={safe_host}): {type(last_exc).__name__ if last_exc else 'NoResponse'}: "
-                    f"{str(last_exc)[:200]}",
+                    f"(host={safe_host}): {safe_reason}",
                     level="warning",
                 )
                 raise HTTPException(
                     status_code=502,
-                    detail=f"Failed to fetch video content: {last_exc}",
+                    detail=f"Failed to fetch video content: {safe_reason}",
                 )
             return resp
 
@@ -1213,6 +1237,7 @@ async def get_openai_video_content(
     if not video_bytes:
         await _routes._validate_remote_media_url(source_url)
         last_exc: Optional[Exception] = None
+        first_failure_reason: Optional[str] = None
         resp = None
         for attempt in range(max_attempts):
             fresh_session: Optional[_routes.AsyncSession] = None
@@ -1220,7 +1245,7 @@ async def get_openai_video_content(
                 if attempt == 0:
                     session = _routes._get_shared_media_session()
                 else:
-                    fresh_session = _routes.AsyncSession()
+                    fresh_session = _routes._create_media_session()
                     session = fresh_session
                 resp = await _routes._request_validated_remote_media(
                     session, source_url, method="GET", timeout=60
@@ -1231,6 +1256,10 @@ async def get_openai_video_content(
                 if (
                     status_code in _TRANSIENT_VIDEO_CONTENT_STATUS_CODES or is_empty_ok
                 ) and attempt < len(_VIDEO_CONTENT_RETRY_DELAYS):
+                    if first_failure_reason is None:
+                        first_failure_reason = (
+                            "HTTP 200 empty_body" if is_empty_ok else f"HTTP {status_code}"
+                        )
                     await _routes._close_http_response_quietly(resp)
                     if attempt == 0 and (status_code >= 500 or is_empty_ok):
                         await _routes.close_http_sessions()
@@ -1240,7 +1269,7 @@ async def get_openai_video_content(
                 if attempt > 0 and status_code == 200 and body_bytes:
                     debug_logger.log_ops(
                         f"[VIDEO_CONTENT] GET {video_id} recovered on attempt {attempt + 1}/{max_attempts} "
-                        f"(host={safe_host})",
+                        f"(host={safe_host}, first_failure={first_failure_reason or 'unknown'})",
                         level="info",
                     )
                 break
@@ -1248,6 +1277,8 @@ async def get_openai_video_content(
                 raise
             except Exception as exc:
                 last_exc = exc
+                if first_failure_reason is None:
+                    first_failure_reason = _sanitize_media_error_reason(exc)
                 if attempt == 0:
                     # Drop the shared keep-alive session on stale socket reset (e.g. curl 55/56).
                     await _routes.close_http_sessions()
@@ -1260,15 +1291,15 @@ async def get_openai_video_content(
                     except Exception:
                         pass
         if last_exc is not None or resp is None:
+            safe_reason = _sanitize_media_error_reason(last_exc, max_len=200)
             debug_logger.log_ops(
                 f"[VIDEO_CONTENT] GET {video_id} failed after {max_attempts} attempts "
-                f"(host={safe_host}): {type(last_exc).__name__ if last_exc else 'NoResponse'}: "
-                f"{str(last_exc)[:200]}",
+                f"(host={safe_host}): {safe_reason}",
                 level="warning",
             )
             raise HTTPException(
                 status_code=502,
-                detail=f"Failed to fetch video content: {last_exc}",
+                detail=f"Failed to fetch video content: {safe_reason}",
             )
         final_status = int(getattr(resp, "status_code", 0) or 0)
         final_content = getattr(resp, "content", b"") or b""
