@@ -2066,6 +2066,146 @@ async def _dispatch_mcp_tool(
     raise KeyError(name)
 
 
+_MCP_RESOURCES: List[Dict[str, Any]] = _canonicalize_schema_obj(
+    [
+        {
+            "uri": "flow2api://models",
+            "name": "models",
+            "title": "Active Flow2API Models",
+            "description": "JSON list of active (non-deprecated) Flow image, video, and media-tool model IDs.",
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "flow2api://capabilities",
+            "name": "capabilities",
+            "title": "Flow2API Server Capabilities",
+            "description": "Live Flow2API capability snapshot including supported models, aspect ratios, quality tiers, and active pool health.",
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "flow2api://usage",
+            "name": "usage",
+            "title": "Flow2API Usage & Quota Summary",
+            "description": "Cached active account token counts, remaining Flow credits, and generation quota summary.",
+            "mimeType": "application/json",
+        },
+    ]
+)
+_MCP_RESOURCES_BY_URI: Dict[str, Dict[str, Any]] = {
+    item["uri"]: item for item in _MCP_RESOURCES
+}
+
+_MCP_PROMPTS: List[Dict[str, Any]] = _canonicalize_schema_obj(
+    [
+        {
+            "name": "image_to_video_pipeline",
+            "title": "Image to Video Pipeline",
+            "description": "Step-by-step zero-reupload workflow to generate an image, optionally crop or upsample it by media_id, and animate it into a video.",
+            "arguments": [
+                {
+                    "name": "subject",
+                    "description": "Scene or subject to generate and animate.",
+                    "required": True,
+                },
+                {
+                    "name": "aspect_ratio",
+                    "description": "Target aspect ratio such as 16:9, 9:16, or 1:1 (default 16:9).",
+                    "required": False,
+                },
+            ],
+        },
+        {
+            "name": "image_refinement_chain",
+            "title": "Generate, Crop, and Upsample Image",
+            "description": "Zero-reupload workflow chaining generate_image -> crop_image / edit_image -> upsample_image using Flow media_id.",
+            "arguments": [
+                {
+                    "name": "prompt",
+                    "description": "Initial image generation prompt.",
+                    "required": True,
+                },
+                {
+                    "name": "resolution",
+                    "description": "Target upsample resolution: 2k, 4k, or 8k (default 2k).",
+                    "required": False,
+                },
+            ],
+        },
+    ]
+)
+_MCP_PROMPTS_BY_NAME: Dict[str, Dict[str, Any]] = {
+    item["name"]: item for item in _MCP_PROMPTS
+}
+
+
+async def _read_mcp_resource(uri: str) -> Dict[str, Any]:
+    if uri not in _MCP_RESOURCES_BY_URI:
+        raise KeyError(uri)
+    if uri == "flow2api://models":
+        models_out = [
+            {
+                "id": mid,
+                "type": cfg.get("type"),
+                "deprecated": bool(cfg.get("deprecated", False)),
+            }
+            for mid, cfg in MODEL_CONFIG.items()
+            if not cfg.get("deprecated", False)
+        ]
+        payload: Any = {"models": models_out, "count": len(models_out)}
+    elif uri == "flow2api://capabilities":
+        payload = await _build_flow_capabilities_snapshot()
+    elif uri == "flow2api://usage":
+        payload = await _routes.get_usage_summary(refresh=False, api_key="mcp")
+    else:
+        raise KeyError(uri)
+    return {
+        "contents": [
+            {
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": json.dumps(payload, ensure_ascii=False, sort_keys=True),
+            }
+        ]
+    }
+
+
+def _render_mcp_prompt(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    if name not in _MCP_PROMPTS_BY_NAME:
+        raise KeyError(name)
+    if name == "image_to_video_pipeline":
+        subject = _sanitize_error_message(arguments.get("subject") or "", 400)
+        if not subject:
+            raise ValueError("Missing required prompt argument: subject")
+        aspect_ratio = _sanitize_error_fragment(arguments.get("aspect_ratio") or "16:9", 16) or "16:9"
+        text = (
+            f"Create an animated video of: {subject}\n"
+            f"1. Call generate_image with aspect_ratio='{aspect_ratio}' and save data[0].media_id and data[0].url.\n"
+            f"2. Optionally refine framing with crop_image(media_id=...) or edit_image(images=[url]).\n"
+            f"3. Call generate_video with images=[url], aspect_ratio='{aspect_ratio}', and motion prompt; then poll get_video_status(video_id=...) until completed.\n"
+            f"4. Optionally call upsample_video(media_id=...) for higher resolution."
+        )
+        return {
+            "description": _MCP_PROMPTS_BY_NAME[name]["description"],
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
+    if name == "image_refinement_chain":
+        prompt_text = _sanitize_error_message(arguments.get("prompt") or "", 400)
+        if not prompt_text:
+            raise ValueError("Missing required prompt argument: prompt")
+        resolution = _sanitize_error_fragment(arguments.get("resolution") or "2k", 8) or "2k"
+        text = (
+            f"Generate and refine this image: {prompt_text}\n"
+            f"1. Call generate_image and inspect data[0].media_id and data[0].url.\n"
+            f"2. Chain crop_image(media_id=...) or decompose_layers(media_id=...) directly without re-uploading bytes.\n"
+            f"3. Finish with upsample_image(media_id=..., resolution='{resolution}')."
+        )
+        return {
+            "description": _MCP_PROMPTS_BY_NAME[name]["description"],
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
+    raise KeyError(name)
+
+
 def _resolve_request_protocol_version(raw_request: Request) -> str:
     hdr = str(raw_request.headers.get("mcp-protocol-version") or "").strip()
     if hdr in _MCP_SUPPORTED_PROTOCOL_VERSIONS:
@@ -2119,7 +2259,11 @@ async def mcp_streamable_http_endpoint(
                 req_id,
                 {
                     "protocolVersion": negotiated_ver,
-                    "capabilities": {"tools": {"listChanged": False}},
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"subscribe": False, "listChanged": False},
+                        "prompts": {"listChanged": False},
+                    },
                     "serverInfo": {"name": "flow2api", "version": "1.0.0"},
                 },
             )
@@ -2129,6 +2273,70 @@ async def mcp_streamable_http_endpoint(
         return _canonical_json_response(_mcp_jsonrpc_result(req_id, {}))
 
     req_proto_ver = _resolve_request_protocol_version(raw_request)
+
+    if method == "resources/list":
+        return _canonical_json_response(
+            _mcp_jsonrpc_result(req_id, {"resources": _MCP_RESOURCES})
+        )
+
+    if method == "resources/read":
+        uri = str(params.get("uri") or "").strip()
+        if not uri:
+            return _canonical_json_response(
+                _mcp_jsonrpc_error(req_id, -32602, "Missing resource uri")
+            )
+        if uri not in _MCP_RESOURCES_BY_URI:
+            return _canonical_json_response(
+                _mcp_jsonrpc_error(
+                    req_id, -32002, f"Resource not found: {_sanitize_error_fragment(uri, 80)}"
+                )
+            )
+        try:
+            res = await _read_mcp_resource(uri)
+            return _canonical_json_response(_mcp_jsonrpc_result(req_id, res))
+        except HTTPException as exc:
+            return _canonical_json_response(
+                _mcp_jsonrpc_error(req_id, -32603, _sanitize_error_message(exc.detail, 200))
+            )
+        except Exception as exc:
+            debug_logger.log_error(f"[MCP] Unhandled error reading resource '{uri}': {exc}")
+            return _canonical_json_response(
+                _mcp_jsonrpc_error(req_id, -32603, "Internal server error while reading resource.")
+            )
+
+    if method == "prompts/list":
+        return _canonical_json_response(
+            _mcp_jsonrpc_result(req_id, {"prompts": _MCP_PROMPTS})
+        )
+
+    if method == "prompts/get":
+        prompt_name = str(params.get("name") or "").strip()
+        if not prompt_name:
+            return _canonical_json_response(
+                _mcp_jsonrpc_error(req_id, -32602, "Missing prompt name")
+            )
+        if prompt_name not in _MCP_PROMPTS_BY_NAME:
+            return _canonical_json_response(
+                _mcp_jsonrpc_error(
+                    req_id, -32602, f"Unknown prompt: {_sanitize_error_fragment(prompt_name)}"
+                )
+            )
+        raw_prompt_args = params.get("arguments")
+        if raw_prompt_args is None:
+            prompt_args: Dict[str, Any] = {}
+        elif isinstance(raw_prompt_args, dict):
+            prompt_args = raw_prompt_args
+        else:
+            return _canonical_json_response(
+                _mcp_jsonrpc_error(req_id, -32602, "Prompt arguments must be an object")
+            )
+        try:
+            rendered = _render_mcp_prompt(prompt_name, prompt_args)
+            return _canonical_json_response(_mcp_jsonrpc_result(req_id, rendered))
+        except ValueError as exc:
+            return _canonical_json_response(
+                _mcp_jsonrpc_error(req_id, -32602, _sanitize_error_message(exc, 160))
+            )
 
     if method == "tools/list":
         tools_payload = (
