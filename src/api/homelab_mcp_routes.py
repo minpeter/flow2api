@@ -7,11 +7,12 @@ from datetime import datetime, timezone
 import json
 import math
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError as PydanticValidationError
 
 from ..core.auth import verify_api_key_flexible
@@ -2213,6 +2214,278 @@ def _resolve_request_protocol_version(raw_request: Request) -> str:
     return _MCP_PROTOCOL_VERSION
 
 
+_MCP_PROGRESS_INTERVAL_SECONDS: float = 5.0
+_FLOW_BASE_URL = "https://flow.minpeter.internal"
+_LEASELINE_BASE_URL = "https://leaseline.minpeter.internal"
+
+
+def _build_llms_txt() -> str:
+    active_models = sum(1 for cfg in MODEL_CONFIG.values() if not cfg.get("deprecated", False))
+    tool_lines = "\n".join(
+        f"- `{t['name']}`: {t['description'].split('. ', 1)[0]}."
+        for t in _MCP_TOOLS
+    )
+    resource_lines = "\n".join(
+        f"- `{r['uri']}` ({r['mimeType']}): {r['description']}"
+        for r in _MCP_RESOURCES
+    )
+    prompt_lines = "\n".join(
+        f"- `{p['name']}`: {p['description']}"
+        for p in _MCP_PROMPTS
+    )
+    return (
+        "# Flow2API (`flow`) — Google Flow Backend & Native MCP Server\n\n"
+        f"> Upstream Google Flow backend, admin console, and native Streamable HTTP MCP server on CT 119 (`{_FLOW_BASE_URL}`).\n"
+        f"> For standard OpenAI/Gemini/fal.ai REST API calls, route through **Leaseline** (`{_LEASELINE_BASE_URL}`). "
+        f"Direct `{_FLOW_BASE_URL}` exposes the CT 119 admin console, health/metrics probes, and the native 15-tool Flow MCP server (`POST /mcp`).\n\n"
+        "## Discovery, TLS & Auth\n"
+        f"- **Base URL**: `{_FLOW_BASE_URL}` (always verify TLS strictly via the homelab internal CA)\n"
+        f"- **Machine-readable descriptor**: `GET {_FLOW_BASE_URL}/.well-known/agent.json`\n"
+        f"- **Health / Readiness / Metrics**: `GET /health`, `GET /ready`, `GET /metrics`\n"
+        f"- **Recommended REST Gateway**: `{_LEASELINE_BASE_URL}` (`{_LEASELINE_BASE_URL}/llms.txt`)\n"
+        f"- **Active non-deprecated models**: `{active_models}`\n\n"
+        "## Native Streamable HTTP MCP Server (`POST /mcp`)\n"
+        f"- **Endpoint**: `POST {_FLOW_BASE_URL}/mcp` (JSON-RPC 2.0; `GET /mcp` returns `405`)\n"
+        "- **Auth**: `Authorization: Bearer <flow2api_api_key>` or `X-API-Key: <flow2api_api_key>`\n"
+        f"- **Supported MCP Protocol Versions**: `{', '.join(_MCP_SUPPORTED_PROTOCOL_VERSIONS)}`\n"
+        "- **Long-running SSE progress**: Send `Accept: application/json, text/event-stream` with `params._meta.progressToken` on `tools/call` (or `Accept: text/event-stream`) to receive periodic `notifications/progress` / SSE keepalives and avoid read timeouts during video/image jobs.\n\n"
+        f"### MCP Tools ({len(_MCP_TOOLS)})\n"
+        f"{tool_lines}\n\n"
+        f"### MCP Resources ({len(_MCP_RESOURCES)})\n"
+        f"{resource_lines}\n\n"
+        f"### MCP Prompts ({len(_MCP_PROMPTS)})\n"
+        f"{prompt_lines}\n\n"
+        "## Admin Console\n"
+        f"- **Admin Web UI**: `GET {_FLOW_BASE_URL}/` (CT 119 operator management)\n"
+    )
+
+
+def _build_agent_json() -> Dict[str, Any]:
+    active_models = sum(1 for cfg in MODEL_CONFIG.values() if not cfg.get("deprecated", False))
+    return _canonicalize_schema_obj(
+        {
+            "schema_version": "1.0",
+            "id": "flow",
+            "name": "Flow2API (Google Flow Upstream, Admin & Native MCP)",
+            "category": "ai-apps",
+            "base_url": _FLOW_BASE_URL,
+            "recommended_gateway": _LEASELINE_BASE_URL,
+            "auth": "bearer-token",
+            "protocols": [
+                "mcp-streamable-http",
+                "openai",
+                "gemini",
+                "rest",
+                "sse",
+                "web",
+            ],
+            "description": (
+                "Upstream Google Flow backend, CT 119 admin console, and native 15-tool "
+                "Streamable HTTP MCP server backing Nano Banana 3, layer/segment/SVG tools, "
+                "media_id chaining, and Omni 1.2 Flash / Veo 3.1 video generation. "
+                "Route standard REST/OpenAI/Gemini/fal.ai calls through Leaseline "
+                "(https://leaseline.minpeter.internal); use POST /mcp for native Flow MCP tools."
+            ),
+            "docs": {
+                "llms_txt": f"{_FLOW_BASE_URL}/llms.txt",
+                "agent_json": f"{_FLOW_BASE_URL}/.well-known/agent.json",
+                "gateway_llms_txt": f"{_LEASELINE_BASE_URL}/llms.txt",
+                "mcp": f"{_FLOW_BASE_URL}/mcp",
+            },
+            "capabilities": {
+                "health_path": "/health",
+                "readiness_path": "/ready",
+                "metrics_path": "/metrics",
+                "mcp_endpoint": "/mcp",
+                "mcp_protocol_versions": list(_MCP_SUPPORTED_PROTOCOL_VERSIONS),
+                "mcp_streaming_progress": True,
+                "mcp_tools": [t["name"] for t in _MCP_TOOLS],
+                "mcp_resources": [r["uri"] for r in _MCP_RESOURCES],
+                "mcp_prompts": [p["name"] for p in _MCP_PROMPTS],
+                "active_models_count": active_models,
+                "gateway_only_recommended_for_rest": True,
+                "gateway_url": _LEASELINE_BASE_URL,
+                "read_endpoints": [
+                    "/",
+                    "/health",
+                    "/ready",
+                    "/metrics",
+                    "/llms.txt",
+                    "/.well-known/agent.json",
+                ],
+                "gateway_endpoints": [
+                    "POST /v1/images/generations",
+                    "POST /v1/images/edits",
+                    "POST /v1/videos",
+                    "POST /v1beta/models/{model}:generateContent",
+                    "POST /v1beta/models/{model}:streamGenerateContent",
+                    "POST /v1beta/models/{model}:predict",
+                    "POST /v1beta/models/{model}:predictLongRunning",
+                    "POST /fal/{model}",
+                    "POST /fal/queue/{model}",
+                    "POST /v1/flow/images/segments",
+                    "POST /v1/flow/images/decompose-layers",
+                    "POST /v1/flow/images/svg",
+                    "POST /v1/flow/images/upsample",
+                ],
+                "streaming": True,
+                "websocket": True,
+            },
+            "endpoints": [
+                {
+                    "method": "GET",
+                    "path": "/health",
+                    "description": "Lightweight liveness probe.",
+                },
+                {
+                    "method": "GET",
+                    "path": "/ready",
+                    "description": "Readiness probe (DB health, drain state, active token pool).",
+                },
+                {
+                    "method": "GET",
+                    "path": "/metrics",
+                    "description": "Prometheus metrics exposition.",
+                },
+                {
+                    "method": "GET",
+                    "path": "/llms.txt",
+                    "description": "LLM-friendly Markdown service and MCP documentation.",
+                },
+                {
+                    "method": "GET",
+                    "path": "/.well-known/agent.json",
+                    "description": "Machine-readable service and MCP capability descriptor.",
+                },
+                {
+                    "method": "POST",
+                    "path": "/mcp",
+                    "description": "Native Streamable HTTP MCP JSON-RPC 2.0 server (15 tools, 3 resources, 2 prompts, SSE progress).",
+                },
+                {
+                    "method": "GET",
+                    "path": "/",
+                    "description": "CT 119 operator admin console.",
+                },
+            ],
+        }
+    )
+
+
+@router.api_route("/llms.txt", methods=["GET", "HEAD"])
+async def flow_llms_txt(request: Request) -> Response:
+    """Native LLM-friendly service descriptor (supports GET and HEAD)."""
+    body = _build_llms_txt()
+    if request.method == "HEAD":
+        return Response(
+            status_code=200,
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Length": str(len(body.encode("utf-8")))},
+        )
+    return Response(content=body, status_code=200, media_type="text/plain; charset=utf-8")
+
+
+@router.api_route("/.well-known/agent.json", methods=["GET", "HEAD"])
+async def flow_agent_json(request: Request) -> Response:
+    """Native machine-readable service descriptor (supports GET and HEAD)."""
+    raw = json.dumps(_build_agent_json(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if request.method == "HEAD":
+        return Response(
+            status_code=200,
+            media_type="application/json",
+            headers={"Content-Length": str(len(raw))},
+        )
+    return Response(content=raw, status_code=200, media_type="application/json")
+
+
+def _wants_mcp_sse_stream(
+    raw_request: Request,
+    params: Dict[str, Any],
+) -> Tuple[bool, Optional[Any]]:
+    """Decide whether a tools/call response should stream via SSE with progress updates."""
+    accept = str(raw_request.headers.get("accept") or "").lower()
+    meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+    raw_token = meta.get("progressToken")
+    progress_token = (
+        raw_token
+        if isinstance(raw_token, (str, int)) and not isinstance(raw_token, bool)
+        else None
+    )
+    accepts_sse = "text/event-stream" in accept
+    accepts_json = ("application/json" in accept) or ("*/*" in accept) or (not accept.strip())
+    use_sse = accepts_sse and (progress_token is not None or not accepts_json)
+    return use_sse, progress_token
+
+
+def _sse_jsonrpc_frame(payload: Any) -> str:
+    data = json.dumps(
+        _canonicalize_schema_obj(payload),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return f"event: message\ndata: {data}\n\n"
+
+
+def _mcp_progress_notification(
+    progress_token: Any,
+    progress: int,
+    total: int,
+    message: str,
+) -> Dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {
+            "progressToken": progress_token,
+            "progress": progress,
+            "total": total,
+            "message": message,
+        },
+    }
+
+
+async def _execute_mcp_tool_envelope(
+    req_id: Any,
+    tool_name: str,
+    tool_args: Dict[str, Any],
+    raw_request: Request,
+    *,
+    protocol_version: str,
+) -> Dict[str, Any]:
+    try:
+        result = await _dispatch_mcp_tool(
+            tool_name,
+            tool_args,
+            raw_request,
+            protocol_version=protocol_version,
+        )
+        return _mcp_jsonrpc_result(req_id, result)
+    except HTTPException as exc:
+        return _mcp_jsonrpc_result(req_id, _mcp_error_from_http_exception(exc))
+    except PydanticValidationError as exc:
+        return _mcp_jsonrpc_result(
+            req_id,
+            _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"Invalid parameter values for '{tool_name}': {_sanitize_error_message(exc, 160)}",
+                retryable=False,
+                fixable=True,
+                retry_hint="Check parameter types and bounds against the tool inputSchema and retry.",
+            ),
+        )
+    except Exception as exc:
+        debug_logger.log_error(f"[MCP] Unhandled error in tool '{tool_name}': {exc}")
+        return _mcp_jsonrpc_result(
+            req_id,
+            _mcp_tool_error(
+                "INTERNAL_ERROR",
+                "Internal server error while executing tool.",
+                retryable=True,
+                retry_hint="Retry shortly; if the issue persists, check server health via get_capabilities.",
+            ),
+        )
+
+
 @router.post("/mcp")
 async def mcp_streamable_http_endpoint(
     raw_request: Request,
@@ -2379,44 +2652,92 @@ async def mcp_streamable_http_endpoint(
                     ),
                 )
             )
-        try:
-            result = await _dispatch_mcp_tool(
-                tool_name,
-                tool_args,
-                raw_request,
-                protocol_version=req_proto_ver,
-            )
-            return _canonical_json_response(_mcp_jsonrpc_result(req_id, result))
-        except HTTPException as exc:
-            return _canonical_json_response(
-                _mcp_jsonrpc_result(req_id, _mcp_error_from_http_exception(exc))
-            )
-        except PydanticValidationError as exc:
-            return _canonical_json_response(
-                _mcp_jsonrpc_result(
-                    req_id,
-                    _mcp_tool_error(
-                        "VALIDATION_ERROR",
-                        f"Invalid parameter values for '{tool_name}': {_sanitize_error_message(exc, 160)}",
-                        retryable=False,
-                        fixable=True,
-                        retry_hint="Check parameter types and bounds against the tool inputSchema and retry.",
-                    ),
+        use_sse, progress_token = _wants_mcp_sse_stream(raw_request, params)
+        if use_sse:
+            async def _stream_tool_call():
+                started = time.monotonic()
+                if progress_token is not None:
+                    yield _sse_jsonrpc_frame(
+                        _mcp_progress_notification(
+                            progress_token,
+                            0,
+                            100,
+                            f"Starting {tool_name}...",
+                        )
+                    )
+                task = asyncio.create_task(
+                    _execute_mcp_tool_envelope(
+                        req_id,
+                        tool_name,
+                        tool_args,
+                        raw_request,
+                        protocol_version=req_proto_ver,
+                    )
                 )
+                try:
+                    interval = max(0.01, float(_MCP_PROGRESS_INTERVAL_SECONDS))
+                    while not task.done():
+                        await asyncio.wait({task}, timeout=interval)
+                        if task.done():
+                            break
+                        is_disconnected = getattr(raw_request, "is_disconnected", None)
+                        if callable(is_disconnected) and await is_disconnected():
+                            task.cancel()
+                            try:
+                                await task
+                            except asyncio.CancelledError:
+                                pass
+                            return
+                        elapsed = time.monotonic() - started
+                        if progress_token is not None:
+                            pct = max(1, min(95, int(90.0 * (1.0 - math.exp(-elapsed / 25.0)))))
+                            yield _sse_jsonrpc_frame(
+                                _mcp_progress_notification(
+                                    progress_token,
+                                    pct,
+                                    100,
+                                    f"Running {tool_name} ({elapsed:.0f}s)...",
+                                )
+                            )
+                        else:
+                            yield ": keepalive\n\n"
+
+                    envelope = await task
+                    if progress_token is not None:
+                        yield _sse_jsonrpc_frame(
+                            _mcp_progress_notification(
+                                progress_token,
+                                100,
+                                100,
+                                f"Completed {tool_name}",
+                            )
+                        )
+                    yield _sse_jsonrpc_frame(envelope)
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass
+
+            return StreamingResponse(
+                _stream_tool_call(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                },
             )
-        except Exception as exc:
-            debug_logger.log_error(f"[MCP] Unhandled error in tool '{tool_name}': {exc}")
-            return _canonical_json_response(
-                _mcp_jsonrpc_result(
-                    req_id,
-                    _mcp_tool_error(
-                        "INTERNAL_ERROR",
-                        "Internal server error while executing tool.",
-                        retryable=True,
-                        retry_hint="Retry shortly; if the issue persists, check server health via get_capabilities.",
-                    ),
-                )
-            )
+
+        envelope = await _execute_mcp_tool_envelope(
+            req_id,
+            tool_name,
+            tool_args,
+            raw_request,
+            protocol_version=req_proto_ver,
+        )
+        return _canonical_json_response(envelope)
 
     return _canonical_json_response(
         _mcp_jsonrpc_error(req_id, -32601, f"Method not found: {_sanitize_error_fragment(method)}")

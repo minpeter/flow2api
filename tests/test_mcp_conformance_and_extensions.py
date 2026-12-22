@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import unittest
@@ -113,12 +114,24 @@ def _walk_schema_invariants(node, *, path: str, depth: int, is_output: bool, err
 
 
 class _FakeRequest:
-    def __init__(self, body_obj: dict, headers: dict | None = None):
+    def __init__(
+        self,
+        body_obj: dict,
+        headers: dict | None = None,
+        *,
+        method: str = "POST",
+        disconnected: bool = False,
+    ):
         self._raw = json.dumps(body_obj).encode("utf-8")
         self.headers = headers or {}
+        self.method = method
+        self._disconnected = disconnected
 
     async def body(self) -> bytes:
         return self._raw
+
+    async def is_disconnected(self) -> bool:
+        return self._disconnected
 
 
 class TestMcpCatalogConformanceAndExtensions(unittest.IsolatedAsyncioTestCase):
@@ -289,6 +302,120 @@ class TestMcpCatalogConformanceAndExtensions(unittest.IsolatedAsyncioTestCase):
         )
         bad_body = json.loads(bad_resp.body.decode("utf-8"))
         self.assertEqual(bad_body["error"]["code"], -32602)
+
+    async def test_native_llms_txt_and_agent_json_support_get_and_head(self):
+        llms_get = await mcp_routes.flow_llms_txt(_FakeRequest({}, method="GET"))
+        self.assertEqual(llms_get.status_code, 200)
+        llms_text = llms_get.body.decode("utf-8")
+        self.assertTrue(llms_text.startswith("# Flow2API"))
+        self.assertIn("POST https://flow.minpeter.internal/mcp", llms_text)
+        self.assertNotIn("curl -k", llms_text)
+        self.assertNotIn("--insecure", llms_text)
+
+        llms_head = await mcp_routes.flow_llms_txt(_FakeRequest({}, method="HEAD"))
+        self.assertEqual(llms_head.status_code, 200)
+        self.assertEqual(llms_head.body, b"")
+
+        agent_get = await mcp_routes.flow_agent_json(_FakeRequest({}, method="GET"))
+        self.assertEqual(agent_get.status_code, 200)
+        agent_doc = json.loads(agent_get.body.decode("utf-8"))
+        self.assertEqual(agent_doc["id"], "flow")
+        self.assertEqual(agent_doc["base_url"], "https://flow.minpeter.internal")
+        self.assertIn("mcp-streamable-http", agent_doc["protocols"])
+        self.assertEqual(len(agent_doc["capabilities"]["mcp_tools"]), 15)
+        self.assertTrue(agent_doc["capabilities"]["mcp_streaming_progress"])
+
+        agent_head = await mcp_routes.flow_agent_json(_FakeRequest({}, method="HEAD"))
+        self.assertEqual(agent_head.status_code, 200)
+        self.assertEqual(agent_head.body, b"")
+
+    async def test_mcp_tools_call_sse_progress_notifications_and_final_envelope(self):
+        async def _slow_dispatch(name, args, req, *, protocol_version):
+            await asyncio.sleep(0.06)
+            return {
+                "content": [{"type": "text", "text": json.dumps({"ok": True})}],
+                "structuredContent": {"ok": True},
+                "isError": False,
+            }
+
+        req = _FakeRequest(
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_models",
+                    "arguments": {},
+                    "_meta": {"progressToken": "tok-42"},
+                },
+            },
+            headers={"accept": "application/json, text/event-stream"},
+        )
+        with (
+            patch.object(mcp_routes, "_MCP_PROGRESS_INTERVAL_SECONDS", 0.02),
+            patch.object(mcp_routes, "_dispatch_mcp_tool", side_effect=_slow_dispatch),
+        ):
+            resp = await mcp_routes.mcp_streamable_http_endpoint(req, api_key="test")
+            self.assertEqual(resp.media_type, "text/event-stream")
+            self.assertEqual(resp.headers.get("x-accel-buffering"), "no")
+            chunks = []
+            async for chunk in resp.body_iterator:
+                chunks.append(chunk.decode("utf-8") if isinstance(chunk, bytes) else chunk)
+
+        raw_sse = "".join(chunks)
+        frames = [
+            json.loads(line[len("data: ") :])
+            for line in raw_sse.splitlines()
+            if line.startswith("data: ")
+        ]
+        self.assertGreaterEqual(len(frames), 3)
+        self.assertEqual(frames[0]["method"], "notifications/progress")
+        self.assertEqual(frames[0]["params"]["progressToken"], "tok-42")
+        self.assertEqual(frames[0]["params"]["progress"], 0)
+        # Final progress notification at 100%, followed by JSON-RPC result
+        self.assertEqual(frames[-2]["method"], "notifications/progress")
+        self.assertEqual(frames[-2]["params"]["progress"], 100)
+        self.assertEqual(frames[-1]["id"], 99)
+        self.assertEqual(frames[-1]["result"]["structuredContent"], {"ok": True})
+
+    async def test_mcp_tools_call_sse_only_emits_keepalive_without_progress_token(self):
+        async def _slow_dispatch(name, args, req, *, protocol_version):
+            await asyncio.sleep(0.05)
+            return {
+                "content": [{"type": "text", "text": json.dumps({"kept": True})}],
+                "structuredContent": {"kept": True},
+                "isError": False,
+            }
+
+        req = _FakeRequest(
+            {
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {"name": "list_models", "arguments": {}},
+            },
+            headers={"accept": "text/event-stream"},
+        )
+        with (
+            patch.object(mcp_routes, "_MCP_PROGRESS_INTERVAL_SECONDS", 0.02),
+            patch.object(mcp_routes, "_dispatch_mcp_tool", side_effect=_slow_dispatch),
+        ):
+            resp = await mcp_routes.mcp_streamable_http_endpoint(req, api_key="test")
+            self.assertEqual(resp.media_type, "text/event-stream")
+            chunks = []
+            async for chunk in resp.body_iterator:
+                chunks.append(chunk.decode("utf-8") if isinstance(chunk, bytes) else chunk)
+
+        raw_sse = "".join(chunks)
+        self.assertIn(": keepalive\n\n", raw_sse)
+        frames = [
+            json.loads(line[len("data: ") :])
+            for line in raw_sse.splitlines()
+            if line.startswith("data: ")
+        ]
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0]["id"], 100)
+        self.assertEqual(frames[0]["result"]["structuredContent"], {"kept": True})
 
 
 if __name__ == "__main__":
