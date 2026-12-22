@@ -481,6 +481,44 @@ class Pillar2ModelCatalogSyncTests(unittest.IsolatedAsyncioTestCase):
         events = [item["event"] for item in self.notifier.get_status()["recent_alerts"]]
         self.assertIn("model_sunset_soon", events)
 
+    def test_overdue_sunset_while_still_active_remains_surfaced_and_alerts(self):
+        today = date(2026, 12, 23)
+        payload = _build_realistic_htrjv_payload(
+            include_veo_lite=True,
+            include_gem_pix_2=True,
+            sunset_date=[2026, 12, 22],  # 1 day overdue while still live
+        )
+        sync_mgr = ModelCatalogSyncManager(
+            alert_notifier=self.notifier,
+            model_config=self.catalog_copy,
+        )
+        result = sync_mgr.apply_live_catalog(payload, today=today)
+        self.assertTrue(result["applied"])
+        self.assertEqual(len(result["upcoming_sunsets"]), 1)
+        self.assertEqual(result["upcoming_sunsets"][0]["days_remaining"], -1)
+        self.assertTrue(result["upcoming_sunsets"][0]["overdue"])
+        self.assertEqual(result["upcoming_sunsets"][0]["sunset_date"], "2026-12-22")
+
+        events = [item["event"] for item in self.notifier.get_status()["recent_alerts"]]
+        self.assertIn("model_sunset_overdue", events)
+
+    def test_overdue_sunset_ignored_once_model_auto_deprecated(self):
+        today = date(2026, 12, 23)
+        payload = _build_realistic_htrjv_payload(
+            include_veo_lite=False,  # dropped from live catalog -> auto-deprecated
+            include_gem_pix_2=True,
+            sunset_date=[2026, 12, 22],
+        )
+        sync_mgr = ModelCatalogSyncManager(
+            alert_notifier=self.notifier,
+            model_config=self.catalog_copy,
+        )
+        result = sync_mgr.apply_live_catalog(payload, today=today)
+        self.assertTrue(result["applied"])
+        self.assertEqual(result["upcoming_sunsets"], [])
+        events = [item["event"] for item in self.notifier.get_status()["recent_alerts"]]
+        self.assertNotIn("model_sunset_overdue", events)
+
     def test_safety_guard_ignores_empty_or_malformed_payload(self):
         sync_mgr = ModelCatalogSyncManager(
             alert_notifier=self.notifier,

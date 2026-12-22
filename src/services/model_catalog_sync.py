@@ -324,29 +324,54 @@ class ModelCatalogSyncManager:
             days_remaining = int(entry.get("days_remaining", 9999))
             entry_keys = [k for k in (entry.get("keys") or []) if k]
             maps_active_model = any(k in active_mapped_keys for k in entry_keys)
-            if maps_active_model and 0 <= days_remaining <= SUNSET_ALERT_WINDOW_DAYS:
-                upcoming_sunsets.append(entry)
-                debug_logger.log_warning(
-                    f"[MODEL_SYNC] Model family '{entry.get('display_name') or entry.get('family_id')}' "
-                    f"sunsetting in {days_remaining} day(s) on {entry.get('sunset_date')} "
-                    f"(keys={entry_keys[:5]})"
-                )
+            if maps_active_model and days_remaining <= SUNSET_ALERT_WINDOW_DAYS:
+                is_overdue = days_remaining < 0
+                enriched_entry = {**entry, "overdue": is_overdue}
+                upcoming_sunsets.append(enriched_entry)
+                family_label = entry.get("display_name") or entry.get("family_id")
+                if is_overdue:
+                    overdue_days = abs(days_remaining)
+                    debug_logger.log_warning(
+                        f"[MODEL_SYNC] Model family '{family_label}' "
+                        f"passed scheduled sunset {entry.get('sunset_date')} "
+                        f"by {overdue_days} day(s) but still maps active catalog models "
+                        f"(keys={entry_keys[:5]})"
+                    )
+                else:
+                    debug_logger.log_warning(
+                        f"[MODEL_SYNC] Model family '{family_label}' "
+                        f"sunsetting in {days_remaining} day(s) on {entry.get('sunset_date')} "
+                        f"(keys={entry_keys[:5]})"
+                    )
                 if self.alert_notifier is not None:
                     self.alert_notifier.notify(
-                        "model_sunset_soon",
-                        title=f"Flow model sunset soon: {entry.get('display_name') or entry.get('family_id')}",
+                        "model_sunset_overdue" if is_overdue else "model_sunset_soon",
+                        title=(
+                            f"Flow model sunset overdue: {family_label}"
+                            if is_overdue
+                            else f"Flow model sunset soon: {family_label}"
+                        ),
                         message=(
-                            f"Model family {entry.get('display_name') or entry.get('family_id')} "
+                            f"Model family {family_label} "
+                            f"passed its scheduled sunset on {entry.get('sunset_date')} "
+                            f"({abs(days_remaining)} day(s) overdue) and still maps active models."
+                            if is_overdue
+                            else f"Model family {family_label} "
                             f"is scheduled to sunset on {entry.get('sunset_date')} "
                             f"({days_remaining} day(s) remaining)."
                         ),
                         severity="warning",
-                        dedup_key=f"sunset:{entry.get('family_id') or entry.get('display_name')}:{entry.get('sunset_date')}",
+                        dedup_key=(
+                            f"sunset_overdue:{family_label}:{entry.get('sunset_date')}"
+                            if is_overdue
+                            else f"sunset:{family_label}:{entry.get('sunset_date')}"
+                        ),
                         details={
                             "family_id": entry.get("family_id"),
                             "display_name": entry.get("display_name"),
                             "sunset_date": entry.get("sunset_date"),
                             "days_remaining": days_remaining,
+                            "overdue": is_overdue,
                             "keys": entry_keys[:10],
                         },
                     )
