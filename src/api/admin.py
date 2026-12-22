@@ -1022,7 +1022,7 @@ def _verify_signed_admin_token(token: str) -> bool:
         exp = int(exp_str)
     except Exception:
         return False
-    if exp < int(time.time()) or not nonce or not provided_sig:
+    if exp <= int(time.time()) or not nonce or not provided_sig:
         return False
     payload = f"{exp_str}.{nonce}"
     expected_sig = _hmac.new(
@@ -1066,7 +1066,7 @@ def is_admin_session_token_valid(token: Optional[str]) -> bool:
     if PASSWORDLESS_ADMIN:
         return True
     normalized = str(token or "").strip()
-    if not normalized:
+    if not normalized or normalized in _revoked_admin_tokens:
         return False
     if normalized in active_admin_tokens:
         return True
@@ -1091,6 +1091,7 @@ async def admin_login(request: LoginRequest, response: Response):
     response.set_cookie(
         key=ADMIN_SESSION_COOKIE_NAME,
         value=session_token,
+        max_age=ADMIN_SESSION_TTL_SECONDS,
         httponly=True,
         samesite="lax",
         secure=False,
@@ -1108,7 +1109,7 @@ async def admin_login(request: LoginRequest, response: Response):
 async def admin_logout(response: Response, token: str = Depends(verify_admin_token)):
     """Admin logout - invalidate session token"""
     active_admin_tokens.discard(token)
-    if token and token.startswith("admin-hmac."):
+    if token and token != "admin-passwordless":
         if len(_revoked_admin_tokens) >= 2048:
             _prune_expired_revoked_admin_tokens()
         _revoked_admin_tokens.add(token)
@@ -1137,8 +1138,9 @@ async def change_password(
     # 🔥 Hot reload: sync database config to memory
     await db.reload_config_to_memory()
 
-    # 🔑 Invalidate all admin session tokens (force re-login for security)
+    # 🔑 Invalidate all admin session tokens (signing key also changes with new password)
     active_admin_tokens.clear()
+    _revoked_admin_tokens.clear()
 
     return {"success": True, "message": "密码修改成功,请重新登录"}
 

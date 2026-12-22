@@ -256,32 +256,46 @@ class FileCache:
                 )
 
     async def _cleanup_expired_files(self):
-        """Remove expired cache files"""
+        """Remove expired cache files and enforce FLOW2API_TMP_MAX_MB size cap."""
         try:
             timeout = self.get_timeout()
-            if timeout <= 0:
-                return
+            removed_count = 0
 
-            def _scan_and_remove() -> int:
-                current_time = time.time()
-                removed = 0
-                for file_path in self.cache_dir.iterdir():
-                    cur_timeout = self.get_timeout()
-                    if cur_timeout <= 0:
-                        break
-                    if file_path.is_file():
-                        if current_time - file_path.stat().st_mtime > cur_timeout:
-                            try:
-                                file_path.unlink()
-                                removed += 1
-                            except Exception:
-                                pass
-                return removed
+            if timeout > 0:
+                def _scan_and_remove() -> int:
+                    current_time = time.time()
+                    removed = 0
+                    for file_path in self.cache_dir.iterdir():
+                        cur_timeout = self.get_timeout()
+                        if cur_timeout <= 0:
+                            break
+                        if file_path.is_file():
+                            if current_time - file_path.stat().st_mtime > cur_timeout:
+                                try:
+                                    file_path.unlink()
+                                    removed += 1
+                                except Exception:
+                                    pass
+                    return removed
 
-            removed_count = await asyncio.to_thread(_scan_and_remove)
-            if removed_count > 0:
+                removed_count = await asyncio.to_thread(_scan_and_remove)
+
+            max_mb_raw = os.environ.get("FLOW2API_TMP_MAX_MB", "512").strip()
+            try:
+                max_mb = float(max_mb_raw)
+            except ValueError:
+                max_mb = 512.0
+            evicted_count = 0
+            if max_mb > 0:
+                evicted_count = await asyncio.to_thread(
+                    self._enforce_size_cap_sync,
+                    self.cache_dir,
+                    int(max_mb * 1024 * 1024),
+                )
+            if removed_count > 0 or evicted_count > 0:
                 debug_logger.log_info(
-                    f"Cleanup: removed {removed_count} expired cache files"
+                    f"Cleanup: removed {removed_count} expired cache files, "
+                    f"evicted {evicted_count} files for size cap ({max_mb:.0f}MB)"
                 )
 
         except Exception as e:
@@ -290,6 +304,37 @@ class FileCache:
                 status_code=0,
                 response_text="",
             )
+
+    @staticmethod
+    def _enforce_size_cap_sync(cache_dir: Path, max_bytes: int) -> int:
+        """Delete oldest files by mtime when cache_dir exceeds max_bytes."""
+        if max_bytes <= 0 or not cache_dir.exists():
+            return 0
+        entries = []
+        total_size = 0
+        for p in cache_dir.iterdir():
+            if not p.is_file():
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            total_size += st.st_size
+            entries.append((st.st_mtime, st.st_size, p))
+        if total_size <= max_bytes:
+            return 0
+        entries.sort(key=lambda item: item[0])
+        removed = 0
+        for _, sz, p in entries:
+            if total_size <= max_bytes:
+                break
+            try:
+                p.unlink()
+                total_size -= sz
+                removed += 1
+            except OSError:
+                pass
+        return removed
 
     def _generate_cache_filename(self, url: str, media_type: str) -> str:
         """Generate unique filename for cached file"""

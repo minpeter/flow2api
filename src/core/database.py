@@ -1324,6 +1324,16 @@ class Database:
             """)
 
             await db.execute("""
+                CREATE TABLE IF NOT EXISTS media_origins (
+                    media_id TEXT PRIMARY KEY,
+                    token_id INTEGER NOT NULL,
+                    project_id TEXT,
+                    source TEXT DEFAULT 'unknown',
+                    created_at INTEGER NOT NULL
+                )
+            """)
+
+            await db.execute("""
                 CREATE TABLE IF NOT EXISTS uploaded_image_cache (
                     token_id INTEGER NOT NULL,
                     project_id TEXT NOT NULL,
@@ -1416,6 +1426,10 @@ class Database:
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_video_media_origins_updated_at_media_id "
                 "ON video_media_origins(updated_at, media_id)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_media_origins_created_at "
+                "ON media_origins(created_at)"
             )
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_uploaded_image_cache_updated_at "
@@ -2048,6 +2062,7 @@ class Database:
                 "quota_usage_events",
                 "uploaded_image_cache",
                 "video_media_origins",
+                "media_origins",
             ):
                 try:
                     await db.execute(
@@ -2149,7 +2164,7 @@ class Database:
         """Delete project and any cached media/origin metadata tied to it."""
         async with self._connect(write=True) as db:
             await db.execute("DELETE FROM projects WHERE project_id = ?", (project_id,))
-            for table in ("uploaded_image_cache", "video_media_origins"):
+            for table in ("uploaded_image_cache", "video_media_origins", "media_origins"):
                 try:
                     await db.execute(
                         f"DELETE FROM {table} WHERE project_id = ?",
@@ -5222,3 +5237,113 @@ class Database:
             await db.commit()
 
         return await self.get_token_refresh_config()
+
+    async def save_media_origin(
+        self,
+        media_id: str,
+        token_id: int,
+        project_id: Optional[str] = None,
+        source: str = "unknown",
+        max_rows: int = 20000,
+    ) -> None:
+        """Persist media_id -> (token_id, project_id) ownership for multi-account routing."""
+        cleaned = str(media_id or "").strip()
+        if not cleaned or token_id is None:
+            return
+        now = int(time.time())
+        async with self._connect(write=True) as db:
+            await db.execute(
+                """
+                INSERT INTO media_origins (media_id, token_id, project_id, source, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(media_id) DO UPDATE SET
+                    token_id = excluded.token_id,
+                    project_id = COALESCE(excluded.project_id, media_origins.project_id),
+                    source = excluded.source,
+                    created_at = excluded.created_at
+                """,
+                (
+                    cleaned,
+                    int(token_id),
+                    str(project_id or "").strip() or None,
+                    str(source or "unknown"),
+                    now,
+                ),
+            )
+            if max_rows > 0:
+                cursor = await db.execute("SELECT COUNT(*) FROM media_origins")
+                row = await cursor.fetchone()
+                total = int(row[0]) if row else 0
+                if total > max_rows:
+                    excess = total - max_rows
+                    await db.execute(
+                        """
+                        DELETE FROM media_origins
+                        WHERE media_id IN (
+                            SELECT media_id FROM media_origins
+                            ORDER BY created_at ASC, media_id ASC
+                            LIMIT ?
+                        )
+                        """,
+                        (excess,),
+                    )
+            await db.commit()
+
+    async def get_media_origin(self, media_id: str) -> Optional[dict]:
+        """Look up owning token_id and project_id for a Flow media_id."""
+        cleaned = str(media_id or "").strip()
+        if not cleaned:
+            return None
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT media_id, token_id, project_id, source, created_at "
+                "FROM media_origins WHERE media_id = ?",
+                (cleaned,),
+            )
+            row = await cursor.fetchone()
+            if not row:
+                return None
+            return {
+                "media_id": row[0],
+                "token_id": int(row[1]),
+                "project_id": row[2],
+                "source": row[3],
+                "created_at": int(row[4]),
+            }
+
+    async def get_today_usage_summary(self) -> dict:
+        """Return today's request_logs counts grouped by operation and success/error."""
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT operation,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) AS succeeded,
+                       SUM(CASE WHEN status_code >= 400 OR status_code = 0 THEN 1 ELSE 0 END) AS failed
+                FROM request_logs
+                WHERE date(created_at, 'localtime') = date('now', 'localtime')
+                GROUP BY operation
+                ORDER BY total DESC
+                """
+            ) as cursor:
+                rows = await cursor.fetchall()
+        by_operation = {}
+        total_all = 0
+        succeeded_all = 0
+        failed_all = 0
+        for row in rows:
+            op = str(row["operation"] or "unknown")
+            t = int(row["total"] or 0)
+            s = int(row["succeeded"] or 0)
+            f = int(row["failed"] or 0)
+            by_operation[op] = {"total": t, "succeeded": s, "failed": f}
+            total_all += t
+            succeeded_all += s
+            failed_all += f
+        return {
+            "total": total_all,
+            "succeeded": succeeded_all,
+            "failed": failed_all,
+            "by_operation": by_operation,
+        }

@@ -1417,3 +1417,77 @@ async def predict_imagen(
             )
     return JSONResponse(content={"predictions": predictions})
 
+
+@router.get("/v1/usage")
+async def get_usage_summary(
+    refresh: bool = False,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Return active account credits/tiers, today's usage counts, and generation queue status."""
+    from ..core.account_tiers import (
+        get_paygate_tier_label,
+        preserve_confirmed_paygate_tier,
+    )
+    from ..core.logger import debug_logger
+
+    handler = _routes._ensure_generation_handler()
+    tokens = await handler.db.get_all_tokens()
+    active_tokens = [t for t in tokens if getattr(t, "is_active", False)]
+
+    accounts = []
+    for tok in active_tokens:
+        credits = int(getattr(tok, "credits", 0) or 0)
+        tier = getattr(tok, "user_paygate_tier", None) or "PAYGATE_TIER_NOT_PAID"
+        next_refresh_at = None
+        if refresh:
+            try:
+                live = await handler.flow_client.get_credits(
+                    tok.at,
+                    google_cookies=getattr(tok, "google_cookies", None),
+                    token_id=tok.id,
+                )
+                credits = int(live.get("credits", credits))
+                tier = (
+                    preserve_confirmed_paygate_tier(tier, live.get("userPaygateTier"))
+                    or tier
+                )
+                next_refresh_at = live.get("nextRefreshAt")
+                await handler.db.update_token(
+                    tok.id, credits=credits, user_paygate_tier=tier
+                )
+            except Exception as exc:
+                debug_logger.log_warning(
+                    f"[USAGE] live refresh failed for token={tok.id}: {exc}"
+                )
+        accounts.append(
+            {
+                "token_id": tok.id,
+                "is_active": True,
+                "credits": credits,
+                "paygate_tier": tier,
+                "tier_label": get_paygate_tier_label(tier),
+                "next_refresh_at": next_refresh_at,
+            }
+        )
+
+    today_usage = (
+        await handler.db.get_today_usage_summary()
+        if hasattr(handler.db, "get_today_usage_summary")
+        else {"total": 0, "succeeded": 0, "failed": 0, "by_operation": {}}
+    )
+    queue = _routes._get_generation_queue()
+    queue_status = (
+        queue.get_status()
+        if queue is not None and hasattr(queue, "get_status")
+        else (
+            queue.get_drain_status()
+            if queue is not None and hasattr(queue, "get_drain_status")
+            else {}
+        )
+    )
+    return {
+        "accounts": accounts,
+        "today_usage": today_usage,
+        "generation_queue": queue_status,
+    }
+
