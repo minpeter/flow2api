@@ -48,6 +48,9 @@ if [ "${ALLOW_DOCKER_HEADED_CAPTCHA:-true}" = "true" ] || [ "${ALLOW_DOCKER_HEAD
     if [ ! -f "${fluxbox_dir}/overlay" ] || ! grep -q '^background:' "${fluxbox_dir}/overlay" 2>/dev/null; then
         printf '\nbackground: none\n' >> "${fluxbox_dir}/overlay"
     fi
+    if [ ! -f "${fluxbox_dir}/init" ] || ! grep -q '^session\.styleOverlay:' "${fluxbox_dir}/init" 2>/dev/null; then
+        printf '\nsession.styleOverlay: %s/overlay\n' "${fluxbox_dir}" >> "${fluxbox_dir}/init"
+    fi
     fluxbox >/tmp/fluxbox.log 2>&1 &
 fi
 
