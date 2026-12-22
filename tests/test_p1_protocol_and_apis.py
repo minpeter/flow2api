@@ -625,16 +625,18 @@ class P1HandlerAndRoutesTests(unittest.IsolatedAsyncioTestCase):
                         project_name="Demo Project",
                     )
                 )
+                from src.services.token_manager import TokenManager
+
                 fake_handler = MagicMock()
                 fake_handler.db = db
-                fake_handler.token_manager = MagicMock(db=db)
+                fake_handler.token_manager = TokenManager(db, MagicMock())
                 old_handler = routes.generation_handler
                 routes.set_generation_handler(fake_handler)
                 try:
                     # 1. GET /v1/flow/projects
-                    projs = await routes.flow_list_projects(token_id=None, api_key="k")
+                    projs = await routes.list_flow_projects(token_id=None, api_key="k")
                     self.assertEqual(projs["count"], 1)
-                    self.assertEqual(projs["data"][0]["projectId"], "proj-abc")
+                    self.assertEqual(projs["projects"][0]["project_id"], "proj-abc")
 
                     # 2. POST /v1/videos -> GET /v1/videos -> GET /v1/videos/{id} -> DELETE
                     class FakeVideoReq:

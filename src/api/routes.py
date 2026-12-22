@@ -1420,7 +1420,7 @@ async def _normalize_openai_request(
             thinking_level=extras.get("thinking_level"),
             segment_edits=extras.get("segment_edits"),
             aspect_ratio_override=extras.get("aspect_ratio"),
-            count=extras["image_count"] if extras.get("image_count") is not None else count,
+            count=count,
             image_count=extras.get("image_count"),
             separate_image_choices=extras["separate_image_choices"],
             seed=seed,
@@ -1443,7 +1443,6 @@ async def _normalize_openai_request(
         normalized.requested_model = request.model
         if extras.get("image_count") is not None:
             normalized.image_count = extras["image_count"]
-            normalized.count = extras["image_count"]
             normalized.separate_image_choices = extras["separate_image_choices"]
         if not normalized.project_id:
             normalized.project_id = project_id
@@ -1515,7 +1514,7 @@ async def _normalize_gemini_request(
         thinking_level=extras.get("thinking_level"),
         segment_edits=extras.get("segment_edits"),
         aspect_ratio_override=extras.get("aspect_ratio"),
-        count=extras["image_count"] if extras.get("image_count") is not None else count,
+        count=count,
         image_count=extras.get("image_count"),
         separate_image_choices=extras["separate_image_choices"],
         seed=seed,
@@ -3089,7 +3088,7 @@ async def _execute_openai_images_request(
             "base_url_override": request_base_url,
             "thinking_level": thinking_level,
             "aspect_ratio_override": aspect_ratio_override,
-            "count": batch_size,
+            "image_count": batch_size,
             "seed": batch_seed,
         }
         if segment_edits is not None:
@@ -3669,10 +3668,8 @@ class FlowMediaDeleteRequest(BaseModel):
 
 
 class FlowProjectCreateRequest(BaseModel):
-    name: Optional[str] = None
-    title: Optional[str] = None
+    name: str
     token_id: Optional[int] = None
-    tokenId: Optional[int] = None
     reuse_if_exists: bool = True
 
 
@@ -5117,78 +5114,10 @@ async def list_flow_projects(
     token_id: Optional[int] = Query(None),
     api_key: str = Depends(verify_api_key_flexible),
 ):
-    """List known active Flow projects across active tokens."""
+    """List Flow projects available for generation."""
     handler = _ensure_generation_handler()
-    db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
-    projects: List[Dict[str, Any]] = []
-    items: List[Dict[str, Any]] = []
-
-    if inspect.iscoroutinefunction(
-        getattr(handler.token_manager, "list_token_projects", None)
-    ):
-        maybe_projects = await handler.token_manager.list_token_projects(token_id=token_id)
-        if isinstance(maybe_projects, list):
-            projects = maybe_projects
-            for entry in projects:
-                items.append(
-                    {
-                        "projectId": entry.get("project_id"),
-                        "projectName": entry.get("project_name"),
-                        "tokenId": entry.get("token_id"),
-                        "toolName": entry.get("tool_name", "PINHOLE"),
-                        "isActive": True,
-                        "isCurrent": bool(entry.get("is_current", False)),
-                        "createdAt": entry.get("created_at"),
-                    }
-                )
-            return {
-                "object": "list",
-                "data": items,
-                "projects": projects,
-                "count": len(projects),
-            }
-
-    if db is None:
-        raise HTTPException(status_code=503, detail="Database unavailable")
-
-    if token_id is not None:
-        token_ids = [int(token_id)]
-    else:
-        tokens = await db.get_active_tokens() if hasattr(db, "get_active_tokens") else []
-        token_ids = [int(t.id) for t in tokens if getattr(t, "id", None) is not None]
-
-    for tid in token_ids:
-        db_projects = await db.get_projects_by_token(tid)
-        for proj in db_projects:
-            if not getattr(proj, "is_active", True):
-                continue
-            created_at = (
-                proj.created_at.isoformat()
-                if getattr(proj, "created_at", None) is not None
-                else None
-            )
-            items.append(
-                {
-                    "projectId": proj.project_id,
-                    "projectName": proj.project_name,
-                    "tokenId": proj.token_id,
-                    "toolName": getattr(proj, "tool_name", "PINHOLE"),
-                    "isActive": bool(getattr(proj, "is_active", True)),
-                    "createdAt": created_at,
-                }
-            )
-            projects.append(
-                {
-                    "project_id": proj.project_id,
-                    "project_name": proj.project_name,
-                    "token_id": proj.token_id,
-                    "is_current": False,
-                }
-            )
-    return {"object": "list", "data": items, "projects": projects, "count": len(items)}
-
-
-flow_list_projects = list_flow_projects
+    projects = await handler.token_manager.list_token_projects(token_id=token_id)
+    return {"count": len(projects), "projects": projects}
 
 
 @router.post("/v1/flow/projects")
@@ -5197,84 +5126,42 @@ async def create_flow_project(
     api_key: str = Depends(verify_api_key_flexible),
 ):
     """Create a named Flow project (or reuse an existing one with the same name)."""
+    name = str(request.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Project name cannot be empty")
     handler = _ensure_generation_handler()
-    if request.name is not None:
-        name = str(request.name or "").strip()
-        if not name:
-            raise HTTPException(status_code=400, detail="Project name cannot be empty")
-        token_id = request.token_id if request.token_id is not None else request.tokenId
-        if token_id is None:
-            existing = None
-            if request.reuse_if_exists:
-                try:
-                    existing = await handler.token_manager.find_generation_project(None, name)
-                except ValueError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from exc
-            token = await handler.load_balancer.select_token(
-                for_image_generation=True,
-                required_token_id=existing.token_id if existing else None,
-            )
-            if not token:
-                raise HTTPException(status_code=503, detail="No active Flow tokens available")
-            token_id = token.id
-        else:
-            token = await handler.token_manager.get_token(token_id)
-            if token is None:
-                raise HTTPException(status_code=404, detail="Flow account not found")
-            if not token.is_active:
-                raise HTTPException(status_code=409, detail="Flow account is inactive")
-        project_id, project_name, created = await handler.token_manager.resolve_or_create_project(
-            token_id,
-            project_name=name,
-            reuse_if_exists=request.reuse_if_exists,
-        )
-        return {
-            "project_id": project_id,
-            "project_name": project_name,
-            "token_id": token_id,
-            "created": created,
-            "projectId": project_id,
-            "title": project_name,
-            "tokenId": token_id,
-            "frontendRpc": "jHPbke",
-        }
-
-    title = str(request.title or "").strip() or f"Flow2API Project {int(time.time())}"
-    explicit_tid = request.tokenId if request.tokenId is not None else request.token_id
-    handler, token, _ = await _select_flow_control_context(token_id=explicit_tid)
-    try:
-        if hasattr(handler, "_refresh_token_credentials_snapshot"):
-            await handler._refresh_token_credentials_snapshot(token)
-        created_project_id = await handler.flow_client.create_project(
-            getattr(token, "st", "") or "",
-            title,
-            google_cookies=getattr(token, "google_cookies", None),
-            token_id=token.id,
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        _raise_flow_image_tool_error(exc)
-    finally:
-        if token is not None and hasattr(handler.token_manager, "persist_rotated_cookies"):
+    token_id = request.token_id
+    if token_id is None:
+        existing = None
+        if request.reuse_if_exists:
             try:
-                await handler.token_manager.persist_rotated_cookies(token)
-            except Exception:
-                pass
-
+                existing = await handler.token_manager.find_generation_project(None, name)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        token = await handler.load_balancer.select_token(
+            for_image_generation=True,
+            required_token_id=existing.token_id if existing else None,
+        )
+        if not token:
+            raise HTTPException(status_code=503, detail="No active Flow tokens available")
+        token_id = token.id
+    else:
+        token = await handler.token_manager.get_token(token_id)
+        if token is None:
+            raise HTTPException(status_code=404, detail="Flow account not found")
+        if not token.is_active:
+            raise HTTPException(status_code=409, detail="Flow account is inactive")
+    project_id, project_name, created = await handler.token_manager.resolve_or_create_project(
+        token_id,
+        project_name=name,
+        reuse_if_exists=request.reuse_if_exists,
+    )
     return {
-        "projectId": created_project_id,
-        "title": title,
-        "tokenId": token.id,
-        "frontendRpc": "jHPbke",
-        "project_id": created_project_id,
-        "project_name": title,
-        "token_id": token.id,
-        "created": True,
+        "project_id": project_id,
+        "project_name": project_name,
+        "token_id": token_id,
+        "created": created,
     }
-
-
-flow_create_project = create_flow_project
 
 
 @router.delete("/v1/flow/projects/{project_id}")

@@ -12,8 +12,8 @@ import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
-from urllib.parse import quote, urljoin, urlparse
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlparse
 
 from curl_cffi import CurlInfo, CurlOpt
 from curl_cffi.requests import AsyncSession
@@ -952,26 +952,12 @@ class CurrentFlowClientMixin:
         trim_start_ms: Optional[int] = None,
         trim_end_ms: Optional[int] = None,
         timeout: Optional[int] = None,
-    ) -> Union[Dict[str, Any], str]:
+    ) -> Dict[str, Any]:
         """Upload a video into a Flow project; return {mediaId, durationSeconds, ...}.
 
         Uses flow.google.com's resumable upload (start, then "upload, finalize")
         with the account's Google cookies, then waits until Flow has processed it.
-        When explicit trim bounds are passed, delegates to the Scotty trim upload path.
         """
-        if trim_start_ms is not None or trim_end_ms is not None:
-            return await self.upload_video_scotty(
-                at,
-                video_bytes,
-                project_id=str(project_id or "").strip(),
-                filename=filename or file_name or "input.mp4",
-                mime_type=mime_type or "video/mp4",
-                trim_start_ms=trim_start_ms,
-                trim_end_ms=trim_end_ms,
-                token_id=token_id,
-                google_cookies=google_cookies,
-                timeout=int(timeout or 180),
-            )
         normalized_project_id = str(project_id or "").strip()
         if not normalized_project_id:
             raise ValueError("Flow video upload requires project_id")
@@ -984,15 +970,20 @@ class CurrentFlowClientMixin:
         cookie_jar = FlowCookieJar(self.get_updated_flow_cookies(cookie_storage))
         start_url = FLOW_VIDEO_UPLOAD_URL.format(project_id=normalized_project_id)
         name = file_name or filename or f"flow2api_{uuid.uuid4().hex[:12]}.mp4"
+        encoded_slug = quote(str(name), safe=".-_")
         req_timeout = max(self._get_control_plane_timeout(), int(timeout or 300))
 
         start_extra_headers: Dict[str, str] = {
             "X-Goog-Upload-Protocol": "resumable",
             "X-Goog-Upload-Header-Content-Length": str(len(video_bytes)),
-            "slug": name,
+            "slug": encoded_slug,
         }
         if mime_type:
             start_extra_headers["X-Goog-Upload-Header-Content-Type"] = mime_type
+        if trim_start_ms is not None:
+            start_extra_headers["x-trim-start"] = str(int(trim_start_ms))
+        if trim_end_ms is not None:
+            start_extra_headers["x-trim-end"] = str(int(trim_end_ms))
 
         start_headers: Dict[str, str] = {}
         await self._make_text_request(
@@ -1015,7 +1006,7 @@ class CurrentFlowClientMixin:
             url=upload_url,
             headers=self._flow_video_upload_headers(
                 "upload, finalize",
-                {"X-Goog-Upload-Offset": "0", "slug": name},
+                {"X-Goog-Upload-Offset": "0", "slug": encoded_slug},
             ),
             raw_body=video_bytes,
             timeout=req_timeout,
@@ -1056,8 +1047,7 @@ class CurrentFlowClientMixin:
         thinking_level: Optional[Any] = None,
         segment_edits: Optional[List[Any]] = None,
         image_resolution: Optional[Any] = None,
-        count: int = 1,
-        image_count: Optional[int] = None,
+        image_count: int = 1,
         seed: Optional[int] = None,
         character_ids: Optional[List[str]] = None,
         character_entity_id: Optional[str] = None,
@@ -1122,7 +1112,6 @@ class CurrentFlowClientMixin:
                 if progress_callback:
                     await progress_callback("submitting_image", 48)
                 session_id = str(uuid.uuid4()).upper()
-                effective_count = image_count if image_count is not None else count
                 image_arg = self._build_frontend_image_generation_argument(
                     project_id=project_id,
                     prompt=prompt,
@@ -1134,7 +1123,7 @@ class CurrentFlowClientMixin:
                     thinking_level=thinking_level,
                     segment_edits=segment_edits,
                     image_resolution=image_resolution,
-                    count=effective_count,
+                    image_count=image_count,
                     seed=seed,
                     character_ids=character_ids,
                     character_entity_id=character_entity_id,
@@ -2222,21 +2211,6 @@ class CurrentFlowClientMixin:
             f"(content-type={content_type or 'unknown'})"
         )
 
-    @staticmethod
-    def _is_trusted_scotty_upload_url(url: str) -> bool:
-        parsed = urlparse(str(url or "").strip())
-        if parsed.scheme != "https":
-            return False
-        host = (parsed.hostname or "").strip().lower()
-        if not host:
-            return False
-        return (
-            host == "google.com"
-            or host.endswith(".google.com")
-            or host == "googleapis.com"
-            or host.endswith(".googleapis.com")
-        )
-
     async def _download_flow_media_bytes(
         self,
         url: str,
@@ -2481,205 +2455,6 @@ class CurrentFlowClientMixin:
                 else:
                     await self._notify_browser_captcha_request_finished(browser_id)
         raise last_error or RuntimeError("Flow frontend audio generation failed")
-
-    async def upload_video_scotty(
-        self,
-        at: str,
-        video_bytes: bytes,
-        *,
-        project_id: str,
-        filename: str = "input.mp4",
-        mime_type: str = "video/mp4",
-        trim_start_ms: Optional[int] = None,
-        trim_end_ms: Optional[int] = None,
-        token_id: Optional[int] = None,
-        google_cookies: Optional[str] = None,
-        timeout: int = 180,
-    ) -> str:
-        """Upload a source video clip via Flow's 2-step Scotty resumable upload protocol."""
-        normalized_project_id = str(project_id or "").strip()
-        if not normalized_project_id:
-            raise ValueError("Flow frontend video upload requires project_id")
-        if not video_bytes:
-            raise ValueError("Flow frontend video upload requires non-empty video_bytes")
-
-        cookie_storage = await self._resolve_flow_frontend_cookie_storage(
-            google_cookies=google_cookies,
-            token_id=token_id,
-        )
-        page_url = self._build_flow_frontend_project_page_url(normalized_project_id)
-        bootstrap_cookie_header = serialize_cookie_header_for_url(
-            cookie_storage, page_url
-        )
-        if not bootstrap_cookie_header:
-            raise RuntimeError(
-                "Flow frontend video upload requires Google session cookies"
-            )
-
-        cookie_jar = FlowCookieJar(_safe_updated_flow_cookies(self, cookie_storage))
-        bootstrap_text = await self._load_flow_frontend_bootstrap(
-            page_url,
-            bootstrap_cookie_header,
-            timeout=max(30, min(int(timeout or 180), 60)),
-            cookie_jar=cookie_jar,
-            token_id=token_id,
-        )
-        self._remember_flow_cookies(cookie_storage, cookie_jar)
-        at_token = self._extract_stream_chat_at_token(bootstrap_text) or ""
-        if not at_token:
-            raise RuntimeError(
-                "Flow frontend bootstrap XSRF token is unavailable for video upload"
-            )
-
-        proxy_url = await self._resolve_current_proxy_url(token_id=token_id)
-        fingerprint = (
-            self.get_request_fingerprint()
-            if hasattr(self, "get_request_fingerprint")
-            else None
-        ) or {}
-        if isinstance(cookie_jar, FlowCookieJar):
-            cookie_jar.add_runtime_cookies(fingerprint.get("session_cookies"), page_url)
-
-        resolved_mime = str(mime_type or "video/mp4").strip() or "video/mp4"
-        resolved_filename = str(filename or "input.mp4").strip() or "input.mp4"
-        start_url = (
-            "https://flow.google.com/upload/v1/flow/upload/video/"
-            f"{quote(normalized_project_id, safe='')}"
-        )
-        start_headers: Dict[str, str] = {
-            "X-Goog-Upload-Protocol": "resumable",
-            "X-Goog-Upload-Command": "start",
-            "X-Goog-Upload-Header-Content-Length": str(len(video_bytes)),
-            "X-Goog-Upload-Header-Content-Type": resolved_mime,
-            "X-Framework-Xsrf-Token": at_token,
-            "Slug": quote(resolved_filename, safe=""),
-            "Origin": "https://flow.google.com",
-            "Referer": page_url,
-            "User-Agent": self._get_effective_request_user_agent(),
-        }
-        if trim_start_ms is not None:
-            start_headers["x-trim-start"] = str(int(trim_start_ms))
-        if trim_end_ms is not None:
-            start_headers["x-trim-end"] = str(int(trim_end_ms))
-
-        impersonate = (
-            self._resolve_runtime_impersonate()
-            if hasattr(self, "_resolve_runtime_impersonate")
-            else "chrome"
-        )
-        session_kwargs: Dict[str, Any] = {
-            "trust_env": False,
-            "cookies": cookie_jar,
-            "curl_infos": [CurlInfo.COOKIELIST],
-        }
-        try:
-            async with AsyncSession(**session_kwargs) as session:
-                extra_start = (
-                    cookie_jar.extra_cookie_header(start_url)
-                    if isinstance(cookie_jar, FlowCookieJar)
-                    else ""
-                )
-                if extra_start:
-                    session.curl_options[CurlOpt.COOKIE] = extra_start
-                start_response = await session.post(
-                    start_url,
-                    headers=start_headers,
-                    proxy=proxy_url,
-                    timeout=max(30, int(timeout or 180)),
-                    impersonate=impersonate,
-                    allow_redirects=not bool(extra_start),
-                )
-                if hasattr(start_response, "infos") and CurlInfo.COOKIELIST in (
-                    start_response.infos or {}
-                ):
-                    self._update_flow_cookie_jar(cookie_jar, start_response)
-                if start_response.status_code in (401, 403):
-                    raise RuntimeError(
-                        f"Flow Scotty video upload start auth failed: "
-                        f"HTTP {start_response.status_code} (PERMISSION_DENIED)"
-                    )
-                if 300 <= start_response.status_code < 400:
-                    location = str(
-                        (start_response.headers or {}).get("location") or ""
-                    ).strip()
-                    if "accounts.google.com" in location.lower():
-                        raise RuntimeError(
-                            "Flow Scotty video upload start redirected to Google sign-in "
-                            "(HTTP 401 UNAUTHENTICATED)"
-                        )
-                    raise RuntimeError(
-                        f"Flow Scotty video upload start unexpected redirect: "
-                        f"HTTP {start_response.status_code}"
-                    )
-                if start_response.status_code >= 400:
-                    raise RuntimeError(
-                        f"Flow Scotty video upload start failed: HTTP {start_response.status_code}"
-                    )
-
-                raw_upload_url = ""
-                for header_key, header_val in (start_response.headers or {}).items():
-                    if str(header_key).lower() == "x-goog-upload-url":
-                        raw_upload_url = str(header_val or "").strip()
-                        break
-                if not raw_upload_url:
-                    raise RuntimeError(
-                        "Flow Scotty video upload start response missing X-Goog-Upload-URL"
-                    )
-                upload_url = urljoin(start_url, raw_upload_url)
-                if not self._is_trusted_scotty_upload_url(upload_url):
-                    raise RuntimeError(
-                        "Flow Scotty video upload returned untrusted upload URL"
-                    )
-
-                upload_headers: Dict[str, str] = {
-                    "X-Goog-Upload-Command": "upload, finalize",
-                    "X-Goog-Upload-Offset": "0",
-                    "Content-Type": resolved_mime,
-                    "X-Framework-Xsrf-Token": at_token,
-                    "Origin": "https://flow.google.com",
-                    "Referer": page_url,
-                    "User-Agent": self._get_effective_request_user_agent(),
-                }
-                extra_upload = (
-                    cookie_jar.extra_cookie_header(upload_url)
-                    if isinstance(cookie_jar, FlowCookieJar)
-                    else ""
-                )
-                session.curl_options[CurlOpt.COOKIE] = extra_upload
-                upload_response = await session.post(
-                    upload_url,
-                    headers=upload_headers,
-                    data=video_bytes,
-                    proxy=proxy_url,
-                    timeout=max(60, int(timeout or 180)),
-                    impersonate=impersonate,
-                    allow_redirects=not bool(extra_upload),
-                )
-                if hasattr(upload_response, "infos") and CurlInfo.COOKIELIST in (
-                    upload_response.infos or {}
-                ):
-                    self._update_flow_cookie_jar(cookie_jar, upload_response)
-                if upload_response.status_code in (401, 403):
-                    raise RuntimeError(
-                        f"Flow Scotty video upload finalize auth failed: "
-                        f"HTTP {upload_response.status_code} (PERMISSION_DENIED)"
-                    )
-                if upload_response.status_code >= 300:
-                    raise RuntimeError(
-                        f"Flow Scotty video upload finalize failed: HTTP {upload_response.status_code}"
-                    )
-
-                try:
-                    response_payload: Any = upload_response.json()
-                except Exception:
-                    response_payload = getattr(upload_response, "text", "")
-        finally:
-            self._remember_flow_cookies(cookie_storage, cookie_jar)
-
-        media_id = self._parse_scotty_video_upload_response(response_payload)
-        if not media_id:
-            raise RuntimeError("Flow Scotty video upload response missing mediaId")
-        return media_id
 
     async def generate_video_extend(
         self,

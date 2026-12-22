@@ -4007,7 +4007,6 @@ class GenerationHandler:
                             thinking_level=thinking_level,
                             segment_edits=segment_edits,
                             aspect_ratio_override=aspect_ratio_override,
-                            count=count,
                             image_count=image_count,
                             seed=seed,
                             character_ids=character_ids,
@@ -5775,7 +5774,6 @@ class GenerationHandler:
         thinking_level: Optional[str] = None,
         segment_edits: Optional[List[Any]] = None,
         aspect_ratio_override: Optional[str] = None,
-        count: int = 1,
         seed: Optional[int] = None,
         character_ids: Optional[List[str]] = None,
         image_count: Optional[int] = None,
@@ -5788,9 +5786,8 @@ class GenerationHandler:
         effective_aspect_ratio = (
             str(aspect_ratio_override or "").strip() or model_config["aspect_ratio"]
         )
-        raw_count = image_count if image_count is not None else count
         try:
-            batch_count = max(1, min(4, int(raw_count or 1)))
+            batch_count = max(1, min(4, int(image_count or 1)))
         except (TypeError, ValueError):
             batch_count = 1
 
@@ -8109,19 +8106,6 @@ class GenerationHandler:
                     "message": {"role": "assistant", "content": formatted_content},
                     "finish_reason": "stop",
                 }
-            ]
-        elif media_type == "image" and urls and len(urls) > 1:
-            extra_urls = [str(u) for u in urls if u]
-            choices = [
-                {
-                    "index": idx,
-                    "message": {
-                        "role": "assistant",
-                        "content": f"![Generated Image]({u})",
-                    },
-                    "finish_reason": "stop",
-                }
-                for idx, u in enumerate(extra_urls)
             ]
         elif media_type == "video" and urls and len(urls) > 1:
             extra_urls = [str(u) for u in urls if u]

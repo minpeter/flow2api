@@ -404,79 +404,6 @@ class FlowFrontendMixin:
 
         return _scan_any_audio_url(payload)
 
-    @classmethod
-    def _normalize_scotty_media_id(cls, raw_value: Any) -> str:
-        cleaned = str(raw_value or "").strip()
-        if not cleaned:
-            return ""
-        if "/" in cleaned:
-            tail = cleaned.rstrip("/").rsplit("/", 1)[-1]
-            tail_uuids = re.findall(
-                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-                tail,
-                re.IGNORECASE,
-            )
-            if tail_uuids:
-                return tail_uuids[-1]
-            if tail and not tail.startswith("?"):
-                return tail.split("?", 1)[0]
-        uuids = re.findall(
-            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-            cleaned,
-            re.IGNORECASE,
-        )
-        if uuids:
-            return uuids[-1]
-        return cleaned
-
-    @classmethod
-    def _parse_scotty_video_upload_response(cls, payload: Any) -> str:
-        """Parse Flow Scotty resumable video upload response (matching Flow's F7b parser)."""
-        data = payload
-        if isinstance(data, str):
-            stripped = data.strip()
-            if not stripped:
-                return ""
-            try:
-                data = json.loads(stripped)
-            except (TypeError, ValueError):
-                return cls._normalize_scotty_media_id(stripped)
-        if isinstance(data, dict):
-            candidates: List[Any] = [
-                data.get("mediaId"),
-                data.get("media_id"),
-            ]
-            media_obj = data.get("media")
-            if isinstance(media_obj, dict):
-                candidates.extend(
-                    [
-                        media_obj.get("name"),
-                        media_obj.get("mediaId"),
-                        media_obj.get("media_id"),
-                    ]
-                )
-            elif isinstance(media_obj, str):
-                candidates.append(media_obj)
-            candidates.extend(
-                [
-                    data.get("mediaGenerationId"),
-                    data.get("name"),
-                    data.get("workflowId"),
-                    data.get("workflow_id"),
-                ]
-            )
-            for candidate in candidates:
-                resolved = cls._normalize_scotty_media_id(candidate)
-                if resolved:
-                    return resolved
-            for nested_key in ("result", "data", "response"):
-                nested = data.get(nested_key)
-                if isinstance(nested, (dict, list)):
-                    resolved = cls._parse_scotty_video_upload_response(nested)
-                    if resolved:
-                        return resolved
-        return cls._find_uuid_value(data)
-
     @staticmethod
     def _map_frontend_image_aspect_ratio(aspect_ratio: str) -> int:
         mapping = {
@@ -691,8 +618,7 @@ class FlowFrontendMixin:
         thinking_level: Optional[Any] = None,
         segment_edits: Optional[List[Any]] = None,
         image_resolution: Optional[Any] = None,
-        count: int = 1,
-        image_count: Optional[int] = None,
+        image_count: int = 1,
         seed: Optional[int] = None,
         character_ids: Optional[List[str]] = None,
         character_entity_id: Optional[str] = None,
@@ -717,8 +643,7 @@ class FlowFrontendMixin:
             formatted_refs.append([media_id, None, None, None, input_type])
             ref_media_ids.append(media_id)
 
-        raw_count = image_count if image_count is not None else count
-        batch_count = self._normalize_image_count(raw_count)
+        batch_count = self._normalize_image_count(image_count)
         client_context = self._frontend_project_context(project_id, recaptcha_token)
         aspect_enum = self._map_frontend_image_aspect_ratio(aspect_ratio)
         thinking_enum = self._normalize_thinking_level(thinking_level)

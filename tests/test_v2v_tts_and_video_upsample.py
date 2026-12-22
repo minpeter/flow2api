@@ -704,25 +704,6 @@ class ScottyUploadAndV2VEditTests(unittest.IsolatedAsyncioTestCase):
         gh._VIDEO_MEDIA_ORIGINS.clear()
         self.tmpdir.cleanup()
 
-    def test_parse_scotty_video_upload_response_variants(self):
-        frontend = DummyFrontendClient()
-        u1 = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-        u2 = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
-        u3 = "cccccccc-cccc-cccc-cccc-cccccccccccc"
-        u4 = "dddddddd-dddd-dddd-dddd-dddddddddddd"
-        proj_uuid = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
-
-        self.assertEqual(frontend._parse_scotty_video_upload_response({"mediaId": u1}), u1)
-        self.assertEqual(frontend._parse_scotty_video_upload_response({"media_id": f"media/{u2}"}), u2)
-        self.assertEqual(
-            frontend._parse_scotty_video_upload_response({"media": {"name": f"projects/{proj_uuid}/media/{u3}"}}),
-            u3,
-        )
-        self.assertEqual(
-            frontend._parse_scotty_video_upload_response(json.dumps({"workflowId": u4})),
-            u4,
-        )
-
     def test_omni_edit_model_resolution_and_catalog(self):
         def _req(**image_config):
             return types.SimpleNamespace(
@@ -771,77 +752,64 @@ class ScottyUploadAndV2VEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(MODEL_CONFIG["omni-1.2-flash-edit"].get("listed", False))
         self.assertIn("omni-1.2-flash-edit", get_base_model_aliases())
 
-    async def test_scotty_two_step_upload_video_handshake(self):
+    async def test_resumable_upload_video_with_trim_headers(self):
         client = FlowClient(None)
         proj_id = "77777777-7777-7777-7777-777777777777"
         uploaded_uuid = "88888888-8888-8888-8888-888888888888"
-        client._load_flow_frontend_bootstrap = AsyncMock(
-            return_value='window.WIZ_global_data = {"SNlM0e":"xsrf-token-123"};'
-        )
-        client._resolve_current_proxy_url = AsyncMock(return_value="http://127.0.0.1:8888")
+        upload_url = "https://flow.google.com/upload/session/abc123"
+        recorded_calls = []
 
-        start_resp = types.SimpleNamespace(
-            status_code=200,
-            headers={"X-Goog-Upload-URL": "https://flow.google.com/upload/session/abc123"},
-            infos={},
-        )
-        finalize_resp = types.SimpleNamespace(
-            status_code=200,
-            headers={},
-            infos={},
-            json=lambda: {"media": {"name": f"projects/{proj_id}/media/{uploaded_uuid}"}},
-            text="",
-        )
-
-        mock_session = MagicMock()
-        mock_session.curl_options = {}
-        mock_session.post = AsyncMock(side_effect=[start_resp, finalize_resp])
-        mock_cm = MagicMock()
-        mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_cm.__aexit__ = AsyncMock(return_value=None)
-
-        with patch("src.services.flow_current.AsyncSession", return_value=mock_cm):
-            media_id = await client.upload_video(
-                "at",
-                b"fake-mp4-bytes",
-                project_id=proj_id,
-                filename="my clip.mp4",
-                mime_type="video/mp4",
-                trim_start_ms=1000,
-                trim_end_ms=5500,
-                google_cookies="SID=secret-cookie",
+        async def fake_make_text_request(**kwargs):
+            recorded_calls.append(kwargs)
+            if kwargs["headers"]["X-Goog-Upload-Command"] == "start":
+                kwargs["response_headers_out"]["x-goog-upload-url"] = upload_url
+                return ""
+            return json.dumps(
+                {
+                    "mediaId": uploaded_uuid,
+                    "media": {"video": {"dimensions": {"width": 720, "height": 1280, "length": "4.5s"}}},
+                }
             )
 
-        self.assertEqual(media_id, uploaded_uuid)
-        self.assertEqual(mock_session.post.await_count, 2)
+        client._make_text_request = AsyncMock(side_effect=fake_make_text_request)
+        client._wait_for_uploaded_video = AsyncMock(return_value=4.5)
 
-        first_call = mock_session.post.await_args_list[0]
+        uploaded = await client.upload_video(
+            "at",
+            b"fake-mp4-bytes",
+            project_id=proj_id,
+            filename="my clip.mp4",
+            mime_type="video/mp4",
+            trim_start_ms=1000,
+            trim_end_ms=5500,
+            google_cookies="SID=secret-cookie",
+        )
+
+        self.assertEqual(uploaded["mediaId"], uploaded_uuid)
+        self.assertEqual(uploaded["durationSeconds"], 4.5)
+        self.assertEqual(len(recorded_calls), 2)
+
+        first_call = recorded_calls[0]
         self.assertEqual(
-            first_call.args[0],
+            first_call["url"],
             f"https://flow.google.com/upload/v1/flow/upload/video/{proj_id}",
         )
-        h1 = first_call.kwargs["headers"]
+        h1 = first_call["headers"]
         self.assertEqual(h1["X-Goog-Upload-Protocol"], "resumable")
         self.assertEqual(h1["X-Goog-Upload-Command"], "start")
         self.assertEqual(h1["X-Goog-Upload-Header-Content-Length"], str(len(b"fake-mp4-bytes")))
         self.assertEqual(h1["X-Goog-Upload-Header-Content-Type"], "video/mp4")
-        self.assertEqual(h1["X-Framework-Xsrf-Token"], "xsrf-token-123")
-        self.assertEqual(h1["Slug"], "my%20clip.mp4")
+        self.assertEqual(h1["slug"], "my%20clip.mp4")
         self.assertEqual(h1["x-trim-start"], "1000")
         self.assertEqual(h1["x-trim-end"], "5500")
-        self.assertEqual(first_call.kwargs["proxy"], "http://127.0.0.1:8888")
 
-        second_call = mock_session.post.await_args_list[1]
-        self.assertEqual(
-            second_call.args[0],
-            "https://flow.google.com/upload/session/abc123",
-        )
-        h2 = second_call.kwargs["headers"]
+        second_call = recorded_calls[1]
+        self.assertEqual(second_call["url"], upload_url)
+        h2 = second_call["headers"]
         self.assertEqual(h2["X-Goog-Upload-Command"], "upload, finalize")
         self.assertEqual(h2["X-Goog-Upload-Offset"], "0")
-        self.assertEqual(h2["Content-Type"], "video/mp4")
-        self.assertEqual(h2["X-Framework-Xsrf-Token"], "xsrf-token-123")
-        self.assertEqual(second_call.kwargs["data"], b"fake-mp4-bytes")
+        self.assertEqual(h2["slug"], "my%20clip.mp4")
+        self.assertEqual(second_call["raw_body"], b"fake-mp4-bytes")
 
     async def test_handler_video_type_edit_path_with_optional_refs(self):
         await self.db.init_db()
@@ -1177,18 +1145,25 @@ class ScottyUploadAndV2VEditTests(unittest.IsolatedAsyncioTestCase):
             fake_proc.kill.assert_called_once()
             fake_proc.wait.assert_awaited_once()
 
-        # 7. Scotty upload URL host check
-        self.assertTrue(
-            dummy_client._is_trusted_scotty_upload_url(
-                "https://flow.google.com/upload/v1/flow/upload/video/p1?upload_id=123"
-            )
-        )
-        self.assertFalse(
-            dummy_client._is_trusted_scotty_upload_url("https://evil.example.com/upload")
-        )
-        self.assertFalse(
-            dummy_client._is_trusted_scotty_upload_url("http://flow.google.com/upload")
-        )
+        # 7. Resumable upload rejects untrusted / non-https upload URLs
+        for bad_upload_url in (
+            "https://evil.example.com/upload",
+            "http://flow.google.com/upload/session/1",
+        ):
+            bad_client = FlowClient(None)
+
+            async def _fake_bad_start(**kwargs):
+                kwargs["response_headers_out"]["x-goog-upload-url"] = bad_upload_url
+                return ""
+
+            bad_client._make_text_request = AsyncMock(side_effect=_fake_bad_start)
+            with self.assertRaises(RuntimeError):
+                await bad_client.upload_video(
+                    "at",
+                    b"clip",
+                    project_id="proj-1",
+                    google_cookies="SID=ok",
+                )
 
         # 8. Live p0UkFb & jwpduf suffixed upsampled media ID (<uuid>_720p_upsampled) & completion detection
         upsampled_id = f"{src_uuid}_720p_upsampled"

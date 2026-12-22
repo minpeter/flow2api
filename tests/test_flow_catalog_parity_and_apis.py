@@ -310,6 +310,10 @@ class TestOpenAIImageEditsAndFlowControlRoutes(unittest.TestCase):
         token_manager.get_token = AsyncMock(return_value=token)
         token_manager.ensure_valid_token = AsyncMock(return_value=token)
         token_manager.ensure_project_exists = AsyncMock(return_value="proj-7")
+        token_manager.find_generation_project = AsyncMock(return_value=None)
+        token_manager.resolve_or_create_project = AsyncMock(
+            return_value=("proj-new-99", "My Studio", True)
+        )
         token_manager.persist_rotated_cookies = AsyncMock(return_value=None)
 
         load_balancer = MagicMock()
@@ -441,10 +445,11 @@ class TestOpenAIImageEditsAndFlowControlRoutes(unittest.TestCase):
         self.assertEqual(r_batch.json()["deleted"], ["media-1", "media-2"])
 
         # POST /v1/flow/projects
-        r_proj = self.client.post("/v1/flow/projects", json={"title": "My Studio"})
+        r_proj = self.client.post("/v1/flow/projects", json={"name": "My Studio"})
         self.assertEqual(r_proj.status_code, 200, r_proj.text)
-        self.assertEqual(r_proj.json()["projectId"], "proj-new-99")
-        self.assertEqual(r_proj.json()["frontendRpc"], "jHPbke")
+        self.assertEqual(r_proj.json()["project_id"], "proj-new-99")
+        self.assertEqual(r_proj.json()["project_name"], "My Studio")
+        self.assertTrue(r_proj.json()["created"])
 
         # DELETE /v1/flow/projects/{project_id}
         r_del_proj = self.client.delete("/v1/flow/projects/proj-new-99")

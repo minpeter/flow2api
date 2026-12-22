@@ -100,7 +100,7 @@ class TestP0AuditFixes(unittest.IsolatedAsyncioTestCase):
             model_name="NARWHAL",
             recaptcha_token="rc-tok",
             session_id="sess-1",
-            count=3,
+            image_count=3,
             seed=42,
         )
         requests_list = arg[1]
@@ -117,7 +117,7 @@ class TestP0AuditFixes(unittest.IsolatedAsyncioTestCase):
             model_name="NARWHAL",
             recaptcha_token="rc-tok",
             session_id="sess-1",
-            count=9,
+            image_count=9,
             seed=100,
         )
         self.assertEqual(arg_clamped[2], 4)
