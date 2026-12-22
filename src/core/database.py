@@ -2146,9 +2146,17 @@ class Database:
             return [Project(**dict(row)) for row in rows]
 
     async def delete_project(self, project_id: str):
-        """Delete project"""
+        """Delete project and any cached media/origin metadata tied to it."""
         async with self._connect(write=True) as db:
             await db.execute("DELETE FROM projects WHERE project_id = ?", (project_id,))
+            for table in ("uploaded_image_cache", "video_media_origins"):
+                try:
+                    await db.execute(
+                        f"DELETE FROM {table} WHERE project_id = ?",
+                        (project_id,),
+                    )
+                except Exception:
+                    pass
             await db.commit()
 
     # Task operations

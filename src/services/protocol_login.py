@@ -1,5 +1,6 @@
 """Validate exported Google cookies against the current Flow frontend."""
 
+import asyncio
 import hashlib
 import json
 import re
@@ -234,6 +235,28 @@ class ProtocolLogin:
                 return True
         return False
 
+    _ROTATE_MAX_ATTEMPTS = 2
+    _ROTATE_RETRY_DELAY_SECONDS = 1.5
+
+    @staticmethod
+    def _is_transient_rotate_error(exc: Exception) -> bool:
+        text = str(exc or "").lower()
+        return any(
+            marker in text
+            for marker in (
+                "curl: (28)",
+                "timed out",
+                "timeout",
+                "connection reset",
+                "could not connect",
+                "connect tunnel failed",
+                "curl: (7)",
+                "curl: (52)",
+                "curl: (56)",
+                "eof",
+            )
+        )
+
     async def _try_rotate_google_cookies(
         self,
         session: AsyncSession,
@@ -254,17 +277,38 @@ class ProtocolLogin:
         before_values = _extract_google_cookie_values(
             cookie_jar, _ROTATE_MONITORED_COOKIE_NAMES
         )
+        max_attempts = max(1, int(getattr(self, "_ROTATE_MAX_ATTEMPTS", 2) or 1))
+        retry_delay = max(0.0, float(getattr(self, "_ROTATE_RETRY_DELAY_SECONDS", 1.5) or 0.0))
+        response = None
+        for attempt in range(max_attempts):
+            try:
+                response = await post_fn(
+                    ROTATE_COOKIES_URL,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": "https://accounts.google.com",
+                        "Referer": "https://accounts.google.com/",
+                    },
+                    data=ROTATE_COOKIES_BODY,
+                    timeout=15,
+                )
+                break
+            except Exception as exc:
+                if (
+                    attempt + 1 < max_attempts
+                    and self._is_transient_rotate_error(exc)
+                ):
+                    if retry_delay > 0:
+                        await asyncio.sleep(retry_delay)
+                    continue
+                debug_logger.log_ops(
+                    f"[PROTOCOL_LOGIN] RotateCookies 轮换异常，继续校验 Flow 登录态: {exc}"
+                )
+                return result
+
+        if response is None:
+            return result
         try:
-            response = await post_fn(
-                ROTATE_COOKIES_URL,
-                headers={
-                    "Content-Type": "application/json",
-                    "Origin": "https://accounts.google.com",
-                    "Referer": "https://accounts.google.com/",
-                },
-                data=ROTATE_COOKIES_BODY,
-                timeout=15,
-            )
             status = getattr(response, "status_code", None)
             result["status_code"] = status
             if status is not None and status >= 400:

@@ -4588,9 +4588,13 @@ class GenerationHandler:
                         or is_terminal_auth_error
                     )
                 )
+                is_content_policy_error = self._is_content_policy_error(e)
                 if not is_submission_uncertain and is_quota_error:
                     final_status_code = 429
                     final_retry_after = 30
+                elif not is_submission_uncertain and is_content_policy_error:
+                    final_status_code = 400
+                    final_retry_after = None
                 elif not is_submission_uncertain and is_captcha_err:
                     final_status_code = 503
                     final_retry_after = 5
@@ -4642,6 +4646,11 @@ class GenerationHandler:
                     error_msg,
                     status_code=final_status_code,
                     retry_after=final_retry_after,
+                    error_code=(
+                        "content_policy_violation"
+                        if (not is_submission_uncertain and is_content_policy_error)
+                        else None
+                    ),
                 )
             finally:
                 cookie_token = token if token is not None else selected_token_ref
@@ -4745,6 +4754,26 @@ class GenerationHandler:
             debug_logger.log_warning(
                 f"[QUOTA_TELEMETRY] failed to record quota event: {exc}"
             )
+
+    @staticmethod
+    def _is_content_policy_error(error: Any) -> bool:
+        """内容安全/政策拒绝错误：属于客户端输入拒绝(400)，不计入 token 错误也不应报 500。"""
+        text = str(error or "").lower()
+        if not text:
+            return False
+        return any(
+            marker in text
+            for marker in (
+                "public_error_unsafe_generation",
+                "public_error_prominent_people_filter_failed",
+                "public_error_minor_detected",
+                "public_error_child_safety",
+                "public_error_sexual_content",
+                "public_error_violence",
+                "public_error_hate_speech",
+                "content_policy_violation",
+            )
+        )
 
     @staticmethod
     def _is_quota_exhausted_error(error: Exception) -> bool:
@@ -5417,6 +5446,8 @@ class GenerationHandler:
         if isinstance(error, (ImageResultError, TimeoutError, asyncio.TimeoutError, ConnectionError)):
             return False
         if self._is_captcha_queue_timeout_error(error):
+            return False
+        if self._is_content_policy_error(error):
             return False
 
         error_text = str(error or "").strip().lower()
@@ -8168,6 +8199,7 @@ class GenerationHandler:
         retry_after: Optional[int] = None,
         next_recovery_at: Optional[str] = None,
         next_recovery_seconds: Optional[int] = None,
+        error_code: Optional[str] = None,
     ) -> str:
         """创建错误响应"""
         import json
@@ -8177,7 +8209,7 @@ class GenerationHandler:
             "type": "server_error"
             if status_code >= 500
             else "invalid_request_error",
-            "code": "generation_failed",
+            "code": str(error_code or "generation_failed"),
             "status_code": status_code,
         }
         if retry_after is not None and int(retry_after) > 0:

@@ -43,6 +43,11 @@ if [ "${ALLOW_DOCKER_HEADED_CAPTCHA:-true}" = "true" ] || [ "${ALLOW_DOCKER_HEAD
     fi
 
     echo "[entrypoint] starting Fluxbox on DISPLAY=${DISPLAY}"
+    fluxbox_dir="${HOME:-/root}/.fluxbox"
+    mkdir -p "${fluxbox_dir}"
+    if [ ! -f "${fluxbox_dir}/overlay" ] || ! grep -q '^background:' "${fluxbox_dir}/overlay" 2>/dev/null; then
+        printf '\nbackground: none\n' >> "${fluxbox_dir}/overlay"
+    fi
     fluxbox >/tmp/fluxbox.log 2>&1 &
 fi
 

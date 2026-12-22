@@ -188,9 +188,21 @@ if [[ -z "$REASON" ]]; then
   REASON="deploy ${CURRENT_SHORT}->${TARGET_SHORT}"
 fi
 
-ADMIN_TOKEN="${FLOW2API_ADMIN_TOKEN:-}"
-if [[ -z "$ADMIN_TOKEN" ]]; then
-  ADMIN_TOKEN="$(
+resolve_admin_auth_headers() {
+  auth_headers=()
+  if [[ -n "${FLOW2API_ADMIN_TOKEN:-}" ]]; then
+    auth_headers=(-H "Authorization: Bearer ${FLOW2API_ADMIN_TOKEN}")
+    return 0
+  fi
+  # Passwordless local admin mode (FLOW2API_PASSWORDLESS_ADMIN=1) allows direct
+  # access without hitting /api/login (avoiding 401 noise in systemd logs).
+  local probe_code
+  probe_code="$(curl -sS -o /dev/null -w '%{http_code}' "${API_BASE}/api/queue/status" 2>/dev/null || echo "000")"
+  if [[ "$probe_code" == "200" ]]; then
+    return 0
+  fi
+  local token
+  token="$(
     (curl -sS -X POST "${API_BASE}/api/login" \
       -H 'Content-Type: application/json' \
       -d '{"username":"admin","password":""}' 2>/dev/null || true) \
@@ -203,12 +215,12 @@ except Exception:
     print("")
 '
   )"
-fi
+  if [[ -n "$token" ]]; then
+    auth_headers=(-H "Authorization: Bearer ${token}")
+  fi
+}
 
-auth_headers=()
-if [[ -n "$ADMIN_TOKEN" ]]; then
-  auth_headers=(-H "Authorization: Bearer ${ADMIN_TOKEN}")
-fi
+resolve_admin_auth_headers
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[deploy] --dry-run enabled; inspecting live queue/drain status without mutating server:"
@@ -324,24 +336,7 @@ systemctl restart "$SERVICE_NAME"
 HEALTH_DEADLINE=$(( $(date +%s) + 45 ))
 while true; do
   if systemctl is-active --quiet "$SERVICE_NAME"; then
-    if [[ -z "${FLOW2API_ADMIN_TOKEN:-}" ]]; then
-      POST_TOKEN="$(
-        (curl -sS -X POST "${API_BASE}/api/login" \
-          -H 'Content-Type: application/json' \
-          -d '{"username":"admin","password":""}' 2>/dev/null || true) \
-        | "$PYTHON_BIN" -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-    print(data.get("token") or "")
-except Exception:
-    print("")
-'
-      )"
-      if [[ -n "$POST_TOKEN" ]]; then
-        auth_headers=(-H "Authorization: Bearer ${POST_TOKEN}")
-      fi
-    fi
+    resolve_admin_auth_headers
     HEALTH_JSON="$(curl -sS "${auth_headers[@]}" "${API_BASE}/api/queue/status" 2>/dev/null || true)"
     if [[ -n "$HEALTH_JSON" ]]; then
       READY="$("$PYTHON_BIN" -c '
