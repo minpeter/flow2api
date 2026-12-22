@@ -310,6 +310,8 @@ class TestModularizedRoutesWiring(unittest.TestCase):
         paths = {p for p, _ in entries}
         for expected in (
             "/v1/chat/completions",
+            "/v1/images/generations",
+            "/v1/images/edits",
             "/v1beta/models/{model}:generateContent",
             "/v1/flow/projects",
             "/v1/flow/images/segments",
@@ -328,6 +330,10 @@ class TestModularizedRoutesWiring(unittest.TestCase):
 
     def test_backward_compatible_reexports_present_on_routes(self):
         for symbol in (
+            "OpenAIImageGenerationRequest",
+            "_execute_openai_images_request",
+            "create_image_generation",
+            "create_image_edit",
             "FlowVideoEditRequest",
             "AudioSpeechRequest",
             "OpenAIVideoRemixRequest",
