@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import difflib
 import json
 import math
 import re
@@ -47,6 +48,34 @@ _MCP_SERVER_CAPABILITIES: Dict[str, Any] = {
 
 _CONTROL_AND_BIDI_RE = re.compile(
     r"(?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200d\ufeff\u202a-\u202e\u2066-\u2069])"
+)
+_IDENTIFIER_CONTROL_OR_BIDI_RE = re.compile(
+    r"[\x00-\x1f\x7f\u200b-\u200d\ufeff\u202a-\u202e\u2066-\u2069]"
+)
+_DISALLOWED_URI_SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):")
+_ALLOWED_MEDIA_URI_SCHEMES = frozenset({"http", "https", "ref", "data"})
+_REF_HANDLE_RE = re.compile(r"^ref://[0-9a-fA-F]{64}$")
+_CAMEL_TO_SNAKE_RE = re.compile(r"(?<!^)(?=[A-Z])")
+_STRICT_IDENTIFIER_FIELDS = frozenset(
+    {
+        "video_id",
+        "project_id",
+        "model",
+        "model_key",
+        "idempotency_key",
+        "aspect_ratio",
+        "size",
+        "quality",
+        "mode",
+        "output_format",
+        "resolution",
+    }
+)
+_MEDIA_ID_FIELDS = frozenset({"media_id", "reference_media_ids"})
+_MEDIA_SOURCE_FIELDS = frozenset({"image", "video", "images"})
+_MAX_MEDIA_STRING_CHARS = 64 * 1024 * 1024
+_IMAGE_OR_MEDIA_ID_TOOLS = frozenset(
+    {"segment_image", "crop_image", "decompose_layers", "upsample_image"}
 )
 
 
@@ -96,11 +125,14 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "prompt": {
                     "type": "string",
                     "description": "Text prompt describing the image to generate.",
+                    "minLength": 1,
+                    "maxLength": 16384,
                 },
                 "model": {
                     "type": "string",
-                    "description": "Flow image model ID (e.g. gemini-3.1-flash-image-landscape, imagen-4).",
+                    "description": "Flow image model ID (e.g. gemini-3.1-flash-image-landscape, nano-banana-3).",
                     "default": "gemini-3.1-flash-image-landscape",
+                    "maxLength": 256,
                 },
                 "n": {
                     "type": "integer",
@@ -112,14 +144,17 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "size": {
                     "type": "string",
                     "description": "Optional WxH size hint (e.g. 1024x1024, 1792x1024).",
+                    "maxLength": 64,
                 },
                 "aspect_ratio": {
                     "type": "string",
                     "description": "Optional aspect ratio (e.g. 16:9, 9:16, 1:1, 4:3).",
+                    "maxLength": 64,
                 },
                 "quality": {
                     "type": "string",
                     "description": "Optional quality tier (e.g. 1k, 2k, 4k, hd).",
+                    "maxLength": 64,
                 },
                 "output_format": {
                     "type": "string",
@@ -133,14 +168,17 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "project_id": {
                     "type": "string",
                     "description": "Optional existing Flow project ID to place outputs in.",
+                    "maxLength": 256,
                 },
                 "project_name": {
                     "type": "string",
                     "description": "Optional Flow project name hint.",
+                    "maxLength": 256,
                 },
                 "idempotency_key": {
                     "type": "string",
                     "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
+                    "maxLength": 128,
                 },
             },
             "required": ["prompt"],
@@ -149,6 +187,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "created": {"type": "integer"},
+                "output_format": {"type": ["string", "null"]},
                 "data": {
                     "type": "array",
                     "items": {
@@ -185,17 +224,21 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "prompt": {
                     "type": "string",
                     "description": "Editing or composition instructions referencing the input images.",
+                    "minLength": 1,
+                    "maxLength": 16384,
                 },
                 "images": {
                     "type": "array",
                     "items": {"type": "string"},
                     "minItems": 1,
+                    "maxItems": 10,
                     "description": "Non-empty list of reference image URLs, ref://<sha256> handles, or base64 data URIs.",
                 },
                 "model": {
                     "type": "string",
                     "description": "Flow image editing model ID.",
                     "default": "gemini-3.1-flash-image-landscape",
+                    "maxLength": 256,
                 },
                 "n": {
                     "type": "integer",
@@ -207,14 +250,17 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "size": {
                     "type": "string",
                     "description": "Optional WxH output size hint (e.g. 1024x1024).",
+                    "maxLength": 64,
                 },
                 "aspect_ratio": {
                     "type": "string",
                     "description": "Optional output aspect ratio (e.g. 16:9, 1:1).",
+                    "maxLength": 64,
                 },
                 "quality": {
                     "type": "string",
                     "description": "Optional quality tier (e.g. 1k, 2k, 4k, hd).",
+                    "maxLength": 64,
                 },
                 "output_format": {
                     "type": "string",
@@ -228,14 +274,17 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "project_id": {
                     "type": "string",
                     "description": "Optional existing Flow project ID.",
+                    "maxLength": 256,
                 },
                 "project_name": {
                     "type": "string",
                     "description": "Optional Flow project name hint.",
+                    "maxLength": 256,
                 },
                 "idempotency_key": {
                     "type": "string",
                     "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
+                    "maxLength": 128,
                 },
             },
             "required": ["prompt", "images"],
@@ -244,6 +293,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "created": {"type": "integer"},
+                "output_format": {"type": ["string", "null"]},
                 "data": {
                     "type": "array",
                     "items": {
@@ -280,28 +330,36 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "prompt": {
                     "type": "string",
                     "description": "Text prompt describing the video scene and motion.",
+                    "minLength": 1,
+                    "maxLength": 16384,
                 },
                 "model": {
                     "type": "string",
-                    "description": "Flow video model ID (e.g. omni-1.2-flash, veo_3_1_t2v_fast_landscape, veo_3_1_i2v_s_fast_fl).",
+                    "description": "Flow video model ID (e.g. omni-1.2-flash, veo_3_1_t2v_lite_landscape, veo_3_1_i2v_lite_landscape).",
                     "default": "omni-1.2-flash",
+                    "maxLength": 256,
                 },
                 "images": {
                     "type": "array",
                     "items": {"type": "string"},
+                    "maxItems": 4,
                     "description": "Optional start/end/reference images (HTTPS URLs, ref://<sha256> handles, or data URIs) for I2V/R2V models.",
                 },
                 "size": {
                     "type": "string",
                     "description": "Optional WxH video resolution hint (e.g. 1280x720, 720x1280, 1024x1024).",
+                    "maxLength": 64,
                 },
                 "aspect_ratio": {
                     "type": "string",
                     "description": "Optional explicit video aspect ratio (e.g. 16:9, 9:16, 1:1).",
+                    "maxLength": 64,
                 },
                 "seconds": {
-                    "type": ["integer", "string"],
-                    "description": "Optional clip duration in seconds (e.g. 5, 8, 10).",
+                    "type": "integer",
+                    "description": "Optional clip duration in seconds (e.g. 4, 5, 6, 8, 10).",
+                    "minimum": 1,
+                    "maximum": 60,
                 },
                 "n": {
                     "type": "integer",
@@ -317,14 +375,17 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "project_id": {
                     "type": "string",
                     "description": "Optional existing Flow project ID.",
+                    "maxLength": 256,
                 },
                 "project_name": {
                     "type": "string",
                     "description": "Optional Flow project name hint.",
+                    "maxLength": 256,
                 },
                 "idempotency_key": {
                     "type": "string",
                     "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
+                    "maxLength": 128,
                 },
             },
             "required": ["prompt"],
@@ -334,12 +395,14 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "id": {"type": "string"},
                 "object": {"type": "string"},
+                "created_at": {"type": "integer"},
                 "status": {
                     "type": "string",
                     "enum": ["queued", "in_progress", "completed", "failed"],
                 },
                 "model": {"type": "string"},
                 "progress": {"type": "integer"},
+                "prompt": {"type": ["string", "null"]},
                 "url": {"type": ["string", "null"]},
                 "result_urls": {"type": "array", "items": {"type": "string"}},
                 "error": {"type": ["object", "string", "null"]},
@@ -369,6 +432,8 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "video_id": {
                     "type": "string",
                     "description": "Video job ID returned in generate_video's 'id' field (e.g. video_abc123...).",
+                    "minLength": 1,
+                    "maxLength": 256,
                 },
             },
             "required": ["video_id"],
@@ -378,12 +443,14 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "id": {"type": "string"},
                 "object": {"type": "string"},
+                "created_at": {"type": "integer"},
                 "status": {
                     "type": "string",
                     "enum": ["queued", "in_progress", "completed", "failed"],
                 },
                 "model": {"type": "string"},
                 "progress": {"type": "integer"},
+                "prompt": {"type": ["string", "null"]},
                 "url": {"type": ["string", "null"]},
                 "result_urls": {"type": "array", "items": {"type": "string"}},
                 "error": {"type": ["object", "string", "null"]},
@@ -494,6 +561,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "media_id": {
                     "type": "string",
                     "description": "Existing Flow mediaId (provide either media_id or image).",
+                    "maxLength": 2048,
                 },
                 "image": {
                     "type": "string",
@@ -502,6 +570,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "aspect_ratio": {
                     "type": "string",
                     "description": "Optional aspect ratio hint when uploading an image.",
+                    "maxLength": 64,
                 },
                 "include_crops": {
                     "type": "boolean",
@@ -543,6 +612,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "media_id": {
                     "type": "string",
                     "description": "Existing Flow mediaId (provide either media_id or image).",
+                    "maxLength": 2048,
                 },
                 "image": {
                     "type": "string",
@@ -579,6 +649,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "aspect_ratio": {
                     "type": "string",
                     "description": "Optional aspect ratio hint when uploading an image.",
+                    "maxLength": 64,
                 },
             },
         },
@@ -612,6 +683,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "media_id": {
                     "type": "string",
                     "description": "Existing Flow mediaId (provide either media_id or image).",
+                    "maxLength": 2048,
                 },
                 "image": {
                     "type": "string",
@@ -620,10 +692,12 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "prompt": {
                     "type": "string",
                     "description": "Optional guidance prompt for layer decomposition.",
+                    "maxLength": 16384,
                 },
                 "aspect_ratio": {
                     "type": "string",
                     "description": "Optional aspect ratio hint when uploading an image.",
+                    "maxLength": 64,
                 },
                 "download_local": {
                     "type": "boolean",
@@ -633,6 +707,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "idempotency_key": {
                     "type": "string",
                     "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
+                    "maxLength": 128,
                 },
             },
         },
@@ -670,14 +745,18 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "prompt": {
                     "type": "string",
                     "description": "Text prompt describing the vector graphic to create.",
+                    "minLength": 1,
+                    "maxLength": 16384,
                 },
                 "aspect_ratio": {
                     "type": "string",
                     "description": "Optional aspect ratio (e.g. 1:1, 16:9).",
+                    "maxLength": 64,
                 },
                 "media_id": {
                     "type": "string",
                     "description": "Optional primary reference Flow mediaId.",
+                    "maxLength": 2048,
                 },
                 "image": {
                     "type": "string",
@@ -686,6 +765,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "reference_media_ids": {
                     "type": "array",
                     "items": {"type": "string"},
+                    "maxItems": 10,
                     "description": "Optional list of additional Flow reference mediaIds.",
                 },
                 "embed": {
@@ -701,6 +781,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "idempotency_key": {
                     "type": "string",
                     "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
+                    "maxLength": 128,
                 },
             },
             "required": ["prompt"],
@@ -779,6 +860,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "image": {
                     "type": "string",
                     "description": "Source image HTTPS URL, base64 data URI, raw base64, or existing ref://<sha256>.",
+                    "minLength": 1,
                 },
             },
             "required": ["image"],
@@ -815,6 +897,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "media_id": {
                     "type": "string",
                     "description": "Existing Flow mediaId (provide either media_id or image).",
+                    "maxLength": 2048,
                 },
                 "image": {
                     "type": "string",
@@ -829,10 +912,12 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "aspect_ratio": {
                     "type": "string",
                     "description": "Optional aspect ratio hint when uploading an image.",
+                    "maxLength": 64,
                 },
                 "idempotency_key": {
                     "type": "string",
                     "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
+                    "maxLength": 128,
                 },
             },
         },
@@ -867,6 +952,8 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "media_id": {
                     "type": "string",
                     "description": "Source Flow video mediaId to upscale.",
+                    "minLength": 1,
+                    "maxLength": 2048,
                 },
                 "resolution": {
                     "type": "string",
@@ -878,14 +965,17 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional video aspect ratio (default 16:9).",
                     "default": "16:9",
+                    "maxLength": 64,
                 },
                 "model_key": {
                     "type": "string",
                     "description": "Optional explicit Flow video upsampler model key override.",
+                    "maxLength": 256,
                 },
                 "idempotency_key": {
                     "type": "string",
                     "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
+                    "maxLength": 128,
                 },
             },
             "required": ["media_id"],
@@ -924,10 +1014,13 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "prompt": {
                     "type": "string",
                     "description": "Editing instructions describing changes to apply to the video.",
+                    "minLength": 1,
+                    "maxLength": 16384,
                 },
                 "media_id": {
                     "type": "string",
                     "description": "Existing Flow video mediaId (provide either media_id or video).",
+                    "maxLength": 2048,
                 },
                 "video": {
                     "type": "string",
@@ -936,17 +1029,20 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "images": {
                     "type": "array",
                     "items": {"type": "string"},
+                    "maxItems": 5,
                     "description": "Optional reference images (HTTPS URLs, ref://<sha256> handles, or data URIs).",
                 },
                 "reference_media_ids": {
                     "type": "array",
                     "items": {"type": "string"},
+                    "maxItems": 5,
                     "description": "Optional existing Flow reference image mediaIds.",
                 },
                 "aspect_ratio": {
                     "type": "string",
                     "description": "Output video aspect ratio (default 16:9).",
                     "default": "16:9",
+                    "maxLength": 64,
                 },
                 "resolution": {
                     "type": "string",
@@ -956,11 +1052,13 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 },
                 "mode": {
                     "type": "string",
-                    "description": "Optional edit mode (e.g. standard or entry).",
+                    "description": "Optional edit mode (standard or entry).",
+                    "enum": ["standard", "entry"],
                 },
                 "model_key": {
                     "type": "string",
                     "description": "Optional explicit Flow video edit model key override.",
+                    "maxLength": 256,
                 },
                 "trim_start_seconds": {
                     "type": "number",
@@ -975,6 +1073,7 @@ _RAW_MCP_TOOLS: List[Dict[str, Any]] = [
                 "idempotency_key": {
                     "type": "string",
                     "description": "Optional caller-generated key (e.g. UUIDv4) to deduplicate retries safely.",
+                    "maxLength": 128,
                 },
             },
             "required": ["prompt"],
@@ -1028,6 +1127,41 @@ def _strip_layer_raw_noise(payload: Any) -> Any:
         else:
             cleaned_layers.append(layer)
     return {**payload, "layers": cleaned_layers}
+
+
+def _strip_internal_mcp_fields(payload: Any) -> Any:
+    """Drop internal backend RPC identifiers (e.g. frontendRpc) from model-visible MCP payloads."""
+    if not isinstance(payload, dict):
+        return payload
+    if "frontendRpc" not in payload:
+        return payload
+    return {k: v for k, v in payload.items() if k != "frontendRpc"}
+
+
+def _suggest_close_names(raw: str, candidates: List[str], *, limit: int = 3) -> List[str]:
+    """Return close valid tool or parameter names (including camelCase -> snake_case hints)."""
+    if not raw or not candidates:
+        return []
+    snake = _CAMEL_TO_SNAKE_RE.sub("_", raw).lower()
+    matches: List[str] = []
+    for probe in (raw, snake):
+        if probe in candidates and probe not in matches:
+            matches.append(probe)
+        for m in difflib.get_close_matches(probe, candidates, n=limit, cutoff=0.55):
+            if m not in matches:
+                matches.append(m)
+    return matches[:limit]
+
+
+def _is_ambiguous_mcp_mutation(tool_name: str, arguments: Dict[str, Any]) -> bool:
+    """True when a timeout leaves a non-idempotent mutation's side-effect state ambiguous (C29)."""
+    tool = _MCP_TOOLS_BY_NAME.get(tool_name)
+    if not tool:
+        return False
+    annotations = tool.get("annotations") or {}
+    if bool(annotations.get("readOnlyHint", False)) or bool(annotations.get("idempotentHint", False)):
+        return False
+    return not bool(str(arguments.get("idempotency_key") or "").strip())
 
 
 async def _build_flow_capabilities_snapshot() -> Dict[str, Any]:
@@ -1287,6 +1421,7 @@ def _mcp_tool_error(
     fixable: Optional[bool] = None,
     retry_hint: str = "",
     details: Optional[Dict[str, Any]] = None,
+    outcome: Optional[str] = None,
 ) -> Dict[str, Any]:
     err: Dict[str, Any] = {
         "code": str(code),
@@ -1295,6 +1430,8 @@ def _mcp_tool_error(
     }
     if fixable is not None:
         err["fixable"] = bool(fixable)
+    if outcome:
+        err["outcome"] = str(outcome)
     if retry_hint:
         err["retry_hint"] = _sanitize_error_message(retry_hint)
     if details:
@@ -1307,6 +1444,7 @@ def _mcp_error_from_status(
     message: str,
     *,
     details: Optional[Dict[str, Any]] = None,
+    ambiguous_mutation: bool = False,
 ) -> Dict[str, Any]:
     safe_msg = _sanitize_error_message(message)
     if status in (400, 410, 413, 422):
@@ -1342,6 +1480,16 @@ def _mcp_error_from_status(
             details=details,
         )
     if status == 408 or status == 504:
+        if ambiguous_mutation:
+            merged_details = {**(details or {}), "outcome": "ambiguous"}
+            return _mcp_tool_error(
+                "UPSTREAM_TIMEOUT",
+                safe_msg,
+                retryable=False,
+                outcome="ambiguous",
+                retry_hint="Upstream timed out after the mutation may have been submitted; verify whether the asset was created or retry with a caller-generated idempotency_key.",
+                details=merged_details,
+            )
         return _mcp_tool_error(
             "UPSTREAM_TIMEOUT",
             safe_msg,
@@ -1382,7 +1530,11 @@ def _mcp_error_from_status(
     )
 
 
-def _mcp_error_from_http_exception(exc: HTTPException) -> Dict[str, Any]:
+def _mcp_error_from_http_exception(
+    exc: HTTPException,
+    *,
+    ambiguous_mutation: bool = False,
+) -> Dict[str, Any]:
     status = int(getattr(exc, "status_code", 500) or 500)
     detail = exc.detail
     if isinstance(detail, dict):
@@ -1392,32 +1544,149 @@ def _mcp_error_from_http_exception(exc: HTTPException) -> Dict[str, Any]:
         message = detail
     else:
         message = json.dumps(detail, sort_keys=True, ensure_ascii=False)
-    return _mcp_error_from_status(status, message)
+    return _mcp_error_from_status(
+        status,
+        message,
+        ambiguous_mutation=ambiguous_mutation,
+    )
+
+
+def _validate_identifier_string(key: str, val: str, *, allow_url: bool = False) -> Optional[Dict[str, Any]]:
+    """Reject control/bidi chars, CRLF, leading '-' flag smuggling (C42), and path traversal."""
+    if _IDENTIFIER_CONTROL_OR_BIDI_RE.search(val):
+        return _mcp_tool_error(
+            "VALIDATION_ERROR",
+            f"Argument '{key}' contains forbidden control or bidi characters.",
+            retryable=False,
+            fixable=True,
+            retry_hint=f"Remove control, newline, or invisible characters from '{key}'.",
+        )
+    stripped = val.strip()
+    if not stripped:
+        return _mcp_tool_error(
+            "VALIDATION_ERROR",
+            f"Argument '{key}' must be a non-empty string when provided.",
+            retryable=False,
+            fixable=True,
+            retry_hint=f"Omit '{key}' or provide a valid non-empty value.",
+        )
+    is_http_url = allow_url and stripped.lower().startswith(("http://", "https://"))
+    if stripped.startswith("-"):
+        return _mcp_tool_error(
+            "VALIDATION_ERROR",
+            f"Argument '{key}' cannot start with '-'.",
+            retryable=False,
+            fixable=True,
+            retry_hint=f"Pass a valid identifier value for '{key}' without a leading '-'.",
+        )
+    if not is_http_url and (".." in stripped or "\\" in stripped):
+        return _mcp_tool_error(
+            "VALIDATION_ERROR",
+            f"Argument '{key}' contains forbidden path traversal characters.",
+            retryable=False,
+            fixable=True,
+            retry_hint=f"Pass a plain identifier without '..' or backslashes for '{key}'.",
+        )
+    return None
+
+
+def _validate_media_source_string(key: str, val: str) -> Optional[Dict[str, Any]]:
+    """Validate media URI/handle/base64 strings before any loader executes (SSRF & traversal guard)."""
+    if "\x00" in val:
+        return _mcp_tool_error(
+            "VALIDATION_ERROR",
+            f"Argument '{key}' contains a forbidden NUL byte.",
+            retryable=False,
+            fixable=True,
+            retry_hint=f"Provide a valid HTTPS URL, ref://<sha256> handle, or base64 data URI for '{key}'.",
+        )
+    if len(val) > _MAX_MEDIA_STRING_CHARS:
+        return _mcp_tool_error(
+            "VALIDATION_ERROR",
+            f"Argument '{key}' exceeds the maximum allowed payload size.",
+            retryable=False,
+            fixable=True,
+            retry_hint="Upload a smaller asset (<= 32MB) or pass an HTTPS URL / ref://<sha256> handle.",
+        )
+    stripped = val.strip()
+    if not stripped:
+        return _mcp_tool_error(
+            "VALIDATION_ERROR",
+            f"Argument '{key}' must be a non-empty string.",
+            retryable=False,
+            fixable=True,
+            retry_hint=f"Provide an HTTPS URL, ref://<sha256> handle, or base64 data URI for '{key}'.",
+        )
+    scheme_match = _DISALLOWED_URI_SCHEME_RE.match(stripped)
+    if scheme_match:
+        scheme = scheme_match.group(1).lower()
+        if scheme not in _ALLOWED_MEDIA_URI_SCHEMES:
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"Unsupported URI scheme '{_sanitize_error_fragment(scheme, 24)}:' in '{key}'.",
+                retryable=False,
+                fixable=True,
+                retry_hint="Use an https:// URL, ref://<sha256> handle, data: URI, or raw base64 payload.",
+            )
+        if scheme == "ref" and not _REF_HANDLE_RE.match(stripped):
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"Malformed ref:// handle in '{key}'.",
+                retryable=False,
+                fixable=True,
+                retry_hint="Pass a valid ref://<64-hex-sha256> handle returned by upload_media.",
+            )
+    elif "/tmp/" in stripped and (".." in stripped or "\\" in stripped):
+        return _mcp_tool_error(
+            "VALIDATION_ERROR",
+            f"Invalid cached media path in '{key}'.",
+            retryable=False,
+            fixable=True,
+            retry_hint="Pass an HTTPS URL, ref://<sha256> handle, or base64 data URI.",
+        )
+    return None
 
 
 def _validate_mcp_tool_arguments(
     tool_name: str,
     arguments: Dict[str, Any],
 ) -> Optional[Dict[str, Any]]:
-    """Enforce closed-object schema (C06), nullability (C04), array items, finite numbers, and bounds."""
+    """Enforce closed-object schema (C06), nullability (C04), array items, finite numbers, bounds, and security guards."""
     tool = _MCP_TOOLS_BY_NAME.get(tool_name)
     if tool is None:
         return None
     schema = tool.get("inputSchema") or {}
     props = schema.get("properties") or {}
-    allowed_list = ", ".join(sorted(props)) or "(none)"
+    sorted_props = sorted(props)
+    allowed_list = ", ".join(sorted_props) or "(none)"
 
     if schema.get("additionalProperties") is False:
         extra_keys = sorted(k for k in arguments if k not in props)
         if extra_keys:
             safe_extras = [_sanitize_error_fragment(k) for k in extra_keys[:8]]
+            suggestions: List[str] = []
+            for ek in extra_keys[:3]:
+                for cand in _suggest_close_names(ek, sorted_props, limit=2):
+                    if cand not in suggestions:
+                        suggestions.append(cand)
+            hint_prefix = (
+                f"Did you mean: {', '.join(suggestions)}? "
+                if suggestions
+                else ""
+            )
+            details: Dict[str, Any] = {
+                "unknown_keys": safe_extras,
+                "allowed_keys": sorted_props,
+            }
+            if suggestions:
+                details["did_you_mean"] = suggestions
             return _mcp_tool_error(
                 "VALIDATION_ERROR",
                 f"Unknown argument(s) for '{tool_name}': {', '.join(safe_extras)}.",
                 retryable=False,
                 fixable=True,
-                retry_hint=f"Remove unknown arguments. Allowed parameters for {tool_name}: {allowed_list}.",
-                details={"unknown_keys": safe_extras, "allowed_keys": sorted(props)},
+                retry_hint=f"{hint_prefix}Remove unknown arguments. Allowed parameters for {tool_name}: {allowed_list}.",
+                details=details,
             )
 
     for req_key in schema.get("required") or []:
@@ -1475,6 +1744,34 @@ def _validate_mcp_tool_arguments(
                 retry_hint=f"Pass a valid {type_desc} value for '{key}'.",
             )
 
+        if isinstance(val, str):
+            if "\x00" in val:
+                return _mcp_tool_error(
+                    "VALIDATION_ERROR",
+                    f"Argument '{key}' contains a forbidden NUL byte.",
+                    retryable=False,
+                    fixable=True,
+                    retry_hint=f"Remove NUL bytes from '{key}' and retry.",
+                )
+            min_len = ps.get("minLength")
+            if min_len is not None and len(val.strip()) < int(min_len):
+                return _mcp_tool_error(
+                    "VALIDATION_ERROR",
+                    f"Argument '{key}' must have length >= {min_len}.",
+                    retryable=False,
+                    fixable=True,
+                    retry_hint=f"Provide a non-empty value for '{key}'.",
+                )
+            max_len = ps.get("maxLength")
+            if max_len is not None and len(val) > int(max_len):
+                return _mcp_tool_error(
+                    "VALIDATION_ERROR",
+                    f"Argument '{key}' exceeds maximum length of {max_len} characters.",
+                    retryable=False,
+                    fixable=True,
+                    retry_hint=f"Shorten '{key}' to at most {max_len} characters.",
+                )
+
         if expected == "array" or (isinstance(expected, list) and "array" in expected and isinstance(val, list)):
             min_items = ps.get("minItems")
             if min_items is not None and len(val) < int(min_items):
@@ -1484,6 +1781,15 @@ def _validate_mcp_tool_arguments(
                     retryable=False,
                     fixable=True,
                     retry_hint=f"Provide at least {min_items} item(s) in '{key}'.",
+                )
+            max_items = ps.get("maxItems")
+            if max_items is not None and len(val) > int(max_items):
+                return _mcp_tool_error(
+                    "VALIDATION_ERROR",
+                    f"Argument '{key}' cannot contain more than {max_items} item(s).",
+                    retryable=False,
+                    fixable=True,
+                    retry_hint=f"Pass at most {max_items} item(s) in '{key}'.",
                 )
             items_schema = ps.get("items")
             if isinstance(items_schema, dict):
@@ -1497,14 +1803,25 @@ def _validate_mcp_tool_arguments(
                             fixable=True,
                             retry_hint=f"Ensure every item in '{key}' is a valid {item_type}.",
                         )
-                    if item_type == "string" and not str(item).strip():
-                        return _mcp_tool_error(
-                            "VALIDATION_ERROR",
-                            f"Element {idx} of '{key}' must be a non-empty string.",
-                            retryable=False,
-                            fixable=True,
-                            retry_hint=f"Remove empty strings from '{key}'.",
-                        )
+                    if item_type == "string":
+                        if not str(item).strip():
+                            return _mcp_tool_error(
+                                "VALIDATION_ERROR",
+                                f"Element {idx} of '{key}' must be a non-empty string.",
+                                retryable=False,
+                                fixable=True,
+                                retry_hint=f"Remove empty strings from '{key}'.",
+                            )
+                        if key in _MEDIA_SOURCE_FIELDS:
+                            media_err = _validate_media_source_string(f"{key}[{idx}]", str(item))
+                            if media_err is not None:
+                                return media_err
+                        elif key in _MEDIA_ID_FIELDS:
+                            id_err = _validate_identifier_string(
+                                f"{key}[{idx}]", str(item), allow_url=True
+                            )
+                            if id_err is not None:
+                                return id_err
 
         allowed_enum = ps.get("enum")
         if allowed_enum is not None and val not in allowed_enum:
@@ -1515,6 +1832,20 @@ def _validate_mcp_tool_arguments(
                 fixable=True,
                 retry_hint=f"Allowed values for '{key}': {', '.join(map(str, allowed_enum))}.",
             )
+
+        if isinstance(val, str):
+            if key in _STRICT_IDENTIFIER_FIELDS:
+                id_err = _validate_identifier_string(key, val, allow_url=False)
+                if id_err is not None:
+                    return id_err
+            elif key in _MEDIA_ID_FIELDS:
+                id_err = _validate_identifier_string(key, val, allow_url=True)
+                if id_err is not None:
+                    return id_err
+            elif key in _MEDIA_SOURCE_FIELDS:
+                media_err = _validate_media_source_string(key, val)
+                if media_err is not None:
+                    return media_err
 
         if isinstance(val, (int, float)) and not isinstance(val, bool):
             minimum = ps.get("minimum")
@@ -1535,6 +1866,66 @@ def _validate_mcp_tool_arguments(
                     fixable=True,
                     retry_hint=f"Use a value <= {maximum} for '{key}'.",
                 )
+
+    # Cross-field Layer-4 invariants checked before any side effects or upstream fetches.
+    if tool_name in _IMAGE_OR_MEDIA_ID_TOOLS:
+        has_media_id = bool(str(arguments.get("media_id") or "").strip())
+        has_image = bool(str(arguments.get("image") or "").strip())
+        if not has_media_id and not has_image:
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"Either 'media_id' or 'image' must be provided for {tool_name}.",
+                retryable=False,
+                fixable=True,
+                retry_hint="Pass an existing Flow media_id or an image URL / ref://<sha256> / data URI.",
+            )
+
+    if tool_name == "crop_image":
+        top = 0.0 if arguments.get("top") is None else float(arguments["top"])
+        left = 0.0 if arguments.get("left") is None else float(arguments["left"])
+        bottom = 1.0 if arguments.get("bottom") is None else float(arguments["bottom"])
+        right = 1.0 if arguments.get("right") is None else float(arguments["right"])
+        if not (0.0 <= top < bottom <= 1.0 and 0.0 <= left < right <= 1.0):
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"Invalid crop bounds: top={top}, left={left}, bottom={bottom}, right={right}.",
+                retryable=False,
+                fixable=True,
+                retry_hint="Ensure 0 <= top < bottom <= 1 and 0 <= left < right <= 1.",
+            )
+
+    if tool_name == "edit_video":
+        has_media_id = bool(str(arguments.get("media_id") or "").strip())
+        has_video = bool(str(arguments.get("video") or "").strip())
+        if not has_media_id and not has_video:
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                "Either 'media_id' or 'video' must be provided for edit_video.",
+                retryable=False,
+                fixable=True,
+                retry_hint="Pass an existing Flow video media_id or a video URL / base64 data URI.",
+            )
+        t_start = arguments.get("trim_start_seconds")
+        t_end = arguments.get("trim_end_seconds")
+        if t_start is not None and t_end is not None and float(t_end) <= float(t_start):
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"trim_end_seconds ({t_end}) must be greater than trim_start_seconds ({t_start}).",
+                retryable=False,
+                fixable=True,
+                retry_hint="Set trim_end_seconds > trim_start_seconds and retry.",
+            )
+        ref_count = len(arguments.get("images") or []) + len(
+            arguments.get("reference_media_ids") or []
+        )
+        if ref_count > 5:
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"edit_video supports at most 5 combined reference images (got {ref_count}).",
+                retryable=False,
+                fixable=True,
+                retry_hint="Keep len(images) + len(reference_media_ids) <= 5.",
+            )
     return None
 
 
@@ -1574,6 +1965,7 @@ def _wrap_openai_image_resp_for_mcp(
     include_structured: bool,
     output_schema: Optional[Dict[str, Any]],
     tool_name: str,
+    ambiguous_mutation: bool = False,
 ) -> Dict[str, Any]:
     if status_code == 200 and isinstance(body, dict):
         return _mcp_tool_content(
@@ -1590,7 +1982,12 @@ def _wrap_openai_image_resp_for_mcp(
             msg = str(err_obj["message"])
         if err_obj.get("retry_after_seconds") is not None:
             details = {"retry_after_seconds": err_obj["retry_after_seconds"]}
-    return _mcp_error_from_status(status_code, msg, details=details)
+    return _mcp_error_from_status(
+        status_code,
+        msg,
+        details=details,
+        ambiguous_mutation=ambiguous_mutation,
+    )
 
 
 async def _dispatch_mcp_tool(
@@ -1609,6 +2006,7 @@ async def _dispatch_mcp_tool(
 
     include_structured = protocol_version in _MCP_STRUCTURED_OUTPUT_VERSIONS
     out_schema = _MCP_TOOLS_BY_NAME[name].get("outputSchema")
+    ambiguous_mutation = _is_ambiguous_mcp_mutation(name, arguments)
 
     def _ok(payload: Any) -> Dict[str, Any]:
         return _mcp_tool_content(
@@ -1723,6 +2121,7 @@ async def _dispatch_mcp_tool(
             return _mcp_error_from_status(
                 status,
                 str((body.get("error") or {}).get("message") if isinstance(body, dict) else body),
+                ambiguous_mutation=ambiguous_mutation,
             )
         return _ok(body)
 
@@ -1751,6 +2150,7 @@ async def _dispatch_mcp_tool(
             return _mcp_error_from_status(
                 status,
                 str((body.get("error") or {}).get("message") if isinstance(body, dict) else body),
+                ambiguous_mutation=ambiguous_mutation,
             )
         return _ok(body)
 
@@ -1785,6 +2185,7 @@ async def _dispatch_mcp_tool(
             include_structured=include_structured,
             output_schema=out_schema,
             tool_name=name,
+            ambiguous_mutation=ambiguous_mutation,
         )
 
     if name == "edit_image":
@@ -1833,6 +2234,7 @@ async def _dispatch_mcp_tool(
             include_structured=include_structured,
             output_schema=out_schema,
             tool_name=name,
+            ambiguous_mutation=ambiguous_mutation,
         )
 
     if name == "generate_video":
@@ -1843,7 +2245,10 @@ async def _dispatch_mcp_tool(
                 str(drain_err),
                 retryable=True,
                 retry_hint=f"Server is draining; retry after ~{drain_err.retry_after_seconds}s.",
-                details={"retry_after_seconds": drain_err.retry_after_seconds},
+                details={
+                    "reason": "server_draining",
+                    "retry_after_seconds": drain_err.retry_after_seconds,
+                },
             )
         prompt = str(arguments.get("prompt") or "").strip()
         raw_model = str(arguments.get("model") or "omni-1.2-flash").strip()
@@ -1864,6 +2269,7 @@ async def _dispatch_mcp_tool(
                 retryable=False,
                 fixable=True,
                 retry_hint="Call list_models(type='video') to choose an active video model.",
+                details={"reason": "model_deprecated"},
             )
         model_cfg = MODEL_CONFIG.get(resolved_model)
         if not model_cfg or model_cfg.get("type") != "video":
@@ -1960,6 +2366,7 @@ async def _dispatch_mcp_tool(
             return _mcp_error_from_status(
                 status,
                 str((body.get("error") or {}).get("message") if isinstance(body, dict) else body),
+                ambiguous_mutation=ambiguous_mutation,
             )
         return _ok(body)
 
@@ -2020,6 +2427,7 @@ async def _dispatch_mcp_tool(
             return _mcp_error_from_status(
                 status,
                 str((body.get("error") or {}).get("message") if isinstance(body, dict) else body),
+                ambiguous_mutation=ambiguous_mutation,
             )
         return _ok(body)
 
@@ -2034,7 +2442,7 @@ async def _dispatch_mcp_tool(
                 modelKey=arguments.get("model_key"),
             )
             res = await _routes.flow_upsample_video(req, api_key="mcp")
-            return 200, res
+            return 200, _strip_internal_mcp_fields(res)
 
         status, body = await _run_mcp_with_optional_idempotency(
             "mcp:upsample_video", arguments, raw_request, _exec_upsample_vid
@@ -2043,6 +2451,7 @@ async def _dispatch_mcp_tool(
             return _mcp_error_from_status(
                 status,
                 str((body.get("error") or {}).get("message") if isinstance(body, dict) else body),
+                ambiguous_mutation=ambiguous_mutation,
             )
         return _ok(body)
 
@@ -2073,7 +2482,7 @@ async def _dispatch_mcp_tool(
                 trimEndSeconds=arguments.get("trim_end_seconds"),
             )
             res = await _routes.flow_edit_video(req, api_key="mcp")
-            return 200, res
+            return 200, _strip_internal_mcp_fields(res)
 
         status, body = await _run_mcp_with_optional_idempotency(
             "mcp:edit_video", arguments, raw_request, _exec_edit_vid
@@ -2082,6 +2491,7 @@ async def _dispatch_mcp_tool(
             return _mcp_error_from_status(
                 status,
                 str((body.get("error") or {}).get("message") if isinstance(body, dict) else body),
+                ambiguous_mutation=ambiguous_mutation,
             )
         return _ok(body)
 
@@ -2277,6 +2687,19 @@ def _validate_mcp_protocol_envelope(
                 _MCP_PROTOCOL_VERSION,
                 False,
             )
+
+    if hdr and has_meta_ver and isinstance(raw_meta_ver, str) and hdr != raw_meta_ver:
+        return (
+            {
+                "code": -32602,
+                "message": (
+                    f"Mismatched MCP protocol version: header '{_sanitize_error_fragment(hdr, 64)}' "
+                    f"!= params._meta '{_sanitize_error_fragment(raw_meta_ver, 64)}'."
+                ),
+            },
+            _MCP_PROTOCOL_VERSION,
+            False,
+        )
 
     is_stateless_2026 = (
         hdr == _MCP_STATELESS_PROTOCOL_VERSION
@@ -2574,7 +2997,14 @@ async def _execute_mcp_tool_envelope(
         return _mcp_jsonrpc_result(req_id, _with_stateless_result(result, is_stateless_2026))
     except HTTPException as exc:
         return _mcp_jsonrpc_result(
-            req_id, _with_stateless_result(_mcp_error_from_http_exception(exc), is_stateless_2026)
+            req_id,
+            _with_stateless_result(
+                _mcp_error_from_http_exception(
+                    exc,
+                    ambiguous_mutation=_is_ambiguous_mcp_mutation(tool_name, tool_args),
+                ),
+                is_stateless_2026,
+            ),
         )
     except PydanticValidationError as exc:
         return _mcp_jsonrpc_result(
@@ -2633,12 +3063,28 @@ async def mcp_streamable_http_endpoint(
 
     has_id = "id" in payload
     req_id = payload.get("id")
-    method = str(payload.get("method") or "").strip()
-    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+    raw_method = payload.get("method")
+    method = raw_method.strip() if isinstance(raw_method, str) else ""
 
     # JSON-RPC 2.0 / Streamable HTTP notifications carry no 'id' and receive 202 Accepted
     if method.startswith("notifications/") or not has_id:
         return Response(status_code=202)
+
+    if not method:
+        return _canonical_json_response(
+            _mcp_jsonrpc_error(req_id, -32600, "Invalid Request: missing or non-string method"),
+            status_code=400,
+        )
+
+    raw_params = payload.get("params")
+    if raw_params is None:
+        params: Dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return _canonical_json_response(
+            _mcp_jsonrpc_error(req_id, -32602, "Invalid params: expected JSON object")
+        )
 
     proto_err, req_proto_ver, is_stateless_2026 = _validate_mcp_protocol_envelope(
         method, params, raw_request
@@ -2691,6 +3137,18 @@ async def mcp_streamable_http_endpoint(
         return _canonical_json_response(_mcp_jsonrpc_result(req_id, {}))
 
     if method == "resources/list":
+        if is_stateless_2026:
+            return _canonical_json_response(
+                _mcp_jsonrpc_result(
+                    req_id,
+                    {
+                        "resultType": "complete",
+                        "resources": _MCP_RESOURCES,
+                        "ttlMs": _MCP_TOOLS_LIST_TTL_MS,
+                        "cacheScope": "private",
+                    },
+                )
+            )
         return _canonical_json_response(
             _mcp_jsonrpc_result(req_id, {"resources": _MCP_RESOURCES})
         )
@@ -2709,7 +3167,9 @@ async def mcp_streamable_http_endpoint(
             )
         try:
             res = await _read_mcp_resource(uri)
-            return _canonical_json_response(_mcp_jsonrpc_result(req_id, res))
+            return _canonical_json_response(
+                _mcp_jsonrpc_result(req_id, _with_stateless_result(res, is_stateless_2026))
+            )
         except HTTPException as exc:
             return _canonical_json_response(
                 _mcp_jsonrpc_error(req_id, -32603, _sanitize_error_message(exc.detail, 200))
@@ -2721,6 +3181,18 @@ async def mcp_streamable_http_endpoint(
             )
 
     if method == "prompts/list":
+        if is_stateless_2026:
+            return _canonical_json_response(
+                _mcp_jsonrpc_result(
+                    req_id,
+                    {
+                        "resultType": "complete",
+                        "prompts": _MCP_PROMPTS,
+                        "ttlMs": _MCP_TOOLS_LIST_TTL_MS,
+                        "cacheScope": "private",
+                    },
+                )
+            )
         return _canonical_json_response(
             _mcp_jsonrpc_result(req_id, {"prompts": _MCP_PROMPTS})
         )
@@ -2748,7 +3220,9 @@ async def mcp_streamable_http_endpoint(
             )
         try:
             rendered = _render_mcp_prompt(prompt_name, prompt_args)
-            return _canonical_json_response(_mcp_jsonrpc_result(req_id, rendered))
+            return _canonical_json_response(
+                _mcp_jsonrpc_result(req_id, _with_stateless_result(rendered, is_stateless_2026))
+            )
         except ValueError as exc:
             return _canonical_json_response(
                 _mcp_jsonrpc_error(req_id, -32602, _sanitize_error_message(exc, 160))
@@ -2783,27 +3257,41 @@ async def mcp_streamable_http_endpoint(
                 _mcp_jsonrpc_error(req_id, -32602, "Missing tool name")
             )
         if tool_name not in _MCP_TOOLS_BY_NAME:
+            enabled_names = sorted(_MCP_TOOLS_BY_NAME)
+            suggestions = _suggest_close_names(tool_name, enabled_names)
+            err_data: Dict[str, Any] = {"available_tools": enabled_names}
+            if suggestions:
+                err_data["did_you_mean"] = suggestions
             return _canonical_json_response(
                 _mcp_jsonrpc_error(
-                    req_id, -32602, f"Unknown tool: {_sanitize_error_fragment(tool_name)}"
+                    req_id,
+                    -32602,
+                    f"Unknown tool: {_sanitize_error_fragment(tool_name)}",
+                    data=err_data,
                 )
             )
 
+        tool_required = _MCP_TOOLS_BY_NAME[tool_name].get("inputSchema", {}).get("required") or []
         raw_args = params.get("arguments")
         if raw_args is None:
             tool_args: Dict[str, Any] = {}
         elif isinstance(raw_args, dict):
             tool_args = raw_args
+        elif isinstance(raw_args, str) and not raw_args.strip() and len(tool_required) == 0:
+            tool_args = {}
         else:
             return _canonical_json_response(
                 _mcp_jsonrpc_result(
                     req_id,
-                    _mcp_tool_error(
-                        "VALIDATION_ERROR",
-                        "Tool arguments must be a JSON object.",
-                        retryable=False,
-                        fixable=True,
-                        retry_hint="Pass an object mapping parameter names to values, or omit arguments for no-arg tools.",
+                    _with_stateless_result(
+                        _mcp_tool_error(
+                            "VALIDATION_ERROR",
+                            "Tool arguments must be a JSON object.",
+                            retryable=False,
+                            fixable=True,
+                            retry_hint="Pass an object mapping parameter names to values, or omit arguments for no-arg tools.",
+                        ),
+                        is_stateless_2026,
                     ),
                 )
             )
