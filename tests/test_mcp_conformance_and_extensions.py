@@ -417,6 +417,100 @@ class TestMcpCatalogConformanceAndExtensions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames[0]["id"], 100)
         self.assertEqual(frames[0]["result"]["structuredContent"], {"kept": True})
 
+    async def test_mcp_2026_07_28_stateless_discover_tools_list_call_and_errors(self):
+        stateless_headers = {"mcp-protocol-version": "2026-07-28"}
+        stateless_meta = {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+
+        # 1. server/discover returns complete stateless envelope
+        disc_resp = await mcp_routes.mcp_streamable_http_endpoint(
+            _FakeRequest(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 201,
+                    "method": "server/discover",
+                    "params": {"_meta": stateless_meta},
+                },
+                headers=stateless_headers,
+            ),
+            api_key="test",
+        )
+        disc_body = json.loads(disc_resp.body.decode("utf-8"))
+        self.assertEqual(disc_body["result"]["resultType"], "complete")
+        self.assertEqual(disc_body["result"]["protocolVersion"], "2026-07-28")
+        self.assertIn("2026-07-28", disc_body["result"]["supportedVersions"])
+        self.assertIn("2025-11-25", disc_body["result"]["supportedVersions"])
+        self.assertEqual(disc_body["result"]["cacheScope"], "public")
+
+        # 2. initialize rejected in 2026-07-28 stateless mode (-32600)
+        init_err = await mcp_routes.mcp_streamable_http_endpoint(
+            _FakeRequest(
+                {"jsonrpc": "2.0", "id": 202, "method": "initialize", "params": {}},
+                headers=stateless_headers,
+            ),
+            api_key="test",
+        )
+        self.assertEqual(json.loads(init_err.body.decode("utf-8"))["error"]["code"], -32600)
+
+        # 3. Missing _meta clientCapabilities rejected (-32602)
+        missing_meta = await mcp_routes.mcp_streamable_http_endpoint(
+            _FakeRequest(
+                {"jsonrpc": "2.0", "id": 203, "method": "tools/list", "params": {}},
+                headers=stateless_headers,
+            ),
+            api_key="test",
+        )
+        self.assertEqual(json.loads(missing_meta.body.decode("utf-8"))["error"]["code"], -32602)
+
+        # 4. Unknown protocol version rejected (-32022)
+        bad_ver = await mcp_routes.mcp_streamable_http_endpoint(
+            _FakeRequest(
+                {"jsonrpc": "2.0", "id": 204, "method": "ping", "params": {}},
+                headers={"mcp-protocol-version": "2099-01-01"},
+            ),
+            api_key="test",
+        )
+        self.assertEqual(json.loads(bad_ver.body.decode("utf-8"))["error"]["code"], -32022)
+
+        # 5. tools/list and tools/call include resultType: complete in 2026-07-28
+        list_resp = await mcp_routes.mcp_streamable_http_endpoint(
+            _FakeRequest(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 205,
+                    "method": "tools/list",
+                    "params": {"_meta": stateless_meta},
+                },
+                headers=stateless_headers,
+            ),
+            api_key="test",
+        )
+        list_body = json.loads(list_resp.body.decode("utf-8"))
+        self.assertEqual(list_body["result"]["resultType"], "complete")
+        self.assertEqual(len(list_body["result"]["tools"]), 15)
+
+        call_resp = await mcp_routes.mcp_streamable_http_endpoint(
+            _FakeRequest(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 206,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "list_models",
+                        "arguments": {},
+                        "_meta": stateless_meta,
+                    },
+                },
+                headers=stateless_headers,
+            ),
+            api_key="test",
+        )
+        call_body = json.loads(call_resp.body.decode("utf-8"))
+        self.assertEqual(call_body["result"]["resultType"], "complete")
+        self.assertGreater(call_body["result"]["structuredContent"]["count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

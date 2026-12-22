@@ -25,12 +25,25 @@ router = APIRouter()
 
 
 _MCP_PROTOCOL_VERSION = "2025-11-25"
-_MCP_SUPPORTED_PROTOCOL_VERSIONS: Tuple[str, ...] = (
+_MCP_STATELESS_PROTOCOL_VERSION = "2026-07-28"
+_MCP_LEGACY_PROTOCOL_VERSIONS: Tuple[str, ...] = (
     "2025-11-25",
     "2025-06-18",
     "2025-03-26",
 )
-_MCP_STRUCTURED_OUTPUT_VERSIONS = {"2025-11-25", "2025-06-18"}
+_MCP_SUPPORTED_PROTOCOL_VERSIONS: Tuple[str, ...] = (
+    _MCP_STATELESS_PROTOCOL_VERSION,
+    *_MCP_LEGACY_PROTOCOL_VERSIONS,
+)
+_MCP_STRUCTURED_OUTPUT_VERSIONS = {"2026-07-28", "2025-11-25", "2025-06-18"}
+_MCP_DISCOVER_TTL_MS = 300_000
+_MCP_TOOLS_LIST_TTL_MS = 300_000
+_MCP_SERVER_INFO: Dict[str, str] = {"name": "flow2api", "version": "1.0.0"}
+_MCP_SERVER_CAPABILITIES: Dict[str, Any] = {
+    "prompts": {"listChanged": False},
+    "resources": {"listChanged": False, "subscribe": False},
+    "tools": {"listChanged": False},
+}
 
 _CONTROL_AND_BIDI_RE = re.compile(
     r"(?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200d\ufeff\u202a-\u202e\u2066-\u2069])"
@@ -1165,8 +1178,16 @@ def _mcp_jsonrpc_result(req_id: Any, result: Any) -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
 
-def _mcp_jsonrpc_error(req_id: Any, code: int, message: str) -> Dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+def _mcp_jsonrpc_error(
+    req_id: Any,
+    code: int,
+    message: str,
+    data: Any = None,
+) -> Dict[str, Any]:
+    err: Dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": req_id, "error": err}
 
 
 def _canonical_json_response(content: Any, *, status_code: int = 200) -> Response:
@@ -2207,11 +2228,101 @@ def _render_mcp_prompt(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     raise KeyError(name)
 
 
-def _resolve_request_protocol_version(raw_request: Request) -> str:
+def _validate_mcp_protocol_envelope(
+    method: str,
+    params: Dict[str, Any],
+    raw_request: Request,
+) -> Tuple[Optional[Dict[str, Any]], str, bool]:
+    """Validate dual-era MCP protocol versions (<= 2025-11-25 and stateless 2026-07-28).
+
+    Returns (error_payload_or_none, resolved_version, is_stateless_2026).
+    """
     hdr = str(raw_request.headers.get("mcp-protocol-version") or "").strip()
-    if hdr in _MCP_SUPPORTED_PROTOCOL_VERSIONS:
-        return hdr
-    return _MCP_PROTOCOL_VERSION
+    if hdr and hdr not in _MCP_SUPPORTED_PROTOCOL_VERSIONS:
+        safe_req = _sanitize_error_fragment(hdr, 64)
+        return (
+            {
+                "code": -32022,
+                "message": (
+                    f"Unsupported protocol version '{safe_req}'. "
+                    f"Supported versions: {', '.join(_MCP_SUPPORTED_PROTOCOL_VERSIONS)}."
+                ),
+                "data": {
+                    "supported": list(_MCP_SUPPORTED_PROTOCOL_VERSIONS),
+                    "requested": safe_req,
+                },
+            },
+            _MCP_PROTOCOL_VERSION,
+            False,
+        )
+
+    meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+    has_meta_ver = "io.modelcontextprotocol/protocolVersion" in meta
+    raw_meta_ver = meta.get("io.modelcontextprotocol/protocolVersion") if has_meta_ver else None
+    if has_meta_ver:
+        if not isinstance(raw_meta_ver, str) or raw_meta_ver not in _MCP_SUPPORTED_PROTOCOL_VERSIONS:
+            safe_req = _sanitize_error_fragment(raw_meta_ver, 64)
+            return (
+                {
+                    "code": -32022,
+                    "message": (
+                        f"Unsupported protocol version '{safe_req}'. "
+                        f"Supported versions: {', '.join(_MCP_SUPPORTED_PROTOCOL_VERSIONS)}."
+                    ),
+                    "data": {
+                        "supported": list(_MCP_SUPPORTED_PROTOCOL_VERSIONS),
+                        "requested": safe_req,
+                    },
+                },
+                _MCP_PROTOCOL_VERSION,
+                False,
+            )
+
+    is_stateless_2026 = (
+        hdr == _MCP_STATELESS_PROTOCOL_VERSION
+        or raw_meta_ver == _MCP_STATELESS_PROTOCOL_VERSION
+    )
+    if not is_stateless_2026:
+        resolved = hdr or (raw_meta_ver if isinstance(raw_meta_ver, str) else "") or _MCP_PROTOCOL_VERSION
+        return None, resolved, False
+
+    if method == "initialize":
+        return (
+            {
+                "code": -32600,
+                "message": (
+                    "MCP 2026-07-28 is stateless and does not use initialize; "
+                    "call server/discover or tools/* directly, or negotiate <= 2025-11-25 "
+                    "without the 2026-07-28 header."
+                ),
+            },
+            _MCP_STATELESS_PROTOCOL_VERSION,
+            True,
+        )
+    if method == "ping":
+        return None, _MCP_STATELESS_PROTOCOL_VERSION, True
+
+    client_caps = meta.get("io.modelcontextprotocol/clientCapabilities")
+    if raw_meta_ver != _MCP_STATELESS_PROTOCOL_VERSION or not isinstance(client_caps, dict):
+        return (
+            {
+                "code": -32602,
+                "message": (
+                    'MCP 2026-07-28 requests require '
+                    'params._meta["io.modelcontextprotocol/protocolVersion"] = "2026-07-28" '
+                    'and an object params._meta["io.modelcontextprotocol/clientCapabilities"].'
+                ),
+            },
+            _MCP_STATELESS_PROTOCOL_VERSION,
+            True,
+        )
+    return None, _MCP_STATELESS_PROTOCOL_VERSION, True
+
+
+def _with_stateless_result(result: Dict[str, Any], is_stateless_2026: bool) -> Dict[str, Any]:
+    if is_stateless_2026:
+        return {"resultType": "complete", **result}
+    return result
 
 
 _MCP_PROGRESS_INTERVAL_SECONDS: float = 5.0
@@ -2451,6 +2562,7 @@ async def _execute_mcp_tool_envelope(
     raw_request: Request,
     *,
     protocol_version: str,
+    is_stateless_2026: bool = False,
 ) -> Dict[str, Any]:
     try:
         result = await _dispatch_mcp_tool(
@@ -2459,29 +2571,37 @@ async def _execute_mcp_tool_envelope(
             raw_request,
             protocol_version=protocol_version,
         )
-        return _mcp_jsonrpc_result(req_id, result)
+        return _mcp_jsonrpc_result(req_id, _with_stateless_result(result, is_stateless_2026))
     except HTTPException as exc:
-        return _mcp_jsonrpc_result(req_id, _mcp_error_from_http_exception(exc))
+        return _mcp_jsonrpc_result(
+            req_id, _with_stateless_result(_mcp_error_from_http_exception(exc), is_stateless_2026)
+        )
     except PydanticValidationError as exc:
         return _mcp_jsonrpc_result(
             req_id,
-            _mcp_tool_error(
-                "VALIDATION_ERROR",
-                f"Invalid parameter values for '{tool_name}': {_sanitize_error_message(exc, 160)}",
-                retryable=False,
-                fixable=True,
-                retry_hint="Check parameter types and bounds against the tool inputSchema and retry.",
+            _with_stateless_result(
+                _mcp_tool_error(
+                    "VALIDATION_ERROR",
+                    f"Invalid parameter values for '{tool_name}': {_sanitize_error_message(exc, 160)}",
+                    retryable=False,
+                    fixable=True,
+                    retry_hint="Check parameter types and bounds against the tool inputSchema and retry.",
+                ),
+                is_stateless_2026,
             ),
         )
     except Exception as exc:
         debug_logger.log_error(f"[MCP] Unhandled error in tool '{tool_name}': {exc}")
         return _mcp_jsonrpc_result(
             req_id,
-            _mcp_tool_error(
-                "INTERNAL_ERROR",
-                "Internal server error while executing tool.",
-                retryable=True,
-                retry_hint="Retry shortly; if the issue persists, check server health via get_capabilities.",
+            _with_stateless_result(
+                _mcp_tool_error(
+                    "INTERNAL_ERROR",
+                    "Internal server error while executing tool.",
+                    retryable=True,
+                    retry_hint="Retry shortly; if the issue persists, check server health via get_capabilities.",
+                ),
+                is_stateless_2026,
             ),
         )
 
@@ -2520,11 +2640,24 @@ async def mcp_streamable_http_endpoint(
     if method.startswith("notifications/") or not has_id:
         return Response(status_code=202)
 
+    proto_err, req_proto_ver, is_stateless_2026 = _validate_mcp_protocol_envelope(
+        method, params, raw_request
+    )
+    if proto_err is not None:
+        return _canonical_json_response(
+            _mcp_jsonrpc_error(
+                req_id,
+                proto_err["code"],
+                proto_err["message"],
+                proto_err.get("data"),
+            )
+        )
+
     if method == "initialize":
         requested_ver = str(params.get("protocolVersion") or "").strip()
         negotiated_ver = (
             requested_ver
-            if requested_ver in _MCP_SUPPORTED_PROTOCOL_VERSIONS
+            if requested_ver in _MCP_LEGACY_PROTOCOL_VERSIONS
             else _MCP_PROTOCOL_VERSION
         )
         return _canonical_json_response(
@@ -2532,20 +2665,30 @@ async def mcp_streamable_http_endpoint(
                 req_id,
                 {
                     "protocolVersion": negotiated_ver,
-                    "capabilities": {
-                        "tools": {"listChanged": False},
-                        "resources": {"subscribe": False, "listChanged": False},
-                        "prompts": {"listChanged": False},
-                    },
-                    "serverInfo": {"name": "flow2api", "version": "1.0.0"},
+                    "capabilities": _MCP_SERVER_CAPABILITIES,
+                    "serverInfo": _MCP_SERVER_INFO,
+                },
+            )
+        )
+
+    if method == "server/discover":
+        return _canonical_json_response(
+            _mcp_jsonrpc_result(
+                req_id,
+                {
+                    "resultType": "complete",
+                    "protocolVersion": _MCP_STATELESS_PROTOCOL_VERSION,
+                    "supportedVersions": list(_MCP_SUPPORTED_PROTOCOL_VERSIONS),
+                    "serverInfo": _MCP_SERVER_INFO,
+                    "capabilities": _MCP_SERVER_CAPABILITIES,
+                    "ttlMs": _MCP_DISCOVER_TTL_MS,
+                    "cacheScope": "public",
                 },
             )
         )
 
     if method == "ping":
         return _canonical_json_response(_mcp_jsonrpc_result(req_id, {}))
-
-    req_proto_ver = _resolve_request_protocol_version(raw_request)
 
     if method == "resources/list":
         return _canonical_json_response(
@@ -2617,6 +2760,18 @@ async def mcp_streamable_http_endpoint(
             if req_proto_ver in _MCP_STRUCTURED_OUTPUT_VERSIONS
             else _MCP_TOOLS_LEGACY_2025_03
         )
+        if is_stateless_2026:
+            return _canonical_json_response(
+                _mcp_jsonrpc_result(
+                    req_id,
+                    {
+                        "resultType": "complete",
+                        "tools": tools_payload,
+                        "ttlMs": _MCP_TOOLS_LIST_TTL_MS,
+                        "cacheScope": "private",
+                    },
+                )
+            )
         return _canonical_json_response(
             _mcp_jsonrpc_result(req_id, {"tools": tools_payload})
         )
@@ -2672,6 +2827,7 @@ async def mcp_streamable_http_endpoint(
                         tool_args,
                         raw_request,
                         protocol_version=req_proto_ver,
+                        is_stateless_2026=is_stateless_2026,
                     )
                 )
                 try:
@@ -2736,6 +2892,7 @@ async def mcp_streamable_http_endpoint(
             tool_args,
             raw_request,
             protocol_version=req_proto_ver,
+            is_stateless_2026=is_stateless_2026,
         )
         return _canonical_json_response(envelope)
 
