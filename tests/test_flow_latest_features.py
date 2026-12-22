@@ -580,6 +580,46 @@ class Native2KHandlerFallbackTests(unittest.IsolatedAsyncioTestCase):
         )
         handler.flow_client.upsample_image.assert_not_awaited()
 
+    async def test_pending_upsample_polls_until_image_is_ready(self):
+        client = FlowClient(None)
+        url = "https://example.invalid/result.png"
+        client.get_media = AsyncMock(side_effect=[
+            {}, {"image": {"generatedImage": {"fifeUrl": url}}},
+        ])
+        result = await client._poll_async_image_media(
+            project_id="project", media_id="image", poll_interval=0
+        )
+        self.assertEqual(result, url)
+        self.assertEqual(client.get_media.await_count, 2)
+
+    async def test_accepted_image_without_media_does_not_trigger_2k_fallback(self):
+        handler = self._make_handler(PAYGATE_TIER_ONE)
+        client = FlowClient(None)
+        client._frontend_cookie = AsyncMock(return_value="dummy")
+        client._resolve_flow_frontend_cookie_storage = AsyncMock(return_value="dummy")
+        client._get_recaptcha_token = AsyncMock(return_value=("dummy", None))
+        client._notify_browser_captcha_request_finished = AsyncMock()
+        client._current_rpc = AsyncMock(return_value=[[]])
+        handler.flow_client.generate_image.side_effect = client.generate_image
+
+        chunks = [
+            chunk
+            async for chunk in handler.handle_generation(
+                "gemini-3.1-flash-image-thinking-medium-landscape-2k", "a mountain", stream=False
+            )
+        ]
+
+        self.assertIn("no downloadable media", json.loads(chunks[-1])["error"]["message"])
+        handler.flow_client.generate_image.assert_awaited_once()
+        self.assertEqual(
+            handler.flow_client.generate_image.await_args.kwargs.get("image_resolution"),
+            "2k",
+        )
+        client._current_rpc.assert_awaited_once()
+        self.assertEqual(client._current_rpc.await_args.kwargs["rpc_id"], "ogiZ0b")
+        handler.flow_client.upsample_image.assert_not_awaited()
+        handler.token_manager.record_error.assert_not_awaited()
+
     async def test_non_nb3_2k_skips_native_2k_and_uses_sprcad(self):
         non_nb3_cases = [
             ("gemini-3.1-flash-image-landscape-2k", "BELUGA"),

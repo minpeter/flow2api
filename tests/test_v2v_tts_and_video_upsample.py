@@ -204,13 +204,12 @@ class VideoResolutionAndArgumentTests(unittest.TestCase):
         )
         self.assertEqual(rpc_id, "jIps6")
         req = arg_base[0][0]
-        self.assertEqual(len(req), 6)
+        self.assertEqual(len(req), 5)
         self.assertEqual(req[0], [None, "vid-source-1"])
         self.assertEqual(req[1], [None, None, [[["turn day into neon night"]]]])
         self.assertEqual(req[2], "macaron_cookie_edit")
         self.assertEqual(req[3], 2)  # landscape
         self.assertEqual(req[4][4], "SESS-1")  # f5 metadata
-        self.assertIsNone(req[5])  # f6 output_spec
 
         # With reference images only -> len 9, refs at idx 8 (f9)
         _, arg_refs = self.frontend._build_frontend_video_generation_argument(

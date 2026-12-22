@@ -668,6 +668,16 @@ class FlowFrontendMixin:
             return 1
         return cls.IMAGE_NATIVE_RESOLUTION_MAP.get(key)
 
+    @staticmethod
+    def _normalize_image_count(image_count: Optional[Any]) -> int:
+        if image_count is None:
+            return 1
+        try:
+            parsed = int(image_count)
+        except (TypeError, ValueError):
+            return 1
+        return max(1, min(4, parsed))
+
     def _build_frontend_image_generation_argument(
         self,
         *,
@@ -682,6 +692,7 @@ class FlowFrontendMixin:
         segment_edits: Optional[List[Any]] = None,
         image_resolution: Optional[Any] = None,
         count: int = 1,
+        image_count: Optional[int] = None,
         seed: Optional[int] = None,
         character_ids: Optional[List[str]] = None,
         character_entity_id: Optional[str] = None,
@@ -706,8 +717,9 @@ class FlowFrontendMixin:
             formatted_refs.append([media_id, None, None, None, input_type])
             ref_media_ids.append(media_id)
 
+        raw_count = image_count if image_count is not None else count
+        batch_count = self._normalize_image_count(raw_count)
         client_context = self._frontend_project_context(project_id, recaptcha_token)
-        batch_count = max(1, min(4, int(count or 1)))
         aspect_enum = self._map_frontend_image_aspect_ratio(aspect_ratio)
         thinking_enum = self._normalize_thinking_level(thinking_level)
         if thinking_enum is None and formatted_refs:
@@ -796,6 +808,35 @@ class FlowFrontendMixin:
     @staticmethod
     def _frontend_media_reference(media_id: str) -> List[Any]:
         return [None, str(media_id or "").strip()]
+
+    # Flow expresses the source clip range of a video edit in 1/30 s units
+    # (a 5.01 s upload is sent as 0..150 next to its [5, 10000000] duration).
+    FRONTEND_VIDEO_SEGMENT_UNITS_PER_SECOND = 30
+
+    @classmethod
+    def _frontend_video_source_segment(
+        cls,
+        video_media_id: str,
+        duration_seconds: float,
+    ) -> List[Any]:
+        """Source clip of a jIps6 video edit: [_, mediaId, start, end, _, [], duration]."""
+        duration = float(duration_seconds or 0)
+        if duration <= 0:
+            raise ValueError("Video edit requires the source video duration")
+        seconds = int(duration)
+        nanos = int(round((duration - seconds) * 1_000_000_000))
+        end_units = max(
+            1, int(round(duration * cls.FRONTEND_VIDEO_SEGMENT_UNITS_PER_SECOND))
+        )
+        return [
+            None,
+            str(video_media_id or "").strip(),
+            0,
+            end_units,
+            None,
+            [],
+            [seconds, nanos],
+        ]
 
     @staticmethod
     def _frontend_video_resolution(resolution: Optional[str]) -> Optional[int]:
@@ -1676,11 +1717,14 @@ class FlowFrontendMixin:
         resolution: Optional[str] = None,
         output_spec: Optional[Any] = None,
         video_duration_seconds: Optional[float] = None,
+        source_duration_seconds: Optional[float] = None,
         count: int = 1,
         seed: Optional[int] = None,
         character_ids: Optional[List[str]] = None,
         reference_audio_ids: Optional[List[str]] = None,
     ) -> tuple[str, List[Any]]:
+        if video_duration_seconds is None and source_duration_seconds is not None:
+            video_duration_seconds = source_duration_seconds
         entity_refs = encode_entity_references(character_ids)
         audio_refs = encode_audio_references(reference_audio_ids)
         prompt_value = build_structured_prompt_with_mentions(
@@ -1811,20 +1855,10 @@ class FlowFrontendMixin:
                     if str(media_id or "").strip()
                 ]
                 clean_video_id = str(video_media_id or "").strip()
-                if video_duration_seconds is not None and float(video_duration_seconds) > 0:
-                    dur = float(video_duration_seconds)
-                    whole_secs = int(dur)
-                    nanos = int(round((dur - whole_secs) * 1_000_000_000))
-                    end_units = int(round(dur * 1000))
-                    source_segment: List[Any] = [
-                        None,
-                        clean_video_id,
-                        0,
-                        end_units,
-                        None,
-                        [],
-                        [whole_secs, nanos],
-                    ]
+                if video_duration_seconds is not None:
+                    source_segment = self._frontend_video_source_segment(
+                        clean_video_id, video_duration_seconds
+                    )
                 else:
                     source_segment = [None, clean_video_id]
                 request = [
@@ -1833,21 +1867,20 @@ class FlowFrontendMixin:
                     model_key,
                     aspect_value,
                     metadata,
-                    output_spec,
                 ]
-                if references or audio_refs or entity_refs or resolution_spec is not None:
-                    tail = [
-                        None,
-                        None,
-                        references or None,
-                        audio_refs,
-                        entity_refs,
-                        None,
-                        resolution_spec,
-                    ]
-                    while tail and tail[-1] is None:
-                        tail.pop()
-                    request.extend(tail)
+                tail = [
+                    output_spec,
+                    None,
+                    None,
+                    references or None,
+                    audio_refs,
+                    entity_refs,
+                    None,
+                    resolution_spec,
+                ]
+                while tail and tail[-1] is None:
+                    tail.pop()
+                request.extend(tail)
             elif normalized_mode == "upsample":
                 rpc_id = "p0UkFb"
                 request = [

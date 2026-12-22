@@ -364,13 +364,13 @@ class TestP0AuditFixes(unittest.IsolatedAsyncioTestCase):
                 }
             ]
         )
-        prompt, images, v_bytes, v_mime = await (
+        prompt, images = await (
             routes._extract_prompt_and_images_from_gemini_contents(req.contents)
         )
+        source_videos = routes._extract_source_videos_from_gemini_contents(req.contents)
         self.assertEqual(prompt, "make it cinematic")
         self.assertEqual(images, [])
-        self.assertEqual(v_bytes, vid_bytes)
-        self.assertEqual(v_mime, "video/mp4")
+        self.assertEqual(source_videos, [vid_bytes])
 
 
 if __name__ == "__main__":

@@ -59,6 +59,7 @@ from ..services.generation_handler import (
     MAX_TOKEN_FAILOVER_ATTEMPTS,
     MODEL_CONFIG,
     GenerationHandler,
+    source_video_validation_error,
 )
 from ..services.generation_queue import GenerationDrainingError
 from ..services.token_manager import is_fatal_session_auth_error
@@ -248,6 +249,11 @@ def _ensure_model_catalog_cache() -> Dict[str, Any]:
                     if item.get("replacement")
                     else {}
                 ),
+                **(
+                    {"capabilities": {"max_image_variants": 4}}
+                    if (MODEL_CONFIG.get(item["id"]) or {}).get("type") == "image"
+                    else {}
+                ),
             }
             for item in openai_catalog
         ],
@@ -304,10 +310,13 @@ class NormalizedGenerationRequest:
     segment_edits: Optional[List[Any]] = None
     aspect_ratio_override: Optional[str] = None
     count: int = 1
+    image_count: Optional[int] = None
+    separate_image_choices: bool = False
     seed: Optional[int] = None
     video_bytes: Optional[bytes] = None
     video_mime_type: Optional[str] = None
     video_duration_seconds: Optional[float] = None
+    source_videos: Optional[List[bytes]] = None
     requested_model: Optional[str] = None
     project_id: Optional[str] = None
     project_name: Optional[str] = None
@@ -356,7 +365,7 @@ def _get_gemini_model_catalog() -> Dict[str, str]:
 
 def _build_gemini_model_resource(model_id: str, description: str) -> Dict[str, Any]:
     """Build a Gemini-compatible model resource payload."""
-    return {
+    resource: Dict[str, Any] = {
         "name": f"models/{model_id}",
         "displayName": model_id,
         "description": description,
@@ -368,6 +377,9 @@ def _build_gemini_model_resource(model_id: str, description: str) -> Dict[str, A
             "streamGenerateContent",
         ],
     }
+    if (MODEL_CONFIG.get(model_id) or {}).get("type") == "image":
+        resource["maxCandidateCount"] = 4
+    return resource
 
 
 MAX_IMAGE_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -1085,7 +1097,7 @@ async def _append_openai_reference_images(
 
 async def _extract_prompt_and_images_from_gemini_contents(
     contents: List[GeminiContent],
-) -> tuple[str, List[bytes], Optional[bytes], Optional[str]]:
+) -> tuple[str, List[bytes]]:
     if not contents:
         raise HTTPException(status_code=400, detail="contents cannot be empty")
 
@@ -1100,8 +1112,6 @@ async def _extract_prompt_and_images_from_gemini_contents(
 
     prompt_parts: List[str] = []
     images: List[bytes] = []
-    video_bytes: Optional[bytes] = None
-    video_mime_type: Optional[str] = None
 
     for part in target_content.parts:
         if part.text:
@@ -1110,12 +1120,10 @@ async def _extract_prompt_and_images_from_gemini_contents(
                 prompt_parts.append(text)
         elif part.inlineData is not None:
             mime_type = part.inlineData.mimeType.lower()
+            if mime_type.startswith("video/"):
+                continue  # collected by _extract_source_videos_from_gemini_contents
             if mime_type.startswith("image/"):
                 images.append(base64.b64decode(part.inlineData.data))
-            elif mime_type.startswith("video/"):
-                if video_bytes is None:
-                    video_bytes = base64.b64decode(part.inlineData.data)
-                    video_mime_type = mime_type
             else:
                 raise HTTPException(
                     status_code=400,
@@ -1134,7 +1142,42 @@ async def _extract_prompt_and_images_from_gemini_contents(
             images.append(await _load_image_bytes_from_uri(part.fileData.fileUri))
 
     prompt = "\n".join(part for part in prompt_parts if part).strip()
-    return prompt, images, video_bytes, video_mime_type
+    return prompt, images
+
+
+def _extract_source_videos_from_gemini_contents(
+    contents: List[GeminiContent],
+) -> List[bytes]:
+    """Inline video parts of the last user turn: the source clip of an Omni video edit."""
+    if not contents:
+        return []
+    target_content = next(
+        (
+            content
+            for content in reversed(contents)
+            if (content.role or "user") == "user"
+        ),
+        contents[-1],
+    )
+    videos = []
+    for part in target_content.parts:
+        data = part.inlineData
+        if not data or not data.mimeType.lower().startswith("video/"):
+            continue
+        try:
+            video = base64.b64decode(data.data, validate=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="源视频的 Base64 编码无效。") from exc
+        if not video:
+            raise HTTPException(status_code=400, detail="源视频不能为空。")
+        videos.append(video)
+    return videos
+
+
+def _validate_source_videos(model: str, source_videos: List[bytes]) -> None:
+    error = source_video_validation_error(MODEL_CONFIG.get(model) or {}, len(source_videos))
+    if error:
+        raise HTTPException(status_code=400, detail=error)
 
 
 def _extract_gemini_video_media_id(
@@ -1223,6 +1266,13 @@ def _get_request_base_url(request: Request) -> Optional[str]:
 
     proto = forwarded_proto or request.url.scheme or "http"
     return f"{proto}://{host}"
+
+
+def _request_generation_extras(request: Any) -> Dict[str, Any]:
+    try:
+        return extract_generation_extras(request)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _extract_request_count_and_seed(request: Any) -> tuple[int, Optional[int]]:
@@ -1329,9 +1379,11 @@ def _extract_request_count_and_seed(request: Any) -> tuple[int, Optional[int]]:
 async def _normalize_openai_request(
     request: ChatCompletionRequest,
 ) -> NormalizedGenerationRequest:
-    extras = extract_generation_extras(request)
+    extras = _request_generation_extras(request)
     count, seed = _extract_request_count_and_seed(request)
     project_id, project_name = _extract_project_targeting(request)
+    project_id = extras.get("project_id") or project_id
+    project_name = extras.get("project_name") or project_name
     character_ids, reference_audio_ids = _extract_character_and_audio_refs_from_request(
         request
     )
@@ -1368,7 +1420,9 @@ async def _normalize_openai_request(
             thinking_level=extras.get("thinking_level"),
             segment_edits=extras.get("segment_edits"),
             aspect_ratio_override=extras.get("aspect_ratio"),
-            count=count,
+            count=extras["image_count"] if extras.get("image_count") is not None else count,
+            image_count=extras.get("image_count"),
+            separate_image_choices=extras["separate_image_choices"],
             seed=seed,
             video_bytes=video_bytes,
             video_mime_type=video_mime_type,
@@ -1387,6 +1441,10 @@ async def _normalize_openai_request(
         normalized = await _normalize_gemini_request(request.model, gemini_request)
         normalized.messages = request.messages
         normalized.requested_model = request.model
+        if extras.get("image_count") is not None:
+            normalized.image_count = extras["image_count"]
+            normalized.count = extras["image_count"]
+            normalized.separate_image_choices = extras["separate_image_choices"]
         if not normalized.project_id:
             normalized.project_id = project_id
         if not normalized.project_name:
@@ -1404,14 +1462,29 @@ async def _normalize_gemini_request(
     model: str,
     request: GeminiGenerateContentRequest,
 ) -> NormalizedGenerationRequest:
-    prompt, images, video_bytes, video_mime_type = (
-        await _extract_prompt_and_images_from_gemini_contents(request.contents)
+    extras = _request_generation_extras(request)
+    prompt, images = await _extract_prompt_and_images_from_gemini_contents(
+        request.contents
     )
     video_media_id = _extract_gemini_video_media_id(request, request.contents)
+    source_videos = _extract_source_videos_from_gemini_contents(request.contents)
+    video_bytes = source_videos[0] if source_videos else None
+    video_mime_type: Optional[str] = None
+    if video_bytes is not None:
+        target_content = next(
+            (c for c in reversed(request.contents) if (c.role or "user") == "user"),
+            request.contents[-1],
+        )
+        for part in target_content.parts:
+            if part.inlineData is not None and part.inlineData.mimeType.lower().startswith("video/"):
+                video_mime_type = part.inlineData.mimeType.lower()
+                break
     resolved_model = _resolve_request_model(model, request, images=images)
-    extras = extract_generation_extras(request)
+    _validate_source_videos(resolved_model, source_videos)
     count, seed = _extract_request_count_and_seed(request)
     project_id, project_name = _extract_project_targeting(request)
+    project_id = extras.get("project_id") or project_id
+    project_name = extras.get("project_name") or project_name
     character_ids, reference_audio_ids = _extract_character_and_audio_refs_from_request(
         request
     )
@@ -1442,10 +1515,13 @@ async def _normalize_gemini_request(
         thinking_level=extras.get("thinking_level"),
         segment_edits=extras.get("segment_edits"),
         aspect_ratio_override=extras.get("aspect_ratio"),
-        count=count,
+        count=extras["image_count"] if extras.get("image_count") is not None else count,
+        image_count=extras.get("image_count"),
+        separate_image_choices=extras["separate_image_choices"],
         seed=seed,
         video_bytes=video_bytes,
         video_mime_type=video_mime_type,
+        source_videos=source_videos or None,
         requested_model=model,
         project_id=project_id,
         project_name=project_name,
@@ -1488,10 +1564,12 @@ async def _collect_non_stream_result(
     segment_edits: Optional[List[Any]] = None,
     aspect_ratio_override: Optional[str] = None,
     count: int = 1,
+    image_count: Optional[int] = None,
     seed: Optional[int] = None,
     video_bytes: Optional[bytes] = None,
     video_mime_type: Optional[str] = None,
     video_duration_seconds: Optional[float] = None,
+    source_videos: Optional[List[bytes]] = None,
     requested_model: Optional[str] = None,
     project_id_override: Optional[str] = None,
     project_name_override: Optional[str] = None,
@@ -1503,12 +1581,16 @@ async def _collect_non_stream_result(
     handler = _ensure_generation_handler()
     result = None
     extra_kwargs: Dict[str, Any] = {}
+    if source_videos:
+        extra_kwargs["source_videos"] = source_videos
     if thinking_level is not None:
         extra_kwargs["thinking_level"] = thinking_level
     if segment_edits is not None:
         extra_kwargs["segment_edits"] = segment_edits
     if aspect_ratio_override is not None:
         extra_kwargs["aspect_ratio_override"] = aspect_ratio_override
+    if image_count is not None:
+        extra_kwargs["image_count"] = image_count
     if count and int(count) > 1:
         extra_kwargs["count"] = int(count)
     if seed is not None:
@@ -1678,6 +1760,21 @@ def _get_deprecated_model_error(model: str) -> Optional[str]:
     return None
 
 
+def _deprecated_model_response(model: str, *, gemini: bool) -> Optional[JSONResponse]:
+    message = _get_deprecated_model_error(model)
+    if not message:
+        return None
+    content = _build_gemini_error_payload(410, message) if gemini else {
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "code": "model_deprecated",
+        }
+    }
+    return JSONResponse(status_code=410, content=content)
+
+
+
 def _build_gemini_error_response_from_handler(payload: Dict[str, Any]) -> JSONResponse:
     error = payload.get("error", {})
     status_code = _get_error_status_code(payload)
@@ -1822,6 +1919,28 @@ async def _build_gemini_parts_from_output(output: str) -> List[Dict[str, Any]]:
     return [{"text": output}]
 
 
+def _expand_image_choices(
+    payload: Dict[str, Any], normalized: NormalizedGenerationRequest
+) -> None:
+    """Keep native multi-image parts grouped unless independent candidates were requested."""
+    if not normalized.separate_image_choices or (
+        MODEL_CONFIG.get(normalized.model, {}).get("type") != "image"
+    ):
+        return
+    choices = payload.get("choices", [])
+    if len(choices) != 1 or choices[0].get("finish_reason") != "stop":
+        return
+    choice = choices[0]
+    key = "delta" if "delta" in choice else "message"
+    message = choice[key]
+    images = message["content"].split("\n\n")
+    if len(images) > 1 and all(MARKDOWN_IMAGE_RE.fullmatch(image) for image in images):
+        payload["choices"] = [
+            {**choice, "index": index, key: {"role": "assistant", "content": image}}
+            for index, image in enumerate(images)
+        ]
+
+
 async def _build_gemini_success_payload(
     payload: Dict[str, Any],
     response_model: str,
@@ -1835,42 +1954,22 @@ async def _build_gemini_success_payload(
         "candidatesTokenCount": completion_tokens,
         "totalTokenCount": total_tokens,
     }
-
-    choices = payload.get("choices") or []
-    if len(choices) > 1:
-        candidates: List[Dict[str, Any]] = []
-        for idx, choice in enumerate(choices):
-            msg = choice.get("message", {}) if isinstance(choice, dict) else {}
-            text = msg.get("content", "") if isinstance(msg, dict) else ""
-            candidates.append(
-                {
-                    "content": {
-                        "role": "model",
-                        "parts": await _build_gemini_parts_from_output(
-                            text if isinstance(text, str) else ""
-                        ),
-                    },
-                    "finishReason": "STOP",
-                    "index": idx,
-                }
-            )
-        return {
-            "candidates": candidates,
-            "modelVersion": response_model,
-            "usageMetadata": usage_metadata,
-        }
-
-    output = _extract_openai_message_content(payload)
+    choices = payload.get("choices") or [
+        {"message": {"content": payload.get("result", "")}}
+    ]
     return {
         "candidates": [
             {
                 "content": {
                     "role": "model",
-                    "parts": await _build_gemini_parts_from_output(output),
+                    "parts": await _build_gemini_parts_from_output(
+                        choice["message"]["content"]
+                    ),
                 },
                 "finishReason": "STOP",
-                "index": 0,
+                "index": choice.get("index", index),
             }
+            for index, choice in enumerate(choices)
         ],
         "modelVersion": response_model,
         "usageMetadata": usage_metadata,
@@ -1892,31 +1991,25 @@ async def _convert_openai_stream_chunk_to_gemini_event(
     payload: Dict[str, Any],
     response_model: str,
 ) -> Optional[str]:
-    choices = payload.get("choices", [])
-    if not choices:
+    candidates = []
+    for index, choice in enumerate(payload.get("choices", [])):
+        delta = choice.get("delta", {})
+        text = delta.get("reasoning_content") or delta.get("content") or ""
+        finish_reason = _normalize_finish_reason(choice.get("finish_reason"))
+        candidate: Dict[str, Any] = {"index": choice.get("index", index)}
+        if text:
+            candidate["content"] = {
+                "role": "model",
+                "parts": await _build_gemini_parts_from_output(text),
+            }
+        if finish_reason:
+            candidate["finishReason"] = finish_reason
+        if text or finish_reason:
+            candidates.append(candidate)
+
+    if not candidates:
         return None
-
-    choice = choices[0]
-    delta = choice.get("delta", {})
-    text = delta.get("reasoning_content") or delta.get("content") or ""
-    finish_reason = _normalize_finish_reason(choice.get("finish_reason"))
-
-    candidate: Dict[str, Any] = {"index": choice.get("index", 0)}
-    if text:
-        candidate["content"] = {
-            "role": "model",
-            "parts": await _build_gemini_parts_from_output(text),
-        }
-    if finish_reason:
-        candidate["finishReason"] = finish_reason
-
-    if len(candidate) == 1:
-        return None
-
-    chunk = {
-        "candidates": [candidate],
-        "modelVersion": response_model,
-    }
+    chunk = {"candidates": candidates, "modelVersion": response_model}
     return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
 
 
@@ -1994,12 +2087,16 @@ async def _iter_with_keepalive(
 
 def _build_stream_extra_kwargs(normalized: NormalizedGenerationRequest) -> Dict[str, Any]:
     extra_kwargs: Dict[str, Any] = {}
+    if normalized.source_videos:
+        extra_kwargs["source_videos"] = normalized.source_videos
     if normalized.thinking_level is not None:
         extra_kwargs["thinking_level"] = normalized.thinking_level
     if normalized.segment_edits is not None:
         extra_kwargs["segment_edits"] = normalized.segment_edits
     if normalized.aspect_ratio_override is not None:
         extra_kwargs["aspect_ratio_override"] = normalized.aspect_ratio_override
+    if normalized.image_count is not None:
+        extra_kwargs["image_count"] = normalized.image_count
     if normalized.count and normalized.count > 1:
         extra_kwargs["count"] = normalized.count
     if normalized.seed is not None:
@@ -2021,6 +2118,12 @@ def _build_stream_extra_kwargs(normalized: NormalizedGenerationRequest) -> Dict[
     if normalized.reference_audio_ids:
         extra_kwargs["reference_audio_ids"] = normalized.reference_audio_ids
     return extra_kwargs
+
+
+def _parse_stream_payload(chunk: str, normalized: NormalizedGenerationRequest):
+    payload = _parse_handler_result(chunk.removeprefix("data: ").strip())
+    _expand_image_choices(payload, normalized)
+    return payload
 
 
 async def _iterate_openai_stream(
@@ -2046,11 +2149,13 @@ async def _iterate_openai_stream(
             if is_keepalive:
                 yield chunk
                 continue
-            if chunk.startswith("data: "):
+            if chunk.startswith("data: ") and not normalized.separate_image_choices:
                 yield chunk
                 continue
-
-            payload = _parse_handler_result(chunk)
+            if chunk.strip() == "data: [DONE]":
+                yield chunk
+                continue
+            payload = _parse_stream_payload(chunk, normalized)
             yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
         else:
             if raw_request is not None:
@@ -2090,7 +2195,7 @@ async def _iterate_gemini_stream(
                 payload_text = chunk[6:].strip()
                 if payload_text == "[DONE]":
                     continue
-                payload = _parse_handler_result(payload_text)
+                payload = _parse_stream_payload(chunk, normalized)
                 if "error" in payload:
                     yield (
                         f"data: {json.dumps(_build_gemini_error_payload(_get_error_status_code(payload), payload['error'].get('message', 'Generation failed')), ensure_ascii=False)}\n\n"
@@ -2105,7 +2210,7 @@ async def _iterate_gemini_stream(
                     yield event
                 continue
 
-            payload = _parse_handler_result(chunk)
+            payload = _parse_stream_payload(chunk, normalized)
             if "error" in payload:
                 yield (
                     f"data: {json.dumps(_build_gemini_error_payload(_get_error_status_code(payload), payload['error'].get('message', 'Generation failed')), ensure_ascii=False)}\n\n"
@@ -2651,22 +2756,14 @@ async def create_chat_completion(
     if drain_err is not None:
         return _build_openai_drain_response(drain_err)
     try:
+        deprecated = _deprecated_model_response(request.model, gemini=False)
+        if deprecated:
+            return deprecated
         normalized = await _normalize_openai_request(request)
-        deprecated_msg = (
-            _get_deprecated_model_error(normalized.model)
-            or _get_deprecated_model_error(request.model)
-        )
-        if deprecated_msg:
-            return JSONResponse(
-                status_code=410,
-                content={
-                    "error": {
-                        "message": deprecated_msg,
-                        "type": "invalid_request_error",
-                        "code": "model_deprecated",
-                    }
-                },
-            )
+        if normalized.model != request.model:
+            deprecated = _deprecated_model_response(normalized.model, gemini=False)
+            if deprecated:
+                return deprecated
         audio_msg = (
             _get_audio_model_error(normalized.model)
             or _get_audio_model_error(request.model)
@@ -2699,10 +2796,12 @@ async def create_chat_completion(
                     normalized.images,
                     base_url_override=request_base_url,
                     video_media_id=normalized.video_media_id,
+                    source_videos=normalized.source_videos,
                     thinking_level=normalized.thinking_level,
                     segment_edits=normalized.segment_edits,
                     aspect_ratio_override=normalized.aspect_ratio_override,
                     count=normalized.count,
+                    image_count=normalized.image_count,
                     seed=normalized.seed,
                     video_bytes=normalized.video_bytes,
                     video_mime_type=normalized.video_mime_type,
@@ -2715,6 +2814,7 @@ async def create_chat_completion(
                     raw_request=raw_request,
                 )
             )
+            _expand_image_choices(payload, normalized)
             if isinstance(payload, dict) and "error" not in payload and payload.get("id"):
                 _record_generation_result_cache(str(payload["id"]), payload)
             return _build_openai_json_response(payload)
@@ -3367,16 +3467,14 @@ async def generate_content(
     if drain_err is not None:
         return _build_gemini_drain_response(drain_err)
     try:
+        deprecated = _deprecated_model_response(model, gemini=True)
+        if deprecated:
+            return deprecated
         normalized = await _normalize_gemini_request(model, request)
-        deprecated_msg = (
-            _get_deprecated_model_error(normalized.model)
-            or _get_deprecated_model_error(model)
-        )
-        if deprecated_msg:
-            return JSONResponse(
-                status_code=410,
-                content=_build_gemini_error_payload(410, deprecated_msg),
-            )
+        if normalized.model != model:
+            deprecated = _deprecated_model_response(normalized.model, gemini=True)
+            if deprecated:
+                return deprecated
         audio_msg = (
             _get_audio_model_error(normalized.model)
             or _get_audio_model_error(model)
@@ -3397,10 +3495,12 @@ async def generate_content(
                         normalized.images,
                         base_url_override=request_base_url,
                         video_media_id=normalized.video_media_id,
+                        source_videos=normalized.source_videos,
                         thinking_level=normalized.thinking_level,
                         segment_edits=normalized.segment_edits,
                         aspect_ratio_override=normalized.aspect_ratio_override,
                         count=normalized.count,
+                        image_count=normalized.image_count,
                         seed=normalized.seed,
                         video_bytes=normalized.video_bytes,
                         video_mime_type=normalized.video_mime_type,
@@ -3417,6 +3517,7 @@ async def generate_content(
             if "error" in payload:
                 return _build_gemini_error_response_from_handler(payload)
 
+            _expand_image_choices(payload, normalized)
             return JSONResponse(
                 content=await _build_gemini_success_payload(payload, normalized.model)
             )
@@ -3460,16 +3561,14 @@ async def stream_generate_content(
     if drain_err is not None:
         return _build_gemini_drain_response(drain_err)
     try:
+        deprecated = _deprecated_model_response(model, gemini=True)
+        if deprecated:
+            return deprecated
         normalized = await _normalize_gemini_request(model, request)
-        deprecated_msg = (
-            _get_deprecated_model_error(normalized.model)
-            or _get_deprecated_model_error(model)
-        )
-        if deprecated_msg:
-            return JSONResponse(
-                status_code=410,
-                content=_build_gemini_error_payload(410, deprecated_msg),
-            )
+        if normalized.model != model:
+            deprecated = _deprecated_model_response(normalized.model, gemini=True)
+            if deprecated:
+                return deprecated
         audio_msg = (
             _get_audio_model_error(normalized.model)
             or _get_audio_model_error(model)
@@ -3570,8 +3669,11 @@ class FlowMediaDeleteRequest(BaseModel):
 
 
 class FlowProjectCreateRequest(BaseModel):
+    name: Optional[str] = None
     title: Optional[str] = None
+    token_id: Optional[int] = None
     tokenId: Optional[int] = None
+    reuse_if_exists: bool = True
 
 
 class FlowProjectRenameRequest(BaseModel):
@@ -4514,7 +4616,7 @@ async def flow_edit_video(
                     video_bytes, mime_type, filename = video_upload_payload
                     if hasattr(handler, "_refresh_token_credentials_snapshot"):
                         await handler._refresh_token_credentials_snapshot(token)
-                    attempt_source_media_id = await handler.flow_client.upload_video(
+                    uploaded_video = await handler.flow_client.upload_video(
                         token.at,
                         video_bytes,
                         project_id=project_id,
@@ -4524,6 +4626,11 @@ async def flow_edit_video(
                         trim_end_ms=trim_end_ms,
                         token_id=token.id,
                         google_cookies=getattr(token, "google_cookies", None),
+                    )
+                    attempt_source_media_id = (
+                        uploaded_video.get("mediaId")
+                        if isinstance(uploaded_video, dict)
+                        else uploaded_video
                     )
                     if hasattr(handler, "_record_video_media_origin"):
                         await handler._record_video_media_origin(
@@ -4786,7 +4893,6 @@ async def flow_get_media(
                 await handler.token_manager.persist_rotated_cookies(token)
             except Exception:
                 pass
-
     return {
         "mediaId": result.get("name") or normalized_id,
         "projectId": result.get("projectId") or resolved_project_id or "",
@@ -5007,17 +5113,44 @@ async def flow_restore_media_batch(
 
 
 @router.get("/v1/flow/projects")
-async def flow_list_projects(
+async def list_flow_projects(
     token_id: Optional[int] = Query(None),
     api_key: str = Depends(verify_api_key_flexible),
 ):
     """List known active Flow projects across active tokens."""
     handler = _ensure_generation_handler()
     db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
+    projects: List[Dict[str, Any]] = []
+    items: List[Dict[str, Any]] = []
+
+    if inspect.iscoroutinefunction(
+        getattr(handler.token_manager, "list_token_projects", None)
+    ):
+        maybe_projects = await handler.token_manager.list_token_projects(token_id=token_id)
+        if isinstance(maybe_projects, list):
+            projects = maybe_projects
+            for entry in projects:
+                items.append(
+                    {
+                        "projectId": entry.get("project_id"),
+                        "projectName": entry.get("project_name"),
+                        "tokenId": entry.get("token_id"),
+                        "toolName": entry.get("tool_name", "PINHOLE"),
+                        "isActive": True,
+                        "isCurrent": bool(entry.get("is_current", False)),
+                        "createdAt": entry.get("created_at"),
+                    }
+                )
+            return {
+                "object": "list",
+                "data": items,
+                "projects": projects,
+                "count": len(projects),
+            }
+
     if db is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
 
-    items: List[Dict[str, Any]] = []
     if token_id is not None:
         token_ids = [int(token_id)]
     else:
@@ -5025,10 +5158,15 @@ async def flow_list_projects(
         token_ids = [int(t.id) for t in tokens if getattr(t, "id", None) is not None]
 
     for tid in token_ids:
-        projects = await db.get_projects_by_token(tid)
-        for proj in projects:
+        db_projects = await db.get_projects_by_token(tid)
+        for proj in db_projects:
             if not getattr(proj, "is_active", True):
                 continue
+            created_at = (
+                proj.created_at.isoformat()
+                if getattr(proj, "created_at", None) is not None
+                else None
+            )
             items.append(
                 {
                     "projectId": proj.project_id,
@@ -5036,24 +5174,74 @@ async def flow_list_projects(
                     "tokenId": proj.token_id,
                     "toolName": getattr(proj, "tool_name", "PINHOLE"),
                     "isActive": bool(getattr(proj, "is_active", True)),
-                    "createdAt": (
-                        proj.created_at.isoformat()
-                        if getattr(proj, "created_at", None) is not None
-                        else None
-                    ),
+                    "createdAt": created_at,
                 }
             )
-    return {"object": "list", "data": items, "count": len(items)}
+            projects.append(
+                {
+                    "project_id": proj.project_id,
+                    "project_name": proj.project_name,
+                    "token_id": proj.token_id,
+                    "is_current": False,
+                }
+            )
+    return {"object": "list", "data": items, "projects": projects, "count": len(items)}
+
+
+flow_list_projects = list_flow_projects
 
 
 @router.post("/v1/flow/projects")
-async def flow_create_project(
+async def create_flow_project(
     request: FlowProjectCreateRequest,
     api_key: str = Depends(verify_api_key_flexible),
 ):
-    """Create a new Flow project via jHPbke."""
+    """Create a named Flow project (or reuse an existing one with the same name)."""
+    handler = _ensure_generation_handler()
+    if request.name is not None:
+        name = str(request.name or "").strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="Project name cannot be empty")
+        token_id = request.token_id if request.token_id is not None else request.tokenId
+        if token_id is None:
+            existing = None
+            if request.reuse_if_exists:
+                try:
+                    existing = await handler.token_manager.find_generation_project(None, name)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            token = await handler.load_balancer.select_token(
+                for_image_generation=True,
+                required_token_id=existing.token_id if existing else None,
+            )
+            if not token:
+                raise HTTPException(status_code=503, detail="No active Flow tokens available")
+            token_id = token.id
+        else:
+            token = await handler.token_manager.get_token(token_id)
+            if token is None:
+                raise HTTPException(status_code=404, detail="Flow account not found")
+            if not token.is_active:
+                raise HTTPException(status_code=409, detail="Flow account is inactive")
+        project_id, project_name, created = await handler.token_manager.resolve_or_create_project(
+            token_id,
+            project_name=name,
+            reuse_if_exists=request.reuse_if_exists,
+        )
+        return {
+            "project_id": project_id,
+            "project_name": project_name,
+            "token_id": token_id,
+            "created": created,
+            "projectId": project_id,
+            "title": project_name,
+            "tokenId": token_id,
+            "frontendRpc": "jHPbke",
+        }
+
     title = str(request.title or "").strip() or f"Flow2API Project {int(time.time())}"
-    handler, token, _ = await _select_flow_control_context(token_id=request.tokenId)
+    explicit_tid = request.tokenId if request.tokenId is not None else request.token_id
+    handler, token, _ = await _select_flow_control_context(token_id=explicit_tid)
     try:
         if hasattr(handler, "_refresh_token_credentials_snapshot"):
             await handler._refresh_token_credentials_snapshot(token)
@@ -5079,7 +5267,14 @@ async def flow_create_project(
         "title": title,
         "tokenId": token.id,
         "frontendRpc": "jHPbke",
+        "project_id": created_project_id,
+        "project_name": title,
+        "token_id": token.id,
+        "created": True,
     }
+
+
+flow_create_project = create_flow_project
 
 
 @router.delete("/v1/flow/projects/{project_id}")

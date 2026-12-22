@@ -1020,8 +1020,12 @@ class LoadBalancer:
         preferred_tiebreak_token_id: Optional[int] = None,
         skip_quota_exhausted: bool = False,
         allow_quota_probe: bool = False,
+        required_token_id: Optional[int] = None,
     ) -> Optional[Token]:
-        """Select a token using load-, health-, tier-, LRU-, and quota-window-aware balancing."""
+        """Select a token using load-, health-, tier-, LRU-, and quota-window-aware balancing.
+
+        When required_token_id is set, only the account owning the selected project is considered.
+        """
         debug_logger.log_info(
             f"[LOAD_BALANCER] 开始选择Token (图片生成={for_image_generation}, "
             f"视频生成={for_video_generation}, 模型={model}, 预占槽位={reserve})"
@@ -1047,6 +1051,8 @@ class LoadBalancer:
         soft_cap_hard_pause = _env_bool("FLOW2API_SOFT_CAP_HARD_PAUSE", False)
 
         for token in active_tokens:
+            if required_token_id is not None and token.id != required_token_id:
+                continue
             if token.id in excluded:
                 filtered_reasons[token.id] = "本次请求已失败过"
                 continue

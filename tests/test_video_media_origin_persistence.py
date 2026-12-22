@@ -198,7 +198,7 @@ class VideoMediaOriginPersistenceTests(unittest.IsolatedAsyncioTestCase):
             captured["select_kwargs"] = kwargs
             return SimpleNamespace(
                 id=3,
-                email="minpeter.labs@gmail.com",
+                email="video-owner@example.com",
                 is_active=True,
                 credits=25000,
                 user_paygate_tier="PAYGATE_TIER_TWO",

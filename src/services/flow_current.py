@@ -7,11 +7,12 @@ the retired Labs tRPC and AI Sandbox REST endpoints.
 
 import asyncio
 import base64
+import json
 import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import quote, urljoin, urlparse
 
 from curl_cffi import CurlInfo, CurlOpt
@@ -25,6 +26,12 @@ from .browser_cookie_utils import (
 )
 from .flow_cookies import FlowCookieJar
 from . import flow_entities as _flow_entities
+
+FLOW_VIDEO_UPLOAD_URL = "https://flow.google.com/upload/v1/flow/upload/video/{project_id}"
+# Flow media status codes seen on as29s/jwpduf records: 1 = processing, 3 = ready.
+FLOW_MEDIA_STATUS_READY = 3
+FLOW_VIDEO_UPLOAD_READY_TIMEOUT_SECONDS = 180
+FLOW_VIDEO_UPLOAD_POLL_INTERVAL_SECONDS = 2.0
 
 # 视频提交被 PUBLIC_ERROR_UNUSUAL_ACTIVITY 拒绝时，同账号最多再重试的次数；
 # 之后交给上层切换账号（同账号同 IP 立刻重试大概率仍被风控）。
@@ -831,6 +838,209 @@ class CurrentFlowClientMixin:
                 else:
                     await self._notify_browser_captcha_request_finished(browser_id)
 
+    # ========== Video upload (Omni video edit source) ==========
+
+    @staticmethod
+    def _flow_video_upload_headers(command: str, extra: Dict[str, str]) -> Dict[str, str]:
+        """Headers of flow.google.com's resumable video upload (cookie-authenticated)."""
+        headers = {
+            "Accept": "*/*",
+            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+            "Origin": "https://flow.google.com",
+            "Referer": "https://flow.google.com/",
+            "sec-fetch-dest": "empty",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-site": "same-origin",
+            "X-Goog-Upload-Command": command,
+        }
+        headers.update(extra)
+        return headers
+
+    @staticmethod
+    def _parse_flow_duration_seconds(value: Any) -> Optional[float]:
+        """Parse Flow durations given as "5s"/"5.01s" or [seconds, nanos]."""
+        if isinstance(value, str):
+            match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)s\s*", value)
+            return float(match.group(1)) if match else None
+        if isinstance(value, list) and value and isinstance(value[0], (int, float)):
+            nanos = value[1] if len(value) > 1 and isinstance(value[1], (int, float)) else 0
+            return float(value[0]) + float(nanos) / 1_000_000_000
+        return None
+
+    @classmethod
+    def _parse_flow_video_upload_response(cls, text: str) -> Dict[str, Any]:
+        """Parse the finalize response of a resumable video upload."""
+        try:
+            body = json.loads(text)
+        except (TypeError, ValueError) as error:
+            raise RuntimeError("Flow video upload returned a non-JSON response") from error
+        media = body.get("media") if isinstance(body, dict) else None
+        media = media if isinstance(media, dict) else {}
+        media_id = str(body.get("mediaId") or media.get("name") or "").strip()
+        if not media_id:
+            raise RuntimeError("Flow video upload response missing mediaId")
+        dimensions = ((media.get("video") or {}).get("dimensions") or {})
+        return {
+            "mediaId": media_id,
+            "width": dimensions.get("width"),
+            "height": dimensions.get("height"),
+            "durationSeconds": cls._parse_flow_duration_seconds(dimensions.get("length")),
+        }
+
+    @classmethod
+    def _parse_flow_media_status(cls, payload: Any) -> Tuple[Optional[int], Optional[float]]:
+        """Status code and video duration from an as29s media record.
+
+        Record layout: [mediaId, projectId, workflowId, _, _, metadata, _, video]
+        with metadata[8] = [status] and video[1] = [width, height, [sec, nanos]].
+        """
+        record = payload
+        if isinstance(record, list) and record and isinstance(record[0], list):
+            record = record[0]
+        if not isinstance(record, list):
+            return None, None
+        metadata = record[5] if len(record) > 5 and isinstance(record[5], list) else []
+        status_box = metadata[8] if len(metadata) > 8 else None
+        status = (
+            status_box[0]
+            if isinstance(status_box, list) and status_box and isinstance(status_box[0], int)
+            else None
+        )
+        video = record[7] if len(record) > 7 and isinstance(record[7], list) else []
+        dims = video[1] if len(video) > 1 and isinstance(video[1], list) else []
+        duration = cls._parse_flow_duration_seconds(dims[2]) if len(dims) > 2 else None
+        return status, duration
+
+    async def _wait_for_uploaded_video(
+        self,
+        media_id: str,
+        project_id: str,
+        token_id: Optional[int] = None,
+        google_cookies: Optional[str] = None,
+    ) -> Optional[float]:
+        """Poll as29s until Flow finishes processing an upload; return its duration."""
+        deadline = time.monotonic() + FLOW_VIDEO_UPLOAD_READY_TIMEOUT_SECONDS
+        last_status: Optional[int] = None
+        while time.monotonic() < deadline:
+            payload = await self._current_rpc(
+                rpc_id="as29s",
+                argument=[media_id, None, [1]],
+                google_cookies=google_cookies,
+                token_id=token_id,
+                project_id=project_id,
+            )
+            last_status, duration = self._parse_flow_media_status(payload)
+            if last_status == FLOW_MEDIA_STATUS_READY:
+                return duration
+            await asyncio.sleep(FLOW_VIDEO_UPLOAD_POLL_INTERVAL_SECONDS)
+        raise RuntimeError(
+            f"Flow video upload {media_id} not ready after "
+            f"{FLOW_VIDEO_UPLOAD_READY_TIMEOUT_SECONDS}s (status={last_status})"
+        )
+
+    async def upload_video(
+        self,
+        at: str,
+        video_bytes: bytes,
+        project_id: Optional[str] = None,
+        token_id: Optional[int] = None,
+        google_cookies: Optional[str] = None,
+        file_name: Optional[str] = None,
+        *,
+        filename: Optional[str] = None,
+        mime_type: Optional[str] = None,
+        trim_start_ms: Optional[int] = None,
+        trim_end_ms: Optional[int] = None,
+        timeout: Optional[int] = None,
+    ) -> Union[Dict[str, Any], str]:
+        """Upload a video into a Flow project; return {mediaId, durationSeconds, ...}.
+
+        Uses flow.google.com's resumable upload (start, then "upload, finalize")
+        with the account's Google cookies, then waits until Flow has processed it.
+        When explicit trim bounds are passed, delegates to the Scotty trim upload path.
+        """
+        if trim_start_ms is not None or trim_end_ms is not None:
+            return await self.upload_video_scotty(
+                at,
+                video_bytes,
+                project_id=str(project_id or "").strip(),
+                filename=filename or file_name or "input.mp4",
+                mime_type=mime_type or "video/mp4",
+                trim_start_ms=trim_start_ms,
+                trim_end_ms=trim_end_ms,
+                token_id=token_id,
+                google_cookies=google_cookies,
+                timeout=int(timeout or 180),
+            )
+        normalized_project_id = str(project_id or "").strip()
+        if not normalized_project_id:
+            raise ValueError("Flow video upload requires project_id")
+        if not video_bytes:
+            raise ValueError("Flow video upload requires video bytes")
+        cookie_storage = await self._resolve_flow_frontend_cookie_storage(
+            google_cookies=google_cookies,
+            token_id=token_id,
+        )
+        cookie_jar = FlowCookieJar(self.get_updated_flow_cookies(cookie_storage))
+        start_url = FLOW_VIDEO_UPLOAD_URL.format(project_id=normalized_project_id)
+        name = file_name or filename or f"flow2api_{uuid.uuid4().hex[:12]}.mp4"
+        req_timeout = max(self._get_control_plane_timeout(), int(timeout or 300))
+
+        start_extra_headers: Dict[str, str] = {
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Header-Content-Length": str(len(video_bytes)),
+            "slug": name,
+        }
+        if mime_type:
+            start_extra_headers["X-Goog-Upload-Header-Content-Type"] = mime_type
+
+        start_headers: Dict[str, str] = {}
+        await self._make_text_request(
+            method="POST",
+            url=start_url,
+            headers=self._flow_video_upload_headers("start", start_extra_headers),
+            raw_body=b"",
+            timeout=req_timeout,
+            apply_default_client_headers=False,
+            redact_sensitive_logs=True,
+            cookie_jar=cookie_jar,
+            response_headers_out=start_headers,
+        )
+        upload_url = start_headers.get("x-goog-upload-url", "").strip()
+        if not upload_url.startswith("https://flow.google.com/upload/"):
+            raise RuntimeError("Flow video upload start returned no upload URL")
+
+        finalize_text = await self._make_text_request(
+            method="POST",
+            url=upload_url,
+            headers=self._flow_video_upload_headers(
+                "upload, finalize",
+                {"X-Goog-Upload-Offset": "0", "slug": name},
+            ),
+            raw_body=video_bytes,
+            timeout=req_timeout,
+            apply_default_client_headers=False,
+            redact_sensitive_logs=True,
+            cookie_jar=cookie_jar,
+        )
+        self._remember_flow_cookies(cookie_storage, cookie_jar)
+        uploaded = self._parse_flow_video_upload_response(finalize_text)
+        ready_duration = await self._wait_for_uploaded_video(
+            uploaded["mediaId"],
+            normalized_project_id,
+            token_id=token_id,
+            google_cookies=google_cookies,
+        )
+        if ready_duration:
+            uploaded["durationSeconds"] = ready_duration
+        if not uploaded.get("durationSeconds"):
+            raise RuntimeError("Flow video upload did not report the video duration")
+        debug_logger.log_info(
+            f"[VIDEO UPLOAD] {uploaded['mediaId']} ready, "
+            f"{uploaded['durationSeconds']:.2f}s"
+        )
+        return uploaded
+
     async def generate_image(
         self,
         at: str,
@@ -847,6 +1057,7 @@ class CurrentFlowClientMixin:
         segment_edits: Optional[List[Any]] = None,
         image_resolution: Optional[Any] = None,
         count: int = 1,
+        image_count: Optional[int] = None,
         seed: Optional[int] = None,
         character_ids: Optional[List[str]] = None,
         character_entity_id: Optional[str] = None,
@@ -911,6 +1122,7 @@ class CurrentFlowClientMixin:
                 if progress_callback:
                     await progress_callback("submitting_image", 48)
                 session_id = str(uuid.uuid4()).upper()
+                effective_count = image_count if image_count is not None else count
                 image_arg = self._build_frontend_image_generation_argument(
                     project_id=project_id,
                     prompt=prompt,
@@ -922,7 +1134,7 @@ class CurrentFlowClientMixin:
                     thinking_level=thinking_level,
                     segment_edits=segment_edits,
                     image_resolution=image_resolution,
-                    count=count,
+                    count=effective_count,
                     seed=seed,
                     character_ids=character_ids,
                     character_entity_id=character_entity_id,
@@ -1025,9 +1237,17 @@ class CurrentFlowClientMixin:
                     setattr(error, "_upstream_trace", trace)
                 except Exception:
                     pass
+                if submission_accepted:
+                    if isinstance(error, ImageResultError):
+                        raise
+                    wrapped = ImageResultError(str(error))
+                    try:
+                        setattr(wrapped, "_upstream_trace", trace)
+                    except Exception:
+                        pass
+                    raise wrapped from error
                 if (
-                    submission_accepted
-                    or bool(getattr(error, "outcome_unknown", False))
+                    bool(getattr(error, "outcome_unknown", False))
                     or bool(getattr(error, "submission_uncertain", False))
                 ):
                     raise
@@ -1640,6 +1860,7 @@ class CurrentFlowClientMixin:
         video_media_id: Optional[str] = None,
         resolution: Optional[str] = None,
         video_duration_seconds: Optional[float] = None,
+        source_duration_seconds: Optional[float] = None,
         count: int = 1,
         seed: Optional[int] = None,
         character_ids: Optional[List[str]] = None,
@@ -1692,7 +1913,11 @@ class CurrentFlowClientMixin:
                     end_media_id=end_media_id,
                     video_media_id=video_media_id,
                     resolution=resolution,
-                    video_duration_seconds=video_duration_seconds,
+                    video_duration_seconds=(
+                        video_duration_seconds
+                        if video_duration_seconds is not None
+                        else source_duration_seconds
+                    ),
                     count=count,
                     seed=seed,
                     character_ids=character_ids,
@@ -2257,7 +2482,7 @@ class CurrentFlowClientMixin:
                     await self._notify_browser_captcha_request_finished(browser_id)
         raise last_error or RuntimeError("Flow frontend audio generation failed")
 
-    async def upload_video(
+    async def upload_video_scotty(
         self,
         at: str,
         video_bytes: bytes,
@@ -2501,10 +2726,11 @@ class CurrentFlowClientMixin:
         model_key: str,
         aspect_ratio: str,
         video_media_id: str,
-        *,
-        reference_media_ids: Optional[List[str]] = None,
-        resolution: Optional[str] = None,
         video_duration_seconds: Optional[float] = None,
+        reference_media_ids: Optional[List[str]] = None,
+        user_paygate_tier: str = "PAYGATE_TIER_ONE",
+        *,
+        resolution: Optional[str] = None,
         token_id: Optional[int] = None,
         token_video_concurrency: Optional[int] = None,
         google_cookies: Optional[str] = None,
@@ -2513,6 +2739,7 @@ class CurrentFlowClientMixin:
         character_ids: Optional[List[str]] = None,
         reference_audio_ids: Optional[List[str]] = None,
     ) -> dict:
+        """Omni/V2V video edit: restyle an uploaded or existing clip, optionally with image/entity/audio references."""
         return await self._current_generate_video(
             project_id=project_id,
             prompt=prompt,

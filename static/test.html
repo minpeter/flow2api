@@ -261,6 +261,7 @@ function classifyModel(modelId) {
 
 // Model categories for sidebar
 const MODEL_CATEGORIES = {
+  "Flow 图像工具": { filter: m => getModelFamily(m) === "tool" },
   "Nano Banana 3 图片": { filter: m => normalizeModelId(m) === "nano-banana-3" || normalizeModelId(m).startsWith("nano-banana-3-") },
   "Gemini 3.1 Flash 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.1-flash-image") },
   "Nano Banana 2 Lite 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.1-flash-lite-image") },
@@ -280,8 +281,8 @@ const FALLBACK_MODELS = {
   "gemini-3.1-flash-image": "Image generation (alias) - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k, 8k",
   "gemini-3.1-flash-lite-image": "Nano Banana 2 Lite - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k, 8k",
   "gemini-3.0-pro-image": "Image generation (alias) - aspects: landscape, portrait, square, four-three, three-four; sizes: 2k, 4k, 8k",
-  "gemini-flow-svg": "Flow Layered SVG generation",
-  "gemini-flow-layers": "Flow Image to Layers decomposition",
+  "gemini-flow-svg": "Flow Layered SVG",
+  "gemini-flow-layers": "Flow Image to Layers",
   "gemini-flow-segments": "Flow Object Segmentation",
   "omni-1.2-flash": "Video generation - Omni 1.2 Flash (3-15s, 720p/360p, optional 0-5 reference images)",
   "omni-1.2-flash-i2v": "Video generation - Omni 1.2 Flash I2V (first frame)",
@@ -336,15 +337,19 @@ function renderSidebarFallback() {
 }
 
 function getModelType(modelId) {
-  const fam = getModelFamily(modelId);
-  return (fam === "image" || fam === "tool") ? "image" : "video";
+  return getModelMeta(modelId).type;
 }
 
 function getModelMeta(modelId) {
   // Determine supports_images, min/max from the model family
   const family = getModelFamily(modelId);
 
-  if (family === "image" || family === "tool") return { type: "image", supportsImages: true, minImages: 0, maxImages: 5 };
+  if (family === "tool") {
+    const requiresSource = normalizeModelId(modelId) !== "gemini-flow-svg";
+    return { type: "image", supportsImages: true, minImages: requiresSource ? 1 : 0,
+      maxImages: requiresSource ? 1 : 5, promptOptional: requiresSource };
+  }
+  if (family === "image") return { type: "image", supportsImages: true, minImages: 0, maxImages: 5 };
   if (family === "i2v") return { type: "video", supportsImages: true, minImages: 1, maxImages: 2 };
   if (family === "r2v") {
     return { type: "video", supportsImages: true, minImages: 0, maxImages: 3 };
@@ -410,6 +415,12 @@ function renderSidebar() {
   }
 }
 
+function imageLimitText(meta) {
+  if (meta.promptOptional) return I18n.t("需要一张源图");
+  if (meta.type === "image") return I18n.t("可选，用于图生图");
+  return I18n.t("{0}-{1}张", {0: meta.minImages, 1: meta.maxImages});
+}
+
 function selectModel(modelId) {
   STATE.selectedModel = modelId;
   STATE.modelConfig = getModelMeta(modelId);
@@ -428,8 +439,9 @@ function selectModel(modelId) {
   const uploadGroup = document.getElementById("imageUploadGroup");
   const meta = STATE.modelConfig;
   if (meta.supportsImages) {
+    fileInput.multiple = meta.maxImages > 1;
     uploadGroup.style.display = "block";
-    const limitText = meta.type === "image" ? I18n.t("可选，用于图生图") : I18n.t("{0}-{1}张", {"0": (meta.minImages), "1": (meta.maxImages)});
+    const limitText = imageLimitText(meta);
     I18n.setRawText(document.getElementById("imageLimit"), `(${limitText})`);
   } else {
     uploadGroup.style.display = "none";
@@ -475,6 +487,7 @@ function handleFiles(files) {
 
     const reader = new FileReader();
     reader.onload = (e) => {
+      if (STATE.images.length >= maxImages) return;
       STATE.images.push(e.target.result);
       renderImagePreviews();
     };
@@ -510,7 +523,11 @@ async function generate() {
   const baseUrl = (document.getElementById("baseUrl").value || "").trim();
   const apiKey = (document.getElementById("apiKey").value || "").trim();
   const prompt = document.getElementById("promptInput").value.trim();
-  if (!prompt) { alert(I18n.t("请输入提示词")); return; }
+  if (!prompt && !STATE.modelConfig.promptOptional) { alert(I18n.t("请输入提示词")); return; }
+  if (STATE.modelConfig.promptOptional && !STATE.images.length) {
+    alert(I18n.t("请上传源图"));
+    return;
+  }
   if (!apiKey) { alert(I18n.t("请输入 API Key")); return; }
   if (!baseUrl) { alert(I18n.t("请输入服务地址")); return; }
   const videoMediaId = STATE.modelConfig.requiresVideoSource
@@ -713,7 +730,7 @@ window.addEventListener('languagechange', () => {
   const meta = STATE.modelConfig;
   I18n.setMessage(document.getElementById('selectedModelInfo'), ALL_MODELS[STATE.selectedModel] || '');
   if (meta.supportsImages) {
-    const limitText = meta.type === 'image' ? I18n.t('可选，用于图生图') : I18n.t('{0}-{1}张', {0: meta.minImages, 1: meta.maxImages});
+    const limitText = imageLimitText(meta);
     I18n.setRawText(document.getElementById('imageLimit'), `(${limitText})`);
   }
   I18n.setMessage(document.getElementById('btnGenerate'), STATE.generating ? I18n.t('⏳ 生成中...') : I18n.t(meta.type === 'image' ? '🎨 生成图片' : '🎬 生成视频'));

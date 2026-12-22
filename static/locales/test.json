@@ -94,7 +94,12 @@
     "⚠️ 放大失败: {0}，返回原始视频\n": "⚠️ 放大失败: {0}，返回原始视频\n",
     "⚠️ 缓存失败: {0}，返回内联图片...\n": "⚠️ 缓存失败: {0}，返回内联图片...\n",
     "当前账号配额已用尽，正在切换其他账号重试...\n": "当前账号配额已用尽，正在切换其他账号重试...\n",
-    "API Key:": "API Key:"
+    "API Key:": "API Key:",
+    "上传 Omni 源视频...\n": "上传 Omni 源视频...\n",
+    "提交 Omni 视频编辑任务...\n": "提交 Omni 视频编辑任务...\n",
+    "Flow 图像工具": "Flow 图像工具",
+    "请上传源图": "请上传源图",
+    "需要一张源图": "需要一张源图"
   },
   "en": {
     "Flow2API 模型测试": "Flow2API Model Tester",
@@ -191,7 +196,12 @@
     "⚠️ 放大失败: {0}，返回原始视频\n": "⚠️ Upscaling failed: {0}. Returning the original video.\n",
     "⚠️ 缓存失败: {0}，返回内联图片...\n": "⚠️ Caching failed: {0}. Returning the inline image...\n",
     "当前账号配额已用尽，正在切换其他账号重试...\n": "Current account quota exhausted, switching to another account to retry...\n",
-    "API Key:": "API Key:"
+    "API Key:": "API Key:",
+    "上传 Omni 源视频...\n": "Uploading Omni source video...\n",
+    "提交 Omni 视频编辑任务...\n": "Submitting Omni video edit request...\n",
+    "Flow 图像工具": "Flow image tools",
+    "请上传源图": "Upload a source image.",
+    "需要一张源图": "One source image required"
   },
   "ko": {
     "Flow2API 模型测试": "Flow2API 모델 테스트",
@@ -288,6 +298,11 @@
     "⚠️ 放大失败: {0}，返回原始视频\n": "⚠️ 업스케일 실패: {0}, 원본 영상을 반환합니다\n",
     "⚠️ 缓存失败: {0}，返回内联图片...\n": "⚠️ 캐시 실패: {0}, 인라인 이미지를 반환합니다...\n",
     "当前账号配额已用尽，正在切换其他账号重试...\n": "현재 계정의 할당량이 소진되어 다른 계정으로 전환해 재시도 중입니다...\n",
-    "API Key:": "API 키:"
+    "API Key:": "API 키:",
+    "上传 Omni 源视频...\n": "Omni 원본 비디오 업로드 중...\n",
+    "提交 Omni 视频编辑任务...\n": "Omni 비디오 편집 요청 제출 중...\n",
+    "Flow 图像工具": "Flow 이미지 도구",
+    "请上传源图": "원본 이미지를 업로드하세요.",
+    "需要一张源图": "원본 이미지 1장이 필요합니다"
   }
 }

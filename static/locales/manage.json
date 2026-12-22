@@ -625,7 +625,17 @@
     "探测": "探测",
     "正在探测账号限额...": "正在探测账号限额...",
     "探测通过，账号已恢复": "探测通过，账号已恢复",
-    "仍处于限额冷却": "仍处于限额冷却"
+    "仍处于限额冷却": "仍处于限额冷却",
+    "1 (默认)": "1 (默认)",
+    "2 张": "2 张",
+    "3 张": "3 张",
+    "4 张": "4 张",
+    "完成 ({seconds}s)": "完成 ({seconds}s)",
+    "提交 {protocol} 请求": "提交 {protocol} 请求",
+    "（{count} 张）": "（{count} 张）",
+    "非 JSON 响应": "非 JSON 响应",
+    "部分图片放大失败，已返回对应原图": "部分图片放大失败，已返回对应原图",
+    "图片放大失败，已返回原图": "图片放大失败，已返回原图"
   },
   "en": {
     "管理控制台 - Flow2API": "Admin Console - Flow2API",
@@ -1253,7 +1263,17 @@
     "探测": "Probe",
     "正在探测账号限额...": "Probing account quota...",
     "探测通过，账号已恢复": "Probe succeeded, account recovered",
-    "仍处于限额冷却": "Still in quota cooldown"
+    "仍处于限额冷却": "Still in quota cooldown",
+    "1 (默认)": "1 (default)",
+    "2 张": "2 images",
+    "3 张": "3 images",
+    "4 张": "4 images",
+    "完成 ({seconds}s)": "Done ({seconds}s)",
+    "提交 {protocol} 请求": "Submitting {protocol} request",
+    "（{count} 张）": " ({count} images)",
+    "非 JSON 响应": "Non-JSON response",
+    "部分图片放大失败，已返回对应原图": "Some images could not be upscaled. Their originals were returned.",
+    "图片放大失败，已返回原图": "Upscaling failed. Original images were returned."
   },
   "ko": {
     "管理控制台 - Flow2API": "관리 콘솔 - Flow2API",
@@ -1881,6 +1901,16 @@
     "探测": "프로브",
     "正在探测账号限额...": "계정 한도 프로브 중...",
     "探测通过，账号已恢复": "프로브 성공, 계정이 회복되었습니다",
-    "仍处于限额冷却": "아직 한도 제한 중입니다"
+    "仍处于限额冷却": "아직 한도 제한 중입니다",
+    "1 (默认)": "1 (기본값)",
+    "2 张": "2장",
+    "3 张": "3장",
+    "4 张": "4장",
+    "完成 ({seconds}s)": "완료 ({seconds}초)",
+    "提交 {protocol} 请求": "{protocol} 요청 제출 중",
+    "（{count} 张）": " ({count}장)",
+    "非 JSON 响应": "비-JSON 응답",
+    "部分图片放大失败，已返回对应原图": "일부 이미지 업스케일에 실패하여 원본 이미지를 반환했습니다.",
+    "图片放大失败，已返回原图": "이미지 업스케일에 실패하여 원본 이미지를 반환했습니다."
   }
 }
