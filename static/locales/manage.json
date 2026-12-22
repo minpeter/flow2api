@@ -635,7 +635,20 @@
     "（{count} 张）": "（{count} 张）",
     "非 JSON 响应": "非 JSON 响应",
     "部分图片放大失败，已返回对应原图": "部分图片放大失败，已返回对应原图",
-    "图片放大失败，已返回原图": "图片放大失败，已返回原图"
+    "图片放大失败，已返回原图": "图片放大失败，已返回原图",
+    "360p (Omni 低延迟)": "360p (Omni 低延迟)",
+    "720p (视频标清 / 放大)": "720p (视频标清 / 放大)",
+    "5秒 (Omni 1.2)": "5秒 (Omni 1.2)",
+    "7秒 (Omni 1.2)": "7秒 (Omni 1.2)",
+    "9秒 (Omni 1.2)": "9秒 (Omni 1.2)",
+    "11秒 (Omni 1.2)": "11秒 (Omni 1.2)",
+    "12秒 (Omni 1.2)": "12秒 (Omni 1.2)",
+    "13秒 (Omni 1.2)": "13秒 (Omni 1.2)",
+    "14秒 (Omni 1.2)": "14秒 (Omni 1.2)",
+    "源视频媒体 ID (Extend / Edit)": "源视频媒体 ID (Extend / Edit)",
+    "正在放大到720P": "正在放大到720P",
+    "- 可选（留空自动识别）": "- 可选（留空自动识别）",
+    "name@gmail.com（留空则自动从 Cookie 读取）": "name@gmail.com（留空则自动从 Cookie 读取）"
   },
   "en": {
     "管理控制台 - Flow2API": "Admin Console - Flow2API",
@@ -1273,7 +1286,20 @@
     "（{count} 张）": " ({count} images)",
     "非 JSON 响应": "Non-JSON response",
     "部分图片放大失败，已返回对应原图": "Some images could not be upscaled. Their originals were returned.",
-    "图片放大失败，已返回原图": "Upscaling failed. Original images were returned."
+    "图片放大失败，已返回原图": "Upscaling failed. Original images were returned.",
+    "360p (Omni 低延迟)": "360p (Omni Low-Latency)",
+    "720p (视频标清 / 放大)": "720p (Standard Video / Upscale)",
+    "5秒 (Omni 1.2)": "5s (Omni 1.2)",
+    "7秒 (Omni 1.2)": "7s (Omni 1.2)",
+    "9秒 (Omni 1.2)": "9s (Omni 1.2)",
+    "11秒 (Omni 1.2)": "11s (Omni 1.2)",
+    "12秒 (Omni 1.2)": "12s (Omni 1.2)",
+    "13秒 (Omni 1.2)": "13s (Omni 1.2)",
+    "14秒 (Omni 1.2)": "14s (Omni 1.2)",
+    "源视频媒体 ID (Extend / Edit)": "Source Video Media ID (Extend / Edit)",
+    "正在放大到720P": "Upscaling to 720p",
+    "- 可选（留空自动识别）": "- Optional (auto-detected if blank)",
+    "name@gmail.com（留空则自动从 Cookie 读取）": "name@gmail.com (auto-read from Cookie if blank)"
   },
   "ko": {
     "管理控制台 - Flow2API": "관리 콘솔 - Flow2API",
@@ -1911,6 +1937,19 @@
     "（{count} 张）": " ({count}장)",
     "非 JSON 响应": "비-JSON 응답",
     "部分图片放大失败，已返回对应原图": "일부 이미지 업스케일에 실패하여 원본 이미지를 반환했습니다.",
-    "图片放大失败，已返回原图": "이미지 업스케일에 실패하여 원본 이미지를 반환했습니다."
+    "图片放大失败，已返回原图": "이미지 업스케일에 실패하여 원본 이미지를 반환했습니다.",
+    "360p (Omni 低延迟)": "360p (Omni 저지연)",
+    "720p (视频标清 / 放大)": "720p (표준 영상 / 업스케일)",
+    "5秒 (Omni 1.2)": "5초 (Omni 1.2)",
+    "7秒 (Omni 1.2)": "7초 (Omni 1.2)",
+    "9秒 (Omni 1.2)": "9초 (Omni 1.2)",
+    "11秒 (Omni 1.2)": "11초 (Omni 1.2)",
+    "12秒 (Omni 1.2)": "12초 (Omni 1.2)",
+    "13秒 (Omni 1.2)": "13초 (Omni 1.2)",
+    "14秒 (Omni 1.2)": "14초 (Omni 1.2)",
+    "源视频媒体 ID (Extend / Edit)": "원본 영상 미디어 ID (Extend / Edit)",
+    "正在放大到720P": "720P로 업스케일 중",
+    "- 可选（留空自动识别）": "- 선택 (비워두면 자동 인식)",
+    "name@gmail.com（留空则自动从 Cookie 读取）": "name@gmail.com (비워두면 Cookie에서 자동 읽기)"
   }
 }
