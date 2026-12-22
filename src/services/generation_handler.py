@@ -15,8 +15,13 @@ import random
 import re
 import sys
 import time
+import weakref
 from pathlib import Path
 from typing import Optional, AsyncGenerator, List, Dict, Any, Tuple, Union, Iterable
+try:
+    import anyio
+except ImportError:  # pragma: no cover - optional fallback outside Starlette runtime
+    anyio = None
 from ..core.logger import debug_logger
 from ..core.config import config
 from ..core.monitoring import (
@@ -152,10 +157,82 @@ _UPLOADED_IMAGE_CACHE: "OrderedDict[Tuple[int, str, str], Tuple[str, float]]" = 
 _UPLOADED_IMAGE_CACHE_MAX = 4000
 _UPLOADED_IMAGE_CACHE_DEFAULT_TTL_SECONDS = 86400
 _UPLOADED_IMAGE_INFLIGHT: Dict[Tuple[int, str, str], asyncio.Future] = {}
+_SINGLEFLIGHT_OWNER_CANCELLED = object()
+_UPLOAD_COOKIE_PERSIST_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[int, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+_CLEANUP_SHIELD_TIMEOUT_SECONDS = 5.0
+
+
+def _shield_cancel_scope():
+    if anyio is not None:
+        return anyio.CancelScope(shield=True)
+    return contextlib.nullcontext()
+
+
+async def _run_shielded_cleanup(
+    coro,
+    timeout: Optional[float] = _CLEANUP_SHIELD_TIMEOUT_SECONDS,
+):
+    """Run async cleanup shielded from an active cancelled anyio.CancelScope."""
+    with _shield_cancel_scope():
+        if timeout is None:
+            return await coro
+        return await asyncio.wait_for(coro, timeout=timeout)
+
+
+def _get_upload_cookie_persist_lock(token_id: int) -> asyncio.Lock:
+    """Return a per-event-loop, per-token lock serializing rotated cookie CAS writes."""
+    loop = asyncio.get_running_loop()
+    loop_locks = _UPLOAD_COOKIE_PERSIST_LOCKS.get(loop)
+    if loop_locks is None:
+        loop_locks = {}
+        _UPLOAD_COOKIE_PERSIST_LOCKS[loop] = loop_locks
+    normalized_id = int(token_id)
+    lock = loop_locks.get(normalized_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        loop_locks[normalized_id] = lock
+    return lock
+
+
+def evict_uploaded_image_cache_for_token(token_id: int) -> int:
+    """Evict all L1 cached uploaded reference image entries belonging to token_id."""
+    try:
+        normalized_id = int(token_id)
+    except (TypeError, ValueError):
+        return 0
+    stale_keys = [
+        key for key in _UPLOADED_IMAGE_CACHE.keys() if key[0] == normalized_id
+    ]
+    for key in stale_keys:
+        _UPLOADED_IMAGE_CACHE.pop(key, None)
+    for loop_locks in list(_UPLOAD_COOKIE_PERSIST_LOCKS.values()):
+        lock = loop_locks.get(normalized_id)
+        if lock is not None and not lock.locked():
+            loop_locks.pop(normalized_id, None)
+    return len(stale_keys)
+
+
+def evict_uploaded_image_cache_for_project(project_id: str) -> int:
+    """Evict all L1 cached uploaded reference image entries belonging to project_id."""
+    normalized_project_id = str(project_id or "").strip()
+    if not normalized_project_id:
+        return 0
+    stale_keys = [
+        key
+        for key in _UPLOADED_IMAGE_CACHE.keys()
+        if key[1] == normalized_project_id
+    ]
+    for key in stale_keys:
+        _UPLOADED_IMAGE_CACHE.pop(key, None)
+    return len(stale_keys)
+
+
+_STALE_MEDIA_HTTP_EXCLUDE_RE = re.compile(r"\b(?:401|403|429)\b")
+_STALE_MEDIA_GRPC_NOT_FOUND_RE = re.compile(r"code\s*=\s*\[\s*5(?:\b|,|\])")
 
 _STALE_MEDIA_EXCLUDE_MARKERS: Tuple[str, ...] = (
-    "401",
-    "403",
     "unauthenticated",
     "unauthorized",
     "permission_denied",
@@ -169,7 +246,6 @@ _STALE_MEDIA_EXCLUDE_MARKERS: Tuple[str, ...] = (
     "public_error_unusual_activity",
     "resource_exhausted",
     "too much traffic",
-    "429",
     "rate limit",
     "credit",
     "insufficient",
@@ -296,14 +372,14 @@ def _is_stale_uploaded_media_error(exc: Exception) -> bool:
     text = str(exc or "").strip().lower()
     if not text:
         return False
-    if any(marker in text for marker in _STALE_MEDIA_EXCLUDE_MARKERS):
+    if any(
+        marker in text for marker in _STALE_MEDIA_EXCLUDE_MARKERS
+    ) or _STALE_MEDIA_HTTP_EXCLUDE_RE.search(text):
         return False
 
     if "media not found" in text:
         return True
-    if "not_found" in text or "code=[5" in text or re.search(
-        r"code\s*=\s*\[\s*5(?:\b|,|\])", text
-    ):
+    if "not_found" in text or _STALE_MEDIA_GRPC_NOT_FOUND_RE.search(text):
         return True
     if "invalid_argument" in text and any(
         token in text for token in ("media", "image", "reference", "asset")
@@ -2513,6 +2589,7 @@ class GenerationHandler:
         return dict(
             success=False,
             error_message=None,
+            error_code=None,
             error_emitted=False,
             count_token_error=True,
             status_code=500,
@@ -2532,20 +2609,26 @@ class GenerationHandler:
         error_message: str,
         count_token_error: Optional[bool] = None,
         status_code: int = 500,
+        error_code: Optional[str] = None,
         cause: Optional[Exception] = None,
     ):
         """保存响应状态；轮询异常转成用户提示前，按原始异常判断错误归属。"""
         if isinstance(generation_result, dict):
             resolved_status = int(status_code or 500)
             if count_token_error is None:
-                resolved_count = resolved_status != 400 and self._should_count_token_error(
-                    cause if cause is not None else error_message
+                resolved_count = (
+                    resolved_status != 400
+                    and error_code != "content_policy_violation"
+                    and self._should_count_token_error(
+                        cause if cause is not None else error_message
+                    )
                 )
             else:
                 resolved_count = bool(count_token_error)
             generation_result.update(
                 success=False,
                 error_message=error_message,
+                error_code=error_code,
                 error_emitted=True,
                 status_code=resolved_status,
                 count_token_error=resolved_count,
@@ -2557,12 +2640,19 @@ class GenerationHandler:
         message: str,
         status_code: int,
         *,
+        error_code: Optional[str] = None,
         cause: Optional[Exception] = None,
     ) -> str:
         self._mark_generation_failed(
-            generation_result, message, status_code=status_code, cause=cause
+            generation_result,
+            message,
+            status_code=status_code,
+            error_code=error_code,
+            cause=cause,
         )
-        return self._create_error_response(message, status_code=status_code)
+        return self._create_error_response(
+            message, status_code=status_code, error_code=error_code
+        )
 
     @staticmethod
     def _resolve_quota_fallback_model(model: str) -> Optional[str]:
@@ -3661,183 +3751,291 @@ class GenerationHandler:
         image_sha256s: Optional[set[str]] = None
         if images:
             image_sha256s = {hashlib.sha256(img).hexdigest() for img in images if img}
+
+        async def _finalize_generation_success(current_token) -> None:
+            if request_log_state.get("finalized"):
+                return
+            is_video = generation_type == "video"
+            usage_scope = "video" if is_video else "image"
+            if current_token is not None:
+                await self.token_manager.record_usage(current_token.id, is_video=is_video)
+                # 重置错误计数 (请求成功时递增成功计数并清空连续错误计数)
+                await self.token_manager.record_success(current_token.id)
+                was_quota_recovered = bool(
+                    self.load_balancer.record_generation_success(
+                        current_token.id, usage_scope, model=model
+                    )
+                    if hasattr(self.load_balancer, "record_generation_success")
+                    else self.load_balancer.clear_quota_cooldown(
+                        current_token.id, usage_scope, model=model
+                    )
+                )
+                await self._record_quota_telemetry_success(
+                    current_token, usage_scope, model, recovered=was_quota_recovered
+                )
+                egress_mgr = getattr(self, "egress_failover_manager", None)
+                if egress_mgr is not None and hasattr(
+                    egress_mgr, "record_generation_success"
+                ):
+                    try:
+                        egress_mgr.record_generation_success(
+                            current_token.id,
+                            proxy_url=getattr(current_token, "proxy_url", None),
+                        )
+                    except TypeError:
+                        egress_mgr.record_generation_success(current_token.id)
+
+            debug_logger.log_info(f"[GENERATION] ✅ 生成成功完成")
+
+            # 7. 记录成功日志
+            duration = time.time() - start_time
+            record_generation_result(generation_type, "success", duration)
+            perf_trace["status"] = "success"
+            perf_trace["total_ms"] = int(duration * 1000)
+            captcha_ms = self._extract_total_captcha_ms(perf_trace)
+            if captcha_ms is not None:
+                perf_trace["captcha_ms"] = captcha_ms
+            # 日志中保留更完整的 prompt，避免管理页只看到过短内容
+            prompt_for_log_final = (
+                prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
+            )
+
+            # 构建响应数据，包含生成的URL
+            response_data = {
+                "status": "success",
+                "model": model,
+                "prompt": prompt_for_log_final,
+                "performance": perf_trace,
+            }
+
+            # 添加生成的URL（如果有）
+            if response_state.get("url"):
+                response_data["url"] = response_state["url"]
+            if response_state.get("generated_assets"):
+                response_data["generated_assets"] = response_state["generated_assets"]
+            image_perf = (
+                perf_trace.get("image_generation", {})
+                if isinstance(perf_trace, dict)
+                else {}
+            )
+            video_perf = (
+                perf_trace.get("video_generation", {})
+                if isinstance(perf_trace, dict)
+                else {}
+            )
+            debug_logger.log_info(
+                f"[PERF] [{request_id}] total={perf_trace.get('total_ms', 0)}ms, "
+                f"select={perf_trace.get('token_select_ms', 0)}ms, "
+                f"ensure_at={perf_trace.get('ensure_at_ms', 0)}ms, "
+                f"project={perf_trace.get('ensure_project_ms', 0)}ms, "
+                f"pipeline={perf_trace.get('generation_pipeline_ms', 0)}ms, "
+                f"captcha={perf_trace.get('captcha_ms', 0)}ms, "
+                f"slot_wait={image_perf.get('slot_wait_ms', 0)}ms, "
+                f"launch_queue={image_perf.get('launch_queue_wait_ms', 0)}ms, "
+                f"launch_stagger={image_perf.get('launch_stagger_wait_ms', 0)}ms, "
+                f"video_slot_wait={video_perf.get('slot_wait_ms', 0)}ms"
+            )
+
+            request_log_state["finalized"] = True
+            await self._log_request(
+                current_token.id if current_token is not None else selected_token_id,
+                request_operation,
+                request_payload,
+                response_data,
+                200,
+                duration,
+                log_id=request_log_state.get("id"),
+                status_text="completed",
+                progress=100,
+            )
+
         for token_attempt in range(MAX_TOKEN_FAILOVER_ATTEMPTS):
             token = None
+            selected_token_id = None
+            selected_token_ref = None
+            probe_lease: Dict[str, Any] = {}
+            is_quota_probe = False
             generation_result = self._create_generation_result()
             pending_token_state = {"active": False}
-            if token_attempt > 0 and hasattr(
-                self.flow_client, "clear_request_fingerprint"
-            ):
-                self.flow_client.clear_request_fingerprint()
-            # 选择本次尝试的 Token
-            debug_logger.log_info(f"[GENERATION] 正在选择可用Token...")
-            token_select_started_at = time.time()
+            try:
+                if token_attempt > 0 and hasattr(
+                    self.flow_client, "clear_request_fingerprint"
+                ):
+                    self.flow_client.clear_request_fingerprint()
+                # 选择本次尝试的 Token
+                debug_logger.log_info(f"[GENERATION] 正在选择可用Token...")
+                token_select_started_at = time.time()
 
-            if generation_type != "video":
-                preferred_tiebreak_token_id = (
-                    await self._find_upload_cache_affinity_token_id_async(
-                        image_sha256s, exclude_token_ids=failed_token_ids
-                    )
-                    if image_sha256s
-                    else None
-                )
-                select_kwargs: Dict[str, Any] = {
-                    "for_image_generation": True,
-                    "model": model,
-                    "reserve": False,
-                    "enforce_concurrency_filter": False,
-                    "track_pending": True,
-                    "exclude_token_ids": failed_token_ids,
-                    "skip_quota_exhausted": True,
-                    "allow_quota_probe": token_attempt == 0,
-                }
-                if required_token_id is not None:
-                    select_kwargs["required_token_id"] = required_token_id
-                if preferred_tiebreak_token_id is not None:
-                    select_kwargs["preferred_tiebreak_token_id"] = (
-                        preferred_tiebreak_token_id
-                    )
-                token = await self.load_balancer.select_token(**select_kwargs)
-            else:
-                video_preferred_tiebreak_id = (
-                    await self._find_upload_cache_affinity_token_id_async(
-                        image_sha256s, exclude_token_ids=failed_token_ids
-                    )
-                    if (image_sha256s and not extend_origin)
-                    else None
-                )
-                video_select_kwargs: Dict[str, Any] = {
-                    "for_video_generation": True,
-                    "model": model,
-                    "reserve": False,
-                    "enforce_concurrency_filter": False,
-                    "track_pending": True,
-                    "exclude_token_ids": failed_token_ids,
-                    "preferred_token_id": extend_origin[0] if extend_origin else None,
-                    "skip_quota_exhausted": True,
-                    "allow_quota_probe": (token_attempt == 0),
-                }
-                if required_token_id is not None:
-                    video_select_kwargs["required_token_id"] = required_token_id
-                if video_preferred_tiebreak_id is not None:
-                    video_select_kwargs["preferred_tiebreak_token_id"] = (
-                        video_preferred_tiebreak_id
-                    )
-                token = await self.load_balancer.select_token(**video_select_kwargs)
-            perf_trace["token_select_ms"] = int(
-                (time.time() - token_select_started_at) * 1000
-            )
-            if not token and promoted_proxy_token_ids:
-                # No other healthy token is available, so retry token(s) whose egress
-                # proxy just failed over to a freshly probed healthy slot.
-                failed_token_ids.difference_update(promoted_proxy_token_ids)
-                promoted_proxy_token_ids.clear()
                 if generation_type != "video":
-                    retry_kwargs = dict(select_kwargs)
-                    retry_kwargs["exclude_token_ids"] = failed_token_ids
-                    token = await self.load_balancer.select_token(**retry_kwargs)
-                else:
-                    retry_kwargs = dict(video_select_kwargs)
-                    retry_kwargs["exclude_token_ids"] = failed_token_ids
-                    token = await self.load_balancer.select_token(**retry_kwargs)
-
-            if not token:
-                error_msg = (
-                    "指定项目所属账号不可用" if required_token_id is not None else None
-                )
-                no_token_retry_after = 10
-                if not error_msg and self.load_balancer and hasattr(
-                    self.load_balancer, "get_unavailable_reason"
-                ):
-                    error_msg = await self.load_balancer.get_unavailable_reason(
-                        for_image_generation=(generation_type != "video"),
-                        for_video_generation=(generation_type == "video"),
-                        model=model,
+                    preferred_tiebreak_token_id = (
+                        await self._find_upload_cache_affinity_token_id_async(
+                            image_sha256s, exclude_token_ids=failed_token_ids
+                        )
+                        if image_sha256s
+                        else None
                     )
-                if self.load_balancer and hasattr(
-                    self.load_balancer, "get_quota_cooldown_retry_after"
-                ):
-                    cooldown_retry = (
-                        await self.load_balancer.get_quota_cooldown_retry_after(
+                    select_kwargs: Dict[str, Any] = {
+                        "for_image_generation": True,
+                        "model": model,
+                        "reserve": False,
+                        "enforce_concurrency_filter": False,
+                        "track_pending": True,
+                        "exclude_token_ids": failed_token_ids,
+                        "skip_quota_exhausted": True,
+                        "allow_quota_probe": token_attempt == 0,
+                        "probe_lease_out": probe_lease,
+                    }
+                    if required_token_id is not None:
+                        select_kwargs["required_token_id"] = required_token_id
+                    if preferred_tiebreak_token_id is not None:
+                        select_kwargs["preferred_tiebreak_token_id"] = (
+                            preferred_tiebreak_token_id
+                        )
+                    token = await self.load_balancer.select_token(**select_kwargs)
+                else:
+                    video_preferred_tiebreak_id = (
+                        await self._find_upload_cache_affinity_token_id_async(
+                            image_sha256s, exclude_token_ids=failed_token_ids
+                        )
+                        if (image_sha256s and not extend_origin)
+                        else None
+                    )
+                    video_select_kwargs: Dict[str, Any] = {
+                        "for_video_generation": True,
+                        "model": model,
+                        "reserve": False,
+                        "enforce_concurrency_filter": False,
+                        "track_pending": True,
+                        "exclude_token_ids": failed_token_ids,
+                        "preferred_token_id": extend_origin[0] if extend_origin else None,
+                        "skip_quota_exhausted": True,
+                        "allow_quota_probe": (token_attempt == 0),
+                        "probe_lease_out": probe_lease,
+                    }
+                    if required_token_id is not None:
+                        video_select_kwargs["required_token_id"] = required_token_id
+                    if video_preferred_tiebreak_id is not None:
+                        video_select_kwargs["preferred_tiebreak_token_id"] = (
+                            video_preferred_tiebreak_id
+                        )
+                    token = await self.load_balancer.select_token(**video_select_kwargs)
+                perf_trace["token_select_ms"] = int(
+                    (time.time() - token_select_started_at) * 1000
+                )
+                if not token and promoted_proxy_token_ids:
+                    # No other healthy token is available, so retry token(s) whose egress
+                    # proxy just failed over to a freshly probed healthy slot.
+                    failed_token_ids.difference_update(promoted_proxy_token_ids)
+                    promoted_proxy_token_ids.clear()
+                    probe_lease.clear()
+                    if generation_type != "video":
+                        retry_kwargs = dict(select_kwargs)
+                        retry_kwargs["exclude_token_ids"] = failed_token_ids
+                        retry_kwargs["probe_lease_out"] = probe_lease
+                        token = await self.load_balancer.select_token(**retry_kwargs)
+                    else:
+                        retry_kwargs = dict(video_select_kwargs)
+                        retry_kwargs["exclude_token_ids"] = failed_token_ids
+                        retry_kwargs["probe_lease_out"] = probe_lease
+                        token = await self.load_balancer.select_token(**retry_kwargs)
+
+                if not token:
+                    error_msg = (
+                        "指定项目所属账号不可用" if required_token_id is not None else None
+                    )
+                    no_token_retry_after = 10
+                    if not error_msg and self.load_balancer and hasattr(
+                        self.load_balancer, "get_unavailable_reason"
+                    ):
+                        error_msg = await self.load_balancer.get_unavailable_reason(
                             for_image_generation=(generation_type != "video"),
                             for_video_generation=(generation_type == "video"),
                             model=model,
                         )
+                    if self.load_balancer and hasattr(
+                        self.load_balancer, "get_quota_cooldown_retry_after"
+                    ):
+                        cooldown_retry = (
+                            await self.load_balancer.get_quota_cooldown_retry_after(
+                                for_image_generation=(generation_type != "video"),
+                                for_video_generation=(generation_type == "video"),
+                                model=model,
+                            )
+                        )
+                        if cooldown_retry is not None:
+                            no_token_retry_after = cooldown_retry
+                    if not error_msg:
+                        error_msg = self._get_no_token_error_message(generation_type)
+                    if last_failover_error:
+                        error_msg = (
+                            f"{last_failover_error}（已尝试 {len(failed_token_ids)} 个账号均失败: "
+                            f"{', '.join(failover_summary)}；没有其他可切换的账号）"
+                        )
+                    next_rec_sec, next_rec_at = await self._get_next_recovery_headers(
+                        for_image_generation=(generation_type != "video"),
+                        for_video_generation=(generation_type == "video"),
+                        model=model,
                     )
-                    if cooldown_retry is not None:
-                        no_token_retry_after = cooldown_retry
-                if not error_msg:
-                    error_msg = self._get_no_token_error_message(generation_type)
-                if last_failover_error:
-                    error_msg = (
-                        f"{last_failover_error}（已尝试 {len(failed_token_ids)} 个账号均失败: "
-                        f"{', '.join(failover_summary)}；没有其他可切换的账号）"
+                    if next_rec_at:
+                        perf_trace["next_recovery_at"] = next_rec_at
+                    duration = time.time() - start_time
+                    perf_trace["status"] = "failed"
+                    perf_trace["total_ms"] = int(duration * 1000)
+                    perf_trace["error"] = error_msg
+                    debug_logger.log_error(f"[GENERATION] {error_msg}")
+                    record_generation_result(
+                        generation_type, "no_token", duration
                     )
-                next_rec_sec, next_rec_at = await self._get_next_recovery_headers(
-                    for_image_generation=(generation_type != "video"),
-                    for_video_generation=(generation_type == "video"),
-                    model=model,
-                )
-                if next_rec_at:
-                    perf_trace["next_recovery_at"] = next_rec_at
-                duration = time.time() - start_time
-                perf_trace["status"] = "failed"
-                perf_trace["total_ms"] = int(duration * 1000)
-                perf_trace["error"] = error_msg
-                debug_logger.log_error(f"[GENERATION] {error_msg}")
-                record_generation_result(
-                    generation_type, "no_token", duration
-                )
-                record_pool_exhausted(generation_type)
-                self._notify_pool_alert(
-                    event="pool_exhausted",
-                    severity="critical",
-                    message=f"No eligible token available for {generation_type} model {model}",
-                    dedupe_key=f"pool_exhausted:{generation_type}:{model}",
-                    details={
-                        "model": model,
-                        "retry_after": no_token_retry_after,
-                        "next_recovery_at": next_rec_at,
-                    },
-                )
-                no_token_status_code = 503 if required_token_id is not None else 429
-                request_log_state["finalized"] = True
-                await self._log_request(
-                    None,
-                    request_operation,
-                    request_payload,
-                    {"error": error_msg, "performance": perf_trace},
-                    no_token_status_code,
-                    duration,
-                    log_id=request_log_state.get("id"),
-                    status_text="failed",
-                    progress=request_log_state.get("progress", 0),
-                )
-                if stream:
-                    yield self._create_stream_chunk(f"错误: {error_msg}\n")
-                yield self._create_error_response(
-                    error_msg,
-                    status_code=no_token_status_code,
-                    retry_after=no_token_retry_after,
-                    next_recovery_at=next_rec_at,
-                    next_recovery_seconds=next_rec_sec,
-                )
-                return
+                    record_pool_exhausted(generation_type)
+                    self._notify_pool_alert(
+                        event="pool_exhausted",
+                        severity="critical",
+                        message=f"No eligible token available for {generation_type} model {model}",
+                        dedupe_key=f"pool_exhausted:{generation_type}:{model}",
+                        details={
+                            "model": model,
+                            "retry_after": no_token_retry_after,
+                            "next_recovery_at": next_rec_at,
+                        },
+                    )
+                    no_token_status_code = 503 if required_token_id is not None else 429
+                    request_log_state["finalized"] = True
+                    await self._log_request(
+                        None,
+                        request_operation,
+                        request_payload,
+                        {"error": error_msg, "performance": perf_trace},
+                        no_token_status_code,
+                        duration,
+                        log_id=request_log_state.get("id"),
+                        status_text="failed",
+                        progress=request_log_state.get("progress", 0),
+                    )
+                    if stream:
+                        yield self._create_stream_chunk(f"错误: {error_msg}\n")
+                    yield self._create_error_response(
+                        error_msg,
+                        status_code=no_token_status_code,
+                        retry_after=no_token_retry_after,
+                        next_recovery_at=next_rec_at,
+                        next_recovery_seconds=next_rec_sec,
+                    )
+                    return
 
-            selected_token_id = token.id
-            selected_token_ref = token
-            debug_logger.log_info(f"[GENERATION] 已选择Token: {selected_token_id} ({token.email})")
-            try:
-                from .egress_failover import extract_proxy_policy
+                selected_token_id = token.id
+                selected_token_ref = token
+                is_quota_probe = bool(probe_lease.get("lease_token"))
+                debug_logger.log_info(f"[GENERATION] 已选择Token: {selected_token_id} ({token.email})")
+                try:
+                    from .egress_failover import extract_proxy_policy
 
-                egress_slot = extract_proxy_policy(getattr(token, "proxy_url", None))
-                if egress_slot:
-                    perf_trace["egress_slot"] = egress_slot
-            except Exception:
-                pass
-            pending_token_state["active"] = True
+                    egress_slot = extract_proxy_policy(getattr(token, "proxy_url", None))
+                    if egress_slot:
+                        perf_trace["egress_slot"] = egress_slot
+                except Exception:
+                    pass
+                pending_token_state["active"] = True
 
-            try:
                 await self._update_request_log_progress(
                     request_log_state,
                     token_id=selected_token_id,
@@ -4010,6 +4208,7 @@ class GenerationHandler:
                             image_count=image_count,
                             seed=seed,
                             character_ids=character_ids,
+                            is_quota_probe=is_quota_probe,
                         )
                     ) as pipeline_gen:
                         async for chunk in pipeline_gen:
@@ -4085,6 +4284,7 @@ class GenerationHandler:
                             character_ids=character_ids,
                             reference_audio_id=reference_audio_id,
                             reference_audio_ids=reference_audio_ids,
+                            is_quota_probe=is_quota_probe,
                         )
                     ) as pipeline_gen:
                         async for chunk in pipeline_gen:
@@ -4100,6 +4300,20 @@ class GenerationHandler:
                     debug_logger.log_warning(
                         f"[GENERATION] 生成未成功，不扣次数: {error_msg}"
                     )
+                    is_content_policy_error = (
+                        generation_result.get("error_code") == "content_policy_violation"
+                        or self._is_content_policy_error(error_msg)
+                    )
+                    logged_status_code = (
+                        400
+                        if is_content_policy_error
+                        else int(generation_result.get("status_code") or 500)
+                    )
+                    failure_error_code = generation_result.get("error_code") or (
+                        "content_policy_violation"
+                        if is_content_policy_error
+                        else None
+                    )
                     self._maybe_handle_deprecated_model_key_error(
                         error_msg, model, model_config, images
                     )
@@ -4112,9 +4326,11 @@ class GenerationHandler:
                                     error_msg,
                                     failed_proxy_url=getattr(token, "proxy_url", None),
                                 )
-                        should_count = generation_result.get(
-                            "count_token_error", True
-                        ) and self._should_count_token_error(raw_error_msg)
+                        should_count = (
+                            generation_result.get("count_token_error", True)
+                            and not is_content_policy_error
+                            and self._should_count_token_error(raw_error_msg)
+                        )
                         if should_count:
                             quarantined = await self._maybe_quarantine_expired_token(
                                 token, raw_error_msg
@@ -4126,7 +4342,6 @@ class GenerationHandler:
                                 f"[GENERATION] 跳过 token 错误计数: token_id={token.id}, reason={str(raw_error_msg)[:200]}"
                             )
                     duration = time.time() - start_time
-                    logged_status_code = int(generation_result.get("status_code") or 500)
                     is_client_invalid = (
                         400 <= logged_status_code < 500
                         and logged_status_code not in (429, 499)
@@ -4158,133 +4373,58 @@ class GenerationHandler:
                         if stream:
                             yield self._create_stream_chunk(f"错误: {error_msg}\n")
                         yield self._create_error_response(
-                            error_msg, status_code=logged_status_code
+                            error_msg,
+                            status_code=logged_status_code,
+                            error_code=failure_error_code,
                         )
                     return
 
-                is_video = generation_type == "video"
-                usage_scope = "video" if is_video else "image"
-                await self.token_manager.record_usage(token.id, is_video=is_video)
-
-                # 重置错误计数 (请求成功时递增成功计数并清空连续错误计数)
-                await self.token_manager.record_success(token.id)
-                was_quota_recovered = bool(
-                    self.load_balancer.record_generation_success(
-                        token.id, usage_scope, model=model
-                    )
-                    if hasattr(self.load_balancer, "record_generation_success")
-                    else self.load_balancer.clear_quota_cooldown(
-                        token.id, usage_scope, model=model
-                    )
-                )
-                await self._record_quota_telemetry_success(
-                    token, usage_scope, model, recovered=was_quota_recovered
-                )
-                egress_mgr = getattr(self, "egress_failover_manager", None)
-                if egress_mgr is not None and hasattr(egress_mgr, "record_generation_success"):
-                    try:
-                        egress_mgr.record_generation_success(
-                            token.id, proxy_url=getattr(token, "proxy_url", None)
-                        )
-                    except TypeError:
-                        egress_mgr.record_generation_success(token.id)
-
-                debug_logger.log_info(f"[GENERATION] ✅ 生成成功完成")
-
-                # 7. 记录成功日志
-                duration = time.time() - start_time
-                record_generation_result(generation_type, "success", duration)
-                perf_trace["status"] = "success"
-                perf_trace["total_ms"] = int(duration * 1000)
-                captcha_ms = self._extract_total_captcha_ms(perf_trace)
-                if captcha_ms is not None:
-                    perf_trace["captcha_ms"] = captcha_ms
-                # 日志中保留更完整的 prompt，避免管理页只看到过短内容
-                prompt_for_log = (
-                    prompt if len(prompt) <= 2000 else f"{prompt[:2000]}...(truncated)"
-                )
-
-                # 构建响应数据，包含生成的URL
-                response_data = {
-                    "status": "success",
-                    "model": model,
-                    "prompt": prompt_for_log,
-                    "performance": perf_trace,
-                }
-
-                # 添加生成的URL（如果有）
-                if response_state.get("url"):
-                    response_data["url"] = response_state["url"]
-                if response_state.get("generated_assets"):
-                    response_data["generated_assets"] = response_state["generated_assets"]
-                image_perf = (
-                    perf_trace.get("image_generation", {})
-                    if isinstance(perf_trace, dict)
-                    else {}
-                )
-                video_perf = (
-                    perf_trace.get("video_generation", {})
-                    if isinstance(perf_trace, dict)
-                    else {}
-                )
-                debug_logger.log_info(
-                    f"[PERF] [{request_id}] total={perf_trace.get('total_ms', 0)}ms, "
-                    f"select={perf_trace.get('token_select_ms', 0)}ms, "
-                    f"ensure_at={perf_trace.get('ensure_at_ms', 0)}ms, "
-                    f"project={perf_trace.get('ensure_project_ms', 0)}ms, "
-                    f"pipeline={perf_trace.get('generation_pipeline_ms', 0)}ms, "
-                    f"captcha={perf_trace.get('captcha_ms', 0)}ms, "
-                    f"slot_wait={image_perf.get('slot_wait_ms', 0)}ms, "
-                    f"launch_queue={image_perf.get('launch_queue_wait_ms', 0)}ms, "
-                    f"launch_stagger={image_perf.get('launch_stagger_wait_ms', 0)}ms, "
-                    f"video_slot_wait={video_perf.get('slot_wait_ms', 0)}ms"
-                )
-
-                request_log_state["finalized"] = True
-                await self._log_request(
-                    token.id,
-                    request_operation,
-                    request_payload,
-                    response_data,
-                    200,
-                    duration,
-                    log_id=request_log_state.get("id"),
-                    status_text="completed",
-                    progress=100,
-                )
+                await _finalize_generation_success(token)
 
             except (asyncio.CancelledError, GeneratorExit):
                 if (
                     not request_log_state.get("finalized")
                     and not request_log_state.get("cancelled_recorded")
                 ):
-                    request_log_state["cancelled_recorded"] = True
-                    request_log_state["finalized"] = True
-                    error_msg = "生成已取消: 客户端连接已断开"
-                    debug_logger.log_warning(f"[GENERATION] ⚠️ {error_msg}")
-                    duration = time.time() - start_time
-                    record_generation_result(
-                        generation_type or "unknown", "cancelled", duration
-                    )
-                    perf_trace["status"] = "cancelled"
-                    perf_trace["total_ms"] = int(duration * 1000)
-                    perf_trace["error"] = error_msg
-                    try:
-                        logged_id = await self._log_request(
-                            token.id if token is not None else selected_token_id,
-                            request_operation if generation_type else "generate_unknown",
-                            request_payload if "request_payload" in locals() else {"model": model},
-                            {"error": error_msg, "performance": perf_trace},
-                            499,
-                            duration,
-                            log_id=request_log_state.get("id"),
-                            status_text="cancelled",
-                            progress=request_log_state.get("progress", 0),
+                    if generation_result.get("success"):
+                        try:
+                            await _run_shielded_cleanup(
+                                _finalize_generation_success(
+                                    token if token is not None else selected_token_ref
+                                )
+                            )
+                        except Exception:
+                            pass
+                    else:
+                        request_log_state["cancelled_recorded"] = True
+                        request_log_state["finalized"] = True
+                        error_msg = "生成已取消: 客户端连接已断开"
+                        debug_logger.log_warning(f"[GENERATION] ⚠️ {error_msg}")
+                        duration = time.time() - start_time
+                        record_generation_result(
+                            generation_type or "unknown", "cancelled", duration
                         )
-                        if logged_id and not request_log_state.get("id"):
-                            request_log_state["id"] = logged_id
-                    except Exception:
-                        pass
+                        perf_trace["status"] = "cancelled"
+                        perf_trace["total_ms"] = int(duration * 1000)
+                        perf_trace["error"] = error_msg
+                        try:
+                            logged_id = await _run_shielded_cleanup(
+                                self._log_request(
+                                    token.id if token is not None else selected_token_id,
+                                    request_operation if generation_type else "generate_unknown",
+                                    request_payload if "request_payload" in locals() else {"model": model},
+                                    {"error": error_msg, "performance": perf_trace},
+                                    499,
+                                    duration,
+                                    log_id=request_log_state.get("id"),
+                                    status_text="cancelled",
+                                    progress=request_log_state.get("progress", 0),
+                                )
+                            )
+                            if logged_id and not request_log_state.get("id"):
+                                request_log_state["id"] = logged_id
+                        except Exception:
+                            pass
                 raise
             except Exception as e:
                 error_msg = f"生成失败: {str(e)}"
@@ -4653,26 +4793,59 @@ class GenerationHandler:
                     ),
                 )
             finally:
-                cookie_token = token if token is not None else selected_token_ref
-                if cookie_token is not None and hasattr(self.token_manager, "persist_rotated_cookies"):
+                release_token_id = token.id if token is not None else selected_token_id
+                if (
+                    pending_token_state.get("active")
+                    and release_token_id is not None
+                    and self.load_balancer
+                ):
                     try:
-                        await self.token_manager.persist_rotated_cookies(cookie_token)
+                        await _run_shielded_cleanup(
+                            self.load_balancer.release_pending(
+                                release_token_id,
+                                for_image_generation=(generation_type != "video"),
+                                for_video_generation=(generation_type == "video"),
+                            )
+                        )
                     except Exception:
                         pass
-                release_token_id = token.id if token is not None else selected_token_id
-                if release_token_id is not None and self.load_balancer and hasattr(self.load_balancer, "release_probe_lease"):
-                    self.load_balancer.release_probe_lease(
-                        release_token_id,
-                        scope="video" if generation_type == "video" else "image",
-                        model=model,
-                    )
-                if pending_token_state.get("active") and release_token_id is not None and self.load_balancer:
-                    await self.load_balancer.release_pending(
-                        release_token_id,
-                        for_image_generation=(generation_type != "video"),
-                        for_video_generation=(generation_type == "video"),
-                    )
-                    pending_token_state["active"] = False
+                    finally:
+                        pending_token_state["active"] = False
+
+                if (
+                    probe_lease.get("lease_token") is not None
+                    and release_token_id is not None
+                    and self.load_balancer
+                ):
+                    release_probe_fn = getattr(
+                        self.load_balancer, "release_probe_lease", None
+                    ) or getattr(self.load_balancer, "release_quota_probe", None)
+                    if callable(release_probe_fn):
+                        try:
+                            release_probe_fn(
+                                release_token_id,
+                                scope="video" if generation_type == "video" else "image",
+                                model=model,
+                                lease_token=probe_lease.get("lease_token"),
+                                qkeys=probe_lease.get("qkeys"),
+                            )
+                        except TypeError:
+                            release_probe_fn(
+                                release_token_id,
+                                scope="video" if generation_type == "video" else "image",
+                                model=model,
+                            )
+
+                cookie_token = token if token is not None else selected_token_ref
+                if cookie_token is not None and hasattr(
+                    self.token_manager, "persist_rotated_cookies"
+                ):
+                    try:
+                        await _run_shielded_cleanup(
+                            self.token_manager.persist_rotated_cookies(cookie_token)
+                        )
+                    except Exception:
+                        pass
 
             # 本次尝试已成功或以非切换类错误结束
             break
@@ -5470,6 +5643,60 @@ class GenerationHandler:
 
         return True
 
+    def _assert_token_not_in_quota_cooldown(
+        self,
+        token,
+        scope: str,
+        *,
+        model: Optional[str] = None,
+        is_quota_probe: bool = False,
+    ) -> None:
+        """参考图/视频上传前快速检查：若该账号已进入配额冷却，跳过昂贵上传并立即触发换号。"""
+        if is_quota_probe:
+            return
+        lb = getattr(self, "load_balancer", None)
+        if lb is None or not hasattr(lb, "is_token_quota_exhausted"):
+            return
+        credits = getattr(token, "credits", None)
+        if hasattr(lb, "get_token_quota_exhausted_keys"):
+            active_keys = lb.get_token_quota_exhausted_keys(
+                token.id,
+                scope,
+                model=model,
+                credits=credits,
+            )
+            if isinstance(active_keys, (list, tuple, set)):
+                if not active_keys:
+                    return
+                has_model_bucket_key = any(
+                    isinstance(key, tuple) and len(key) >= 2 and ":" in str(key[1])
+                    for key in active_keys
+                )
+                if has_model_bucket_key:
+                    skip_err = RuntimeError(
+                        "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED (pre-upload cooldown skip)"
+                    )
+                else:
+                    skip_err = RuntimeError(
+                        "PUBLIC_ERROR_USER_QUOTA_REACHED (pre-upload cooldown skip)"
+                    )
+                skip_err.pre_upload_skip = True
+                raise skip_err
+        if (
+            lb.is_token_quota_exhausted(
+                token.id,
+                scope,
+                model=model,
+                credits=credits,
+            )
+            is True
+        ):
+            skip_err = RuntimeError(
+                "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED (pre-upload cooldown skip)"
+            )
+            skip_err.pre_upload_skip = True
+            raise skip_err
+
     @staticmethod
     def _cache_uploaded_image_l1(
         cache_key: Tuple[int, str, str],
@@ -5482,6 +5709,74 @@ class GenerationHandler:
         _UPLOADED_IMAGE_CACHE[cache_key] = (media_id, ts)
         while len(_UPLOADED_IMAGE_CACHE) > _UPLOADED_IMAGE_CACHE_MAX:
             _UPLOADED_IMAGE_CACHE.popitem(last=False)
+
+    async def _persist_rotated_upload_cookies(
+        self,
+        *,
+        token,
+        original_cookies: str,
+    ) -> None:
+        """Persist rotated cookies from an upload task without parallel CAS races."""
+        if not original_cookies or not hasattr(
+            self.flow_client, "get_updated_flow_cookies"
+        ):
+            return
+        try:
+            updated_cookies = str(
+                self.flow_client.get_updated_flow_cookies(original_cookies) or ""
+            ).strip()
+        except Exception:
+            return
+        if not updated_cookies or updated_cookies == original_cookies:
+            return
+
+        tm = getattr(self, "token_manager", None)
+        if tm is None or not hasattr(tm, "persist_rotated_cookies"):
+            return
+
+        async def _persist_locked() -> None:
+            current_cookies = str(getattr(token, "google_cookies", None) or "").strip()
+            if updated_cookies == current_cookies:
+                return
+            cas_base = current_cookies or original_cookies
+            ctx_var = getattr(self.flow_client, "_flow_cookie_storage_ctx", None)
+            reanchored = False
+            prev_snapshot = None
+            if cas_base != original_cookies and ctx_var is not None:
+                try:
+                    prev_snapshot = ctx_var.get()
+                    ctx_var.set((cas_base, updated_cookies))
+                    reanchored = True
+                except Exception:
+                    reanchored = False
+            saved = None
+            try:
+                try:
+                    saved = await tm.persist_rotated_cookies(
+                        token, original_cookies=cas_base
+                    )
+                except TypeError:
+                    saved = await tm.persist_rotated_cookies(token)
+            except Exception:
+                saved = None
+            finally:
+                if reanchored and ctx_var is not None:
+                    after_cookies = str(
+                        getattr(token, "google_cookies", None) or ""
+                    ).strip()
+                    if not saved and after_cookies != updated_cookies:
+                        try:
+                            ctx_var.set(prev_snapshot)
+                        except Exception:
+                            pass
+
+        token_id = getattr(token, "id", None)
+        if token_id is not None:
+            lock = _get_upload_cookie_persist_lock(int(token_id))
+            async with lock:
+                await _persist_locked()
+        else:
+            await _persist_locked()
 
     async def _upload_image_cached(
         self,
@@ -5504,135 +5799,163 @@ class GenerationHandler:
         )
         loop = asyncio.get_running_loop()
 
-        if not bypass_cache and cache_key is not None:
-            # 1. Check L1 LRU cache
-            if cache_enabled:
-                cached = _UPLOADED_IMAGE_CACHE.get(cache_key)
-                if cached is not None:
-                    cached_media_id, cached_at = cached
-                    if (time.time() - cached_at) <= ttl_seconds:
-                        _UPLOADED_IMAGE_CACHE.move_to_end(cache_key)
-                        return cached_media_id, True
-                    _UPLOADED_IMAGE_CACHE.pop(cache_key, None)
+        while True:
+            if not bypass_cache and cache_key is not None:
+                # 1. Check L1 LRU cache
+                if cache_enabled:
+                    cached = _UPLOADED_IMAGE_CACHE.get(cache_key)
+                    if cached is not None:
+                        cached_media_id, cached_at = cached
+                        if (time.time() - cached_at) <= ttl_seconds:
+                            _UPLOADED_IMAGE_CACHE.move_to_end(cache_key)
+                            return cached_media_id, True
+                        _UPLOADED_IMAGE_CACHE.pop(cache_key, None)
 
-            # Check singleflight before hitting L2
-            inflight = _UPLOADED_IMAGE_INFLIGHT.get(cache_key)
-            if (
-                inflight is not None
-                and inflight.get_loop() is loop
-                and not inflight.done()
-            ):
-                media_id = await asyncio.shield(inflight)
-                return media_id, True
-
-            # 2. Check L2 SQLite cache
-            if cache_enabled:
-                db = getattr(self, "db", None)
-                if db is not None and hasattr(db, "get_uploaded_image_media_id"):
+                # Check singleflight before hitting L2
+                inflight = _UPLOADED_IMAGE_INFLIGHT.get(cache_key)
+                if (
+                    inflight is not None
+                    and inflight.get_loop() is loop
+                    and not inflight.done()
+                ):
                     try:
-                        l2_media_id = await db.get_uploaded_image_media_id(
-                            int(token_id),
-                            normalized_project_id,
-                            image_sha256,
-                            max_age_seconds=ttl_seconds,
-                        )
-                    except Exception as exc:
-                        debug_logger.log_warning(
-                            f"[UPLOAD_CACHE] 读取 L2 上传缓存失败，降级直传: {exc}"
-                        )
-                        l2_media_id = None
-                    if l2_media_id:
-                        self._cache_uploaded_image_l1(cache_key, l2_media_id)
-                        return l2_media_id, True
+                        media_id = await asyncio.shield(inflight)
+                    except asyncio.CancelledError:
+                        current_task = asyncio.current_task()
+                        if current_task is not None and current_task.cancelling() > 0:
+                            raise
+                        continue
+                    if media_id is _SINGLEFLIGHT_OWNER_CANCELLED:
+                        continue
+                    return media_id, True
 
-            # Re-check L1 & singleflight after L2 await to avoid race window
-            if cache_enabled:
-                cached = _UPLOADED_IMAGE_CACHE.get(cache_key)
-                if cached is not None:
-                    cached_media_id, cached_at = cached
-                    if (time.time() - cached_at) <= ttl_seconds:
-                        _UPLOADED_IMAGE_CACHE.move_to_end(cache_key)
-                        return cached_media_id, True
-                    _UPLOADED_IMAGE_CACHE.pop(cache_key, None)
-
-            inflight = _UPLOADED_IMAGE_INFLIGHT.get(cache_key)
-            if (
-                inflight is not None
-                and inflight.get_loop() is loop
-                and not inflight.done()
-            ):
-                media_id = await asyncio.shield(inflight)
-                return media_id, True
-
-        future: Optional[asyncio.Future] = None
-        if not bypass_cache and cache_key is not None:
-            future = loop.create_future()
-            _UPLOADED_IMAGE_INFLIGHT[cache_key] = future
-
-        original_cookies = str(getattr(token, "google_cookies", None) or "").strip()
-        try:
-            media_id = await self.flow_client.upload_image(
-                token.at,
-                image_bytes,
-                aspect_ratio,
-                project_id=project_id,
-                token_id=token_id,
-                google_cookies=original_cookies or None,
-            )
-            if cache_enabled and cache_key is not None and media_id:
-                self._cache_uploaded_image_l1(cache_key, media_id)
-                db = getattr(self, "db", None)
-                if db is not None and hasattr(db, "upsert_uploaded_image_media_id"):
-                    try:
-                        await db.upsert_uploaded_image_media_id(
-                            int(token_id),
-                            normalized_project_id,
-                            image_sha256,
-                            media_id,
-                        )
-                    except Exception as exc:
-                        debug_logger.log_warning(
-                            f"[UPLOAD_CACHE] 写入 L2 上传缓存失败（已忽略）: {exc}"
-                        )
-            if future is not None and not future.done():
-                future.set_result(media_id)
-            return media_id, False
-        except BaseException as exc:
-            if future is not None and not future.done():
-                if isinstance(exc, asyncio.CancelledError):
-                    future.cancel()
-                else:
-                    future.set_exception(exc)
-                    future.exception()
-            raise
-        finally:
-            if original_cookies and hasattr(self.flow_client, "get_updated_flow_cookies"):
-                try:
-                    updated_cookies = str(
-                        self.flow_client.get_updated_flow_cookies(original_cookies) or ""
-                    ).strip()
-                except Exception:
-                    updated_cookies = ""
-                if updated_cookies and updated_cookies != original_cookies:
-                    tm = getattr(self, "token_manager", None)
-                    if tm is not None and hasattr(tm, "persist_rotated_cookies"):
+                # 2. Check L2 SQLite cache
+                if cache_enabled:
+                    db = getattr(self, "db", None)
+                    l2_getter = (
+                        getattr(db, "get_uploaded_image_media_id", None)
+                        or getattr(db, "get_uploaded_image_cache", None)
+                        if db is not None
+                        else None
+                    )
+                    if callable(l2_getter):
                         try:
-                            await tm.persist_rotated_cookies(
-                                token, original_cookies=original_cookies
+                            l2_media_id = await l2_getter(
+                                int(token_id),
+                                normalized_project_id,
+                                image_sha256,
+                                max_age_seconds=ttl_seconds,
                             )
-                        except TypeError:
-                            try:
-                                await tm.persist_rotated_cookies(token)
-                            except Exception:
-                                pass
-                        except Exception:
-                            pass
-            if (
-                future is not None
-                and cache_key is not None
-                and _UPLOADED_IMAGE_INFLIGHT.get(cache_key) is future
-            ):
-                _UPLOADED_IMAGE_INFLIGHT.pop(cache_key, None)
+                        except Exception as exc:
+                            debug_logger.log_warning(
+                                f"[UPLOAD_CACHE] 读取 L2 上传缓存失败，降级直传: {exc}"
+                            )
+                            l2_media_id = None
+                        if l2_media_id:
+                            self._cache_uploaded_image_l1(cache_key, l2_media_id)
+                            return l2_media_id, True
+
+                # Re-check L1 & singleflight after L2 await to avoid race window
+                if cache_enabled:
+                    cached = _UPLOADED_IMAGE_CACHE.get(cache_key)
+                    if cached is not None:
+                        cached_media_id, cached_at = cached
+                        if (time.time() - cached_at) <= ttl_seconds:
+                            _UPLOADED_IMAGE_CACHE.move_to_end(cache_key)
+                            return cached_media_id, True
+                        _UPLOADED_IMAGE_CACHE.pop(cache_key, None)
+
+                inflight = _UPLOADED_IMAGE_INFLIGHT.get(cache_key)
+                if (
+                    inflight is not None
+                    and inflight.get_loop() is loop
+                    and not inflight.done()
+                ):
+                    try:
+                        media_id = await asyncio.shield(inflight)
+                    except asyncio.CancelledError:
+                        current_task = asyncio.current_task()
+                        if current_task is not None and current_task.cancelling() > 0:
+                            raise
+                        continue
+                    if media_id is _SINGLEFLIGHT_OWNER_CANCELLED:
+                        continue
+                    return media_id, True
+
+            future: Optional[asyncio.Future] = None
+            if not bypass_cache and cache_key is not None:
+                future = loop.create_future()
+                _UPLOADED_IMAGE_INFLIGHT[cache_key] = future
+
+            original_cookies = str(getattr(token, "google_cookies", None) or "").strip()
+            try:
+                media_id = await self.flow_client.upload_image(
+                    token.at,
+                    image_bytes,
+                    aspect_ratio,
+                    project_id=project_id,
+                    token_id=token_id,
+                    google_cookies=original_cookies or None,
+                )
+                if cache_enabled and cache_key is not None and media_id:
+                    self._cache_uploaded_image_l1(cache_key, media_id)
+                    db = getattr(self, "db", None)
+                    l2_upserter = (
+                        getattr(db, "upsert_uploaded_image_media_id", None)
+                        or getattr(db, "upsert_uploaded_image_cache", None)
+                        if db is not None
+                        else None
+                    )
+                    if callable(l2_upserter):
+                        try:
+                            await l2_upserter(
+                                int(token_id),
+                                normalized_project_id,
+                                image_sha256,
+                                media_id,
+                            )
+                        except Exception as exc:
+                            debug_logger.log_warning(
+                                f"[UPLOAD_CACHE] 写入 L2 上传缓存失败（已忽略）: {exc}"
+                            )
+                if (
+                    future is not None
+                    and cache_key is not None
+                    and _UPLOADED_IMAGE_INFLIGHT.get(cache_key) is future
+                ):
+                    _UPLOADED_IMAGE_INFLIGHT.pop(cache_key, None)
+                if future is not None and not future.done():
+                    future.set_result(media_id)
+                return media_id, False
+            except BaseException as exc:
+                if (
+                    future is not None
+                    and cache_key is not None
+                    and _UPLOADED_IMAGE_INFLIGHT.get(cache_key) is future
+                ):
+                    _UPLOADED_IMAGE_INFLIGHT.pop(cache_key, None)
+                if future is not None and not future.done():
+                    if isinstance(exc, asyncio.CancelledError):
+                        future.set_result(_SINGLEFLIGHT_OWNER_CANCELLED)
+                    else:
+                        future.set_exception(exc)
+                        future.exception()
+                raise
+            finally:
+                # Always pop inflight entry synchronously BEFORE any await so cancellation
+                # or errors during cookie persistence can never leak a singleflight key.
+                if (
+                    future is not None
+                    and cache_key is not None
+                    and _UPLOADED_IMAGE_INFLIGHT.get(cache_key) is future
+                ):
+                    _UPLOADED_IMAGE_INFLIGHT.pop(cache_key, None)
+                if future is not None and not future.done():
+                    future.set_result(_SINGLEFLIGHT_OWNER_CANCELLED)
+                await self._persist_rotated_upload_cookies(
+                    token=token,
+                    original_cookies=original_cookies,
+                )
 
     async def _upload_images_parallel(
         self,
@@ -5643,10 +5966,15 @@ class GenerationHandler:
         aspect_ratio: str,
         bypass_cache: bool = False,
         concurrency_override: Optional[int] = None,
+        stats: Optional[Dict[str, int]] = None,
     ) -> Tuple[List[str], int, int]:
         """Upload images concurrently with bounded semaphore & in-request sha256 dedup
         while strictly preserving index order."""
         if not images:
+            if stats is not None:
+                stats["cache_hits"] = 0
+                stats["cache_misses"] = 0
+                stats["in_request_dedup_hits"] = 0
             return [], 0, 0
 
         concurrency = (
@@ -5719,24 +6047,49 @@ class GenerationHandler:
         finally:
             if rotated_cookie_snapshots:
                 try:
-                    from .browser_cookie_utils import (
-                        merge_same_session_google_cookies,
-                    )
-
-                    merged_cookies = parent_original_cookies or rotated_cookie_snapshots[0][0]
-                    for _, snap_updated in rotated_cookie_snapshots:
-                        try:
-                            candidate = merge_same_session_google_cookies(
-                                merged_cookies, snap_updated
-                            )
-                            if candidate:
-                                merged_cookies = candidate
-                        except Exception:
-                            merged_cookies = snap_updated
                     ctx_var = getattr(self.flow_client, "_flow_cookie_storage_ctx", None)
-                    if ctx_var is not None and merged_cookies:
-                        base_orig = parent_original_cookies or rotated_cookie_snapshots[0][0]
-                        ctx_var.set((base_orig, merged_cookies))
+                    if ctx_var is not None:
+                        current_token_cookies = str(
+                            getattr(token, "google_cookies", None) or ""
+                        ).strip()
+                        matching_snapshots = [
+                            (snap_orig, snap_updated)
+                            for snap_orig, snap_updated in rotated_cookie_snapshots
+                            if snap_updated
+                            and snap_orig
+                            and snap_orig != snap_updated
+                            and (
+                                (
+                                    current_token_cookies
+                                    and snap_orig == current_token_cookies
+                                    and snap_updated != current_token_cookies
+                                )
+                                or (
+                                    not current_token_cookies
+                                    and not parent_original_cookies
+                                )
+                            )
+                        ]
+                        if matching_snapshots:
+                            from .browser_cookie_utils import (
+                                merge_same_session_google_cookies,
+                            )
+
+                            base_orig = (
+                                current_token_cookies or matching_snapshots[0][0]
+                            )
+                            merged_cookies = base_orig
+                            for _, snap_updated in matching_snapshots:
+                                try:
+                                    candidate = merge_same_session_google_cookies(
+                                        merged_cookies, snap_updated
+                                    )
+                                    if candidate:
+                                        merged_cookies = candidate
+                                except Exception:
+                                    merged_cookies = snap_updated
+                            if merged_cookies and merged_cookies != base_orig:
+                                ctx_var.set((base_orig, merged_cookies))
                 except Exception:
                     pass
 
@@ -5745,13 +6098,20 @@ class GenerationHandler:
         ordered_media_ids: List[str] = []
         cache_hits = 0
         cache_misses = 0
+        in_request_dedup_hits = 0
         for digest, is_dup in zip(ordered_hashes, is_duplicate_slot):
             media_id, cache_hit = hash_to_result[digest]
             ordered_media_ids.append(media_id)
-            if is_dup or cache_hit:
+            if is_dup:
+                in_request_dedup_hits += 1
+            elif cache_hit:
                 cache_hits += 1
             else:
                 cache_misses += 1
+        if stats is not None:
+            stats["cache_hits"] = cache_hits
+            stats["cache_misses"] = cache_misses
+            stats["in_request_dedup_hits"] = in_request_dedup_hits
         return ordered_media_ids, cache_hits, cache_misses
 
     async def _invalidate_uploaded_images(
@@ -5808,6 +6168,7 @@ class GenerationHandler:
         seed: Optional[int] = None,
         character_ids: Optional[List[str]] = None,
         image_count: Optional[int] = None,
+        is_quota_probe: bool = False,
     ) -> AsyncGenerator:
         """处理图片生成 (同步返回，支持 1..4 批量原生 ogiZ0b)"""
 
@@ -5867,6 +6228,7 @@ class GenerationHandler:
             image_inputs: List[Dict[str, str]] = []
             upload_cache_hits = 0
             upload_cache_misses = 0
+            upload_in_request_dedup_hits = 0
             upload_concurrency = _get_upload_concurrency()
             if (
                 isinstance(perf_trace, dict)
@@ -5878,32 +6240,22 @@ class GenerationHandler:
                 # Pre-upload quota guard: if another concurrent request just marked this
                 # token quota-exhausted while we initialized, skip the expensive upload
                 # immediately so the outer failover loop switches to a healthy token.
-                lb_ref = getattr(self, "load_balancer", None)
                 pre_upload_model = (
                     (perf_trace.get("model") if isinstance(perf_trace, dict) else None)
                     or model_config.get("model_name")
                 )
-                if (
-                    lb_ref is not None
-                    and hasattr(lb_ref, "is_token_quota_exhausted")
-                    and lb_ref.is_token_quota_exhausted(
-                        token.id,
-                        "image",
-                        model=pre_upload_model,
-                        credits=getattr(token, "credits", None),
-                    )
-                    is True
-                ):
-                    skip_err = RuntimeError(
-                        "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED (pre-upload cooldown skip)"
-                    )
-                    skip_err.pre_upload_skip = True
-                    raise skip_err
+                self._assert_token_not_in_quota_cooldown(
+                    token,
+                    "image",
+                    model=pre_upload_model,
+                    is_quota_probe=is_quota_probe,
+                )
                 if stream:
                     yield self._create_stream_chunk(
                         f"上传 {len(images)} 张参考图片...\n"
                     )
 
+                upload_stats: Dict[str, int] = {}
                 media_ids, upload_cache_hits, upload_cache_misses = (
                     await self._upload_images_parallel(
                         token=token,
@@ -5911,7 +6263,11 @@ class GenerationHandler:
                         images=images,
                         aspect_ratio=effective_aspect_ratio,
                         concurrency_override=upload_concurrency,
+                        stats=upload_stats,
                     )
+                )
+                upload_in_request_dedup_hits = int(
+                    upload_stats.get("in_request_dedup_hits") or 0
                 )
                 record_upload_cache(
                     hits=upload_cache_hits,
@@ -5931,6 +6287,9 @@ class GenerationHandler:
                 )
                 image_trace["upload_cache_hits"] = upload_cache_hits
                 image_trace["upload_cache_misses"] = upload_cache_misses
+                image_trace["upload_in_request_dedup_hits"] = (
+                    upload_in_request_dedup_hits
+                )
                 image_trace["upload_concurrency"] = upload_concurrency
 
             # 调用生成API
@@ -6698,6 +7057,7 @@ class GenerationHandler:
         reference_audio_id: Optional[str] = None,
         reference_audio_ids: Optional[List[str]] = None,
         source_videos: Optional[List[bytes]] = None,
+        is_quota_probe: bool = False,
     ) -> AsyncGenerator:
         """处理视频生成 (异步轮询)"""
 
@@ -6875,6 +7235,16 @@ class GenerationHandler:
             # Omni video edit: 先上传源视频，参考图随后按 Omni 参考图流程上传
             source_video: Optional[Dict[str, Any]] = None
             if video_type == "omni" and source_videos:
+                pre_upload_model = (
+                    (perf_trace.get("model") if isinstance(perf_trace, dict) else None)
+                    or model_config.get("model_key")
+                )
+                self._assert_token_not_in_quota_cooldown(
+                    token,
+                    "video",
+                    model=pre_upload_model,
+                    is_quota_probe=is_quota_probe,
+                )
                 if stream:
                     yield self._create_stream_chunk("上传 Omni 源视频...\n")
                 await self._refresh_token_credentials_snapshot(token)
@@ -6906,27 +7276,16 @@ class GenerationHandler:
                 hits = 0
                 misses = 0
                 if images:
-                    lb_ref = getattr(self, "load_balancer", None)
                     pre_upload_model = (
                         (perf_trace.get("model") if isinstance(perf_trace, dict) else None)
                         or model_config.get("model_key")
                     )
-                    if (
-                        lb_ref is not None
-                        and hasattr(lb_ref, "is_token_quota_exhausted")
-                        and lb_ref.is_token_quota_exhausted(
-                            token.id,
-                            "video",
-                            model=pre_upload_model,
-                            credits=getattr(token, "credits", None),
-                        )
-                        is True
-                    ):
-                        skip_err = RuntimeError(
-                            "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED (pre-upload cooldown skip)"
-                        )
-                        skip_err.pre_upload_skip = True
-                        raise skip_err
+                    self._assert_token_not_in_quota_cooldown(
+                        token,
+                        "video",
+                        model=pre_upload_model,
+                        is_quota_probe=is_quota_probe,
+                    )
                 vid_upload_started_at = time.time()
 
                 # I2V: 首尾帧处理
@@ -7671,12 +8030,22 @@ class GenerationHandler:
                     if not ordered_resolved:
                         first_err = next(iter(batch_errors.values()), "视频生成失败")
                         await self._fail_video_task(operations, first_err)
-                        friendly_error = f"视频生成失败: {first_err}，请重试"
-                        self._mark_generation_failed(generation_result, friendly_error)
+                        is_content_policy = self._is_content_policy_error(first_err)
+                        if is_content_policy:
+                            friendly_error = f"视频生成失败: {first_err}"
+                            response_status = 400
+                            response_error_code = "content_policy_violation"
+                        else:
+                            friendly_error = f"视频生成失败: {first_err}，请重试"
+                            response_status = 502
+                            response_error_code = None
                         if stream:
                             yield self._create_stream_chunk(f"错误: {friendly_error}\n")
-                        yield self._create_error_response(
-                            friendly_error, status_code=502
+                        yield self._generation_error_response(
+                            generation_result,
+                            friendly_error,
+                            response_status,
+                            error_code=response_error_code,
                         )
                         return
 
@@ -8025,7 +8394,7 @@ class GenerationHandler:
 
                 elif status == "MEDIA_GENERATION_STATUS_FAILED":
                     # 生成失败 - 提取错误信息
-                    error_info = operation.get("operation", {}).get("error", {})
+                    error_info = (operation.get("operation") or {}).get("error") or {}
                     error_code = error_info.get("code", "unknown")
                     error_message = error_info.get("message", "未知错误")
                     
@@ -8034,12 +8403,26 @@ class GenerationHandler:
                         checked_operations, f"{error_message} (code: {error_code})"
                     )
                     
-                    # 返回友好的错误消息，提示用户重试
-                    friendly_error = f"视频生成失败: {error_message}，请重试"
+                    is_content_policy = (
+                        self._is_content_policy_error(error_code)
+                        or self._is_content_policy_error(error_message)
+                    )
+                    if is_content_policy:
+                        friendly_error = f"视频生成失败: {error_message}"
+                        response_status = 400
+                        response_error_code = "content_policy_violation"
+                    else:
+                        # 返回友好的错误消息，提示用户重试
+                        friendly_error = f"视频生成失败: {error_message}，请重试"
+                        response_status = 502
+                        response_error_code = None
                     if stream:
                         yield self._create_stream_chunk(f"错误: {friendly_error}\n")
                     yield self._generation_error_response(
-                        generation_result, friendly_error, 502
+                        generation_result,
+                        friendly_error,
+                        response_status,
+                        error_code=response_error_code,
                     )
                     return
 

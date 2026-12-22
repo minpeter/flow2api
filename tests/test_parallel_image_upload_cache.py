@@ -124,25 +124,25 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_parallel_upload_runs_concurrently_and_preserves_order(self):
         images = [f"image-bytes-{i}".encode("utf-8") for i in range(4)]
-        # Later images finish faster so order must be preserved by index, not completion order
-        delays = {
-            images[0]: 0.16,
-            images[1]: 0.14,
-            images[2]: 0.12,
-            images[3]: 0.10,
-        }
+        index_by_bytes = {images[i]: i for i in range(4)}
         expected_ids = {images[i]: f"media-id-{i}" for i in range(4)}
         active = 0
         peak_active = 0
         completion_order = []
+        release_gates = {images[i]: asyncio.Event() for i in range(4)}
 
         async def fake_upload(at, image_bytes, aspect_ratio, **kwargs):
             nonlocal active, peak_active
+            idx = index_by_bytes[image_bytes]
             active += 1
             peak_active = max(peak_active, active)
             try:
-                await asyncio.sleep(delays[image_bytes])
+                if active == 4:
+                    release_gates[images[3]].set()
+                await asyncio.wait_for(release_gates[image_bytes].wait(), timeout=2.0)
                 completion_order.append(expected_ids[image_bytes])
+                if idx > 0:
+                    release_gates[images[idx - 1]].set()
                 return expected_ids[image_bytes]
             finally:
                 active -= 1
@@ -151,24 +151,20 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
         handler.flow_client.upload_image = AsyncMock(side_effect=fake_upload)
         token = _make_token(1, "proj-parallel")
 
-        started = time.perf_counter()
         media_ids, hits, misses = await handler._upload_images_parallel(
             token=token,
             project_id="proj-parallel",
             images=images,
             aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
         )
-        elapsed = time.perf_counter() - started
 
-        # Sequential sum is 0.52s; parallel with concurrency=4 should finish well under 0.35s
-        self.assertLess(elapsed, 0.35)
-        self.assertGreaterEqual(peak_active, 2)
+        self.assertEqual(peak_active, 4)
         self.assertEqual(media_ids, ["media-id-0", "media-id-1", "media-id-2", "media-id-3"])
         self.assertEqual(hits, 0)
         self.assertEqual(misses, 4)
-        # Confirm later image actually finished before earlier image
-        self.assertEqual(completion_order[0], "media-id-3")
-        self.assertEqual(completion_order[-1], "media-id-0")
+        self.assertEqual(
+            completion_order, ["media-id-3", "media-id-2", "media-id-1", "media-id-0"]
+        )
 
     async def test_upload_concurrency_env_clamping(self):
         with patch.dict(os.environ, {"FLOW2API_UPLOAD_CONCURRENCY": "2"}):
@@ -424,15 +420,18 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
         dup_img = b"identical-image-bytes"
 
         # Case 1: Two identical images inside the same request
+        dup_stats = {}
         media_ids, hits, misses = await handler._upload_images_parallel(
             token=token,
             project_id="proj-sf",
             images=[dup_img, dup_img],
             aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+            stats=dup_stats,
         )
         self.assertEqual(upload_calls, 1)
         self.assertEqual(media_ids, ["sf-media-1", "sf-media-1"])
-        self.assertEqual((hits, misses), (1, 1))
+        self.assertEqual((hits, misses), (0, 1))
+        self.assertEqual(dup_stats["in_request_dedup_hits"], 1)
         self.assertEqual(len(gh._UPLOADED_IMAGE_INFLIGHT), 0)
 
         # Case 2: Two concurrent requests for another uncached image
@@ -797,7 +796,22 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
             ref_c: "vid-ref-c-id",
         }
 
+        i2v_active = 0
+        i2v_peak_active = 0
+        i2v_both_started = asyncio.Event()
+
         async def fake_upload(at, image_bytes, aspect_ratio, **kwargs):
+            nonlocal i2v_active, i2v_peak_active
+            if image_bytes in (frame_start, frame_end):
+                i2v_active += 1
+                i2v_peak_active = max(i2v_peak_active, i2v_active)
+                try:
+                    if i2v_active == 2:
+                        i2v_both_started.set()
+                    await asyncio.wait_for(i2v_both_started.wait(), timeout=2.0)
+                    return id_map[image_bytes]
+                finally:
+                    i2v_active -= 1
             await asyncio.sleep(delays[image_bytes])
             return id_map[image_bytes]
 
@@ -805,7 +819,6 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
         handler.flow_client.upload_image = AsyncMock(side_effect=fake_upload)
 
         # I2V 2-frame: parallel upload + exact start/end order
-        t0 = time.perf_counter()
         chunks_i2v = [
             c
             async for c in handler._handle_video_generation(
@@ -825,9 +838,8 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
                 request_log_state={},
             )
         ]
-        i2v_elapsed = time.perf_counter() - t0
         self.assertEqual(len(chunks_i2v), 1)
-        self.assertLess(i2v_elapsed, 0.25)
+        self.assertEqual(i2v_peak_active, 2)
         call_kwargs = handler.flow_client.generate_video_start_end.call_args.kwargs
         self.assertEqual(call_kwargs["start_media_id"], "vid-start-id")
         self.assertEqual(call_kwargs["end_media_id"], "vid-end-id")

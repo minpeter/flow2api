@@ -657,8 +657,9 @@ class TestFP18AndFP112EarlyReturnsAndPendingRelease(unittest.IsolatedAsyncioTest
         )
         lb = LoadBalancer(tm, concurrency_manager=None)
         lb._check_extension_route = AsyncMock(return_value=(True, ""))
-        # Also arm a probe lease on token 12 to prove release_probe_lease runs with selected_token_id!
-        lb._quota_probe_inflight[(12, "image:nano-banana-3")] = 9999999999.0
+        # Put token 12 in aged quota cooldown so select_token acquires a probe lease owned by this request
+        lb.mark_quota_cooldown(12, "image", model="nano-banana-3", seconds=600)
+        lb._quota_last_probe[(12, "image:nano-banana-3")] = __import__("time").monotonic() - 3600
 
         handler = GenerationHandler(
             flow_client=types.SimpleNamespace(clear_request_fingerprint=Mock()),

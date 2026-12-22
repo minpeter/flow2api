@@ -290,17 +290,20 @@ class TestDynamicQueueAndUploadDedupAndLRU(unittest.IsolatedAsyncioTestCase):
         handler._upload_image_cached = fake_upload_cached
         tok = SimpleNamespace(id=1)
 
+        upload_stats = {}
         media_ids, hits, misses = await handler._upload_images_parallel(
             token=tok,
             project_id="p1",
             images=[b"imgA", b"imgB", b"imgA", b"imgA"],
             aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
             concurrency_override=2,
+            stats=upload_stats,
         )
         self.assertEqual(media_ids, ["media-imgA", "media-imgB", "media-imgA", "media-imgA"])
         self.assertEqual(len(calls), 2)
-        self.assertEqual(hits, 2)
+        self.assertEqual(hits, 0)
         self.assertEqual(misses, 2)
+        self.assertEqual(upload_stats["in_request_dedup_hits"], 2)
 
     async def test_uploaded_image_cache_lru_touch_and_wal_checkpoint_on_close(self):
         with tempfile.TemporaryDirectory() as tmpdir:

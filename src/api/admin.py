@@ -3215,8 +3215,8 @@ class AlertTestRequest(BaseModel):
 class DrainModeRequest(BaseModel):
     enabled: bool
     reason: Optional[str] = ""
-    retry_after_seconds: int = 5
-    max_duration_seconds: int = 600
+    retry_after_seconds: Optional[int] = 5
+    max_duration_seconds: Optional[int] = 600
 
 
 def _enrich_drain_status_with_active_video_jobs(

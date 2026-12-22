@@ -9,6 +9,7 @@ from collections import deque
 import os
 import random
 import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Deque, Dict, Iterable, Optional
 
@@ -119,8 +120,8 @@ class LoadBalancer:
         self._soft_throttle_keys: set[tuple[int, str]] = set()
         # Last probe monotonic timestamp per quota-exhausted key
         self._quota_last_probe: Dict[tuple[int, str], float] = {}
-        # Single-flight probe lease monotonic expiry (prevents burst probe races across awaits)
-        self._quota_probe_inflight: Dict[tuple[int, str], float] = {}
+        # Single-flight probe lease: key -> (lease_token, monotonic_expiry)
+        self._quota_probe_inflight: Dict[tuple[int, str], tuple[object, float]] = {}
         # Consecutive hard risk rejections per (token_id, scope)
         self._risk_streak: Dict[tuple[int, str], int] = {}
         # Penalty memory: (token_id, scope) -> (last_streak, expires_mono)
@@ -488,19 +489,84 @@ class LoadBalancer:
                 self._record_rolling_window_usage(wkey, weight)
         return cleared_quota
 
-    def release_probe_lease(
-        self, token_id: int, scope: Optional[str] = None, model: Optional[str] = None
+    def _get_probe_lease(
+        self, key: tuple[int, str], now: Optional[float] = None
+    ) -> Optional[tuple[object, float]]:
+        entry = self._quota_probe_inflight.get(key)
+        if entry is None:
+            return None
+        if isinstance(entry, tuple) and len(entry) == 2:
+            lease_token, expires_at = entry
+        else:
+            lease_token, expires_at = None, float(entry)
+        current = time.monotonic() if now is None else now
+        if expires_at <= current:
+            self._quota_probe_inflight.pop(key, None)
+            return None
+        return lease_token, expires_at
+
+    def _release_claimed_probe_keys(
+        self, keys: Iterable[tuple[int, str]], lease_token: Optional[object]
     ) -> None:
-        norm_model = self._normalize_model(model)
-        for key in list(self._quota_probe_inflight):
-            if key[0] != token_id:
+        for qkey in keys:
+            entry = self._quota_probe_inflight.get(qkey)
+            if entry is None:
                 continue
-            if scope is None:
-                self._quota_probe_inflight.pop(key, None)
-            elif norm_model and key[1] in {scope, f"{scope}:{norm_model}"}:
-                self._quota_probe_inflight.pop(key, None)
-            elif not norm_model and (key[1] == scope or key[1].startswith(f"{scope}:")):
-                self._quota_probe_inflight.pop(key, None)
+            if lease_token is not None:
+                stored_token = (
+                    entry[0] if isinstance(entry, tuple) and len(entry) == 2 else None
+                )
+                if stored_token != lease_token:
+                    continue
+            self._quota_probe_inflight.pop(qkey, None)
+
+    def is_quota_probe_active(
+        self,
+        token_id: int,
+        scope: str,
+        *,
+        model: Optional[str] = None,
+        lease_token: Optional[object] = None,
+    ) -> bool:
+        """Return True when token_id has an active quota recovery probe lease; filters by lease_token if provided."""
+        now = time.monotonic()
+        for key in self._matching_cooldown_keys(token_id, scope, model=model):
+            entry = self._get_probe_lease(key, now=now)
+            if entry is None:
+                continue
+            if lease_token is None or entry[0] == lease_token:
+                return True
+        return False
+
+    def release_probe_lease(
+        self,
+        token_id: int,
+        scope: Optional[str] = None,
+        model: Optional[str] = None,
+        *,
+        lease_token: Optional[object] = None,
+        qkeys: Optional[Iterable[tuple[int, str]]] = None,
+    ) -> None:
+        """Release a quota recovery probe lease; when lease_token is set, only release matching leases."""
+        if qkeys is not None:
+            target_keys = [key for key in qkeys if key[0] == token_id]
+        else:
+            norm_model = self._normalize_model(model)
+            target_keys = []
+            for key in list(self._quota_probe_inflight):
+                if key[0] != token_id:
+                    continue
+                if scope is None:
+                    target_keys.append(key)
+                elif norm_model and key[1] in {scope, f"{scope}:{norm_model}"}:
+                    target_keys.append(key)
+                elif not norm_model and (
+                    key[1] == scope or key[1].startswith(f"{scope}:")
+                ):
+                    target_keys.append(key)
+        self._release_claimed_probe_keys(target_keys, lease_token)
+
+    release_quota_probe = release_probe_lease
 
     # ------------------------------------------------------------------
     # Cooldown key helpers & state transitions
@@ -585,7 +651,13 @@ class LoadBalancer:
         *,
         force_update: bool = False,
     ) -> float:
-        """Mark quota / per-model daily limit cooldown with CAS protection against burst extensions."""
+        """Mark quota / per-model daily limit cooldown with CAS protection against burst extensions.
+
+        With default ``skip_quota_exhausted=False``, the cooled token is ranked last as a
+        fallback. When callers pass ``skip_quota_exhausted=True``, the token is skipped
+        during cooldown and only eligible for a single-flight recovery probe once all
+        candidates are cooled and ``allow_quota_probe=True``.
+        """
         key = self._quota_scope_key(token_id, scope, model=model)
         now = time.monotonic()
         proposed_exp = now + float(seconds)
@@ -1021,11 +1093,17 @@ class LoadBalancer:
         skip_quota_exhausted: bool = False,
         allow_quota_probe: bool = False,
         required_token_id: Optional[int] = None,
+        probe_lease_out: Optional[Dict[str, Any]] = None,
     ) -> Optional[Token]:
         """Select a token using load-, health-, tier-, LRU-, and quota-window-aware balancing.
 
         When required_token_id is set, only the account owning the selected project is considered.
+        When probe_lease_out is provided, it is populated with ``{"qkey", "qkeys", "lease_token"}``
+        if and only if this call claimed a quota recovery probe lease.
         """
+        if probe_lease_out is not None:
+            probe_lease_out.clear()
+
         debug_logger.log_info(
             f"[LOAD_BALANCER] 开始选择Token (图片生成={for_image_generation}, "
             f"视频生成={for_video_generation}, 模型={model}, 预占槽位={reserve})"
@@ -1192,7 +1270,7 @@ class LoadBalancer:
                 for item in available_tokens:
                     # Single-flight probe lease check: skip keys already being probed concurrently
                     if any(
-                        self._quota_probe_inflight.get(k, 0.0) > now
+                        self._get_probe_lease(k, now=now) is not None
                         for k in item["quota_exhausted_keys"]
                     ):
                         continue
@@ -1342,25 +1420,31 @@ class LoadBalancer:
             token = item["token"]
             token_id = token.id
             claimed_probe_keys: list[tuple[int, str]] = []
+            claimed_lease_token: Optional[str] = None
 
             # Atomically claim single-flight probe lease BEFORE any await!
             if quota_probe_mode and item.get("quota_exhausted_keys"):
                 lease_now = time.monotonic()
                 if any(
-                    self._quota_probe_inflight.get(qkey, 0.0) > lease_now
+                    self._get_probe_lease(qkey, now=lease_now) is not None
                     for qkey in item["quota_exhausted_keys"]
                 ):
                     continue
+                claimed_lease_token = uuid.uuid4().hex
                 lease_until = lease_now + QUOTA_PROBE_LEASE_SECONDS
                 for qkey in item["quota_exhausted_keys"]:
-                    self._quota_probe_inflight[qkey] = lease_until
+                    self._quota_probe_inflight[qkey] = (
+                        claimed_lease_token,
+                        lease_until,
+                    )
                     claimed_probe_keys.append(qkey)
 
             try:
                 token = await self.token_manager.ensure_valid_token(token)
                 if not token:
-                    for qkey in claimed_probe_keys:
-                        self._quota_probe_inflight.pop(qkey, None)
+                    self._release_claimed_probe_keys(
+                        claimed_probe_keys, claimed_lease_token
+                    )
                     debug_logger.log_info(
                         f"[LOAD_BALANCER] 跳过 Token {token_id}: AT无效或已过期"
                     )
@@ -1369,8 +1453,9 @@ class LoadBalancer:
                 if reserve and not await self._reserve_slot(
                     token.id, for_image_generation, for_video_generation
                 ):
-                    for qkey in claimed_probe_keys:
-                        self._quota_probe_inflight.pop(qkey, None)
+                    self._release_claimed_probe_keys(
+                        claimed_probe_keys, claimed_lease_token
+                    )
                     debug_logger.log_info(
                         f"[LOAD_BALANCER] 跳过 Token {token.id}: 预占槽位失败"
                     )
@@ -1381,15 +1466,33 @@ class LoadBalancer:
                         token.id, for_image_generation, for_video_generation
                     )
             except BaseException:
-                for qkey in claimed_probe_keys:
-                    self._quota_probe_inflight.pop(qkey, None)
+                self._release_claimed_probe_keys(
+                    claimed_probe_keys, claimed_lease_token
+                )
                 raise
 
             now_selected = time.monotonic()
             self._last_used_mono[token.id] = now_selected
             if quota_probe_mode and claimed_probe_keys:
-                for qkey in claimed_probe_keys:
+                still_owned_keys = [
+                    qkey
+                    for qkey in claimed_probe_keys
+                    if qkey in self._quota_exhausted
+                    and (
+                        self._quota_probe_inflight.get(qkey, (None, 0.0))[0]
+                        == claimed_lease_token
+                    )
+                ]
+                for qkey in still_owned_keys:
                     self._quota_last_probe[qkey] = now_selected
+                if (
+                    probe_lease_out is not None
+                    and still_owned_keys
+                    and claimed_lease_token is not None
+                ):
+                    probe_lease_out["qkey"] = still_owned_keys[0]
+                    probe_lease_out["qkeys"] = list(still_owned_keys)
+                    probe_lease_out["lease_token"] = claimed_lease_token
 
             debug_logger.log_info(
                 f"[LOAD_BALANCER] ✅ 已选择Token {token.id} ({token.email}) - "
@@ -1749,6 +1852,22 @@ class LoadBalancer:
             eligible += 1
         return eligible
 
+    def get_token_quota_exhausted_keys(
+        self,
+        token_id: int,
+        scope: str,
+        *,
+        model: Optional[str] = None,
+        credits: Optional[int] = None,
+    ) -> list[tuple[int, str]]:
+        """Return active quota-exhausted cooldown keys for token_id on (scope, model)."""
+        try:
+            return self._get_active_quota_exhausted_keys(
+                int(token_id), scope, credits, model=model
+            )
+        except Exception:
+            return []
+
     def is_token_quota_exhausted(
         self,
         token_id: int,
@@ -1758,14 +1877,11 @@ class LoadBalancer:
         credits: Optional[int] = None,
     ) -> bool:
         """Fast O(1) check whether token_id is currently in quota cooldown for (scope, model)."""
-        try:
-            return bool(
-                self._get_active_quota_exhausted_keys(
-                    int(token_id), scope, credits, model=model
-                )
+        return bool(
+            self.get_token_quota_exhausted_keys(
+                token_id, scope, model=model, credits=credits
             )
-        except Exception:
-            return False
+        )
 
     async def get_next_recovery_info(
         self,

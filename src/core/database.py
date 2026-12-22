@@ -6,8 +6,10 @@ import aiosqlite
 import json
 import logging
 import os
+import queue
 import re
 import sqlite3
+import sys
 import time
 import weakref
 from contextlib import asynccontextmanager
@@ -50,6 +52,26 @@ from .models import (
 
 _UNSET = object()
 _db_logger = logging.getLogger(__name__)
+
+
+def _evict_uploaded_image_l1_cache(
+    *,
+    token_id: Optional[int] = None,
+    project_id: Optional[str] = None,
+) -> None:
+    """Keep the process-local L1 uploaded-image cache aligned with L2 deletions."""
+    root_pkg = (__package__ or "src.core").rpartition(".")[0] or "src"
+    gh_mod = sys.modules.get(f"{root_pkg}.services.generation_handler")
+    if gh_mod is None:
+        return
+    if token_id is not None:
+        evict_token = getattr(gh_mod, "evict_uploaded_image_cache_for_token", None)
+        if callable(evict_token):
+            evict_token(token_id)
+    if project_id is not None:
+        evict_project = getattr(gh_mod, "evict_uploaded_image_cache_for_project", None)
+        if callable(evict_project):
+            evict_project(project_id)
 
 
 class _DetachedCloseFuture:
@@ -156,6 +178,48 @@ class Database:
             pass
 
     @staticmethod
+    def _drain_closed_loop_tx_items(tx: Any) -> List[Any]:
+        """Remove queued (future, fn) items whose event loop is already closed.
+
+        In aiosqlite 0.20.0, Connection.run() calls
+        future.get_loop().call_soon_threadsafe(...) without catching
+        RuntimeError("Event loop is closed"). Draining closed-loop items before
+        enqueueing our close callable prevents the worker thread from crashing
+        before closing the underlying sqlite3 connection.
+        """
+        if tx is None or not hasattr(tx, "get_nowait") or not hasattr(tx, "put_nowait"):
+            return []
+        preserved_live: List[Any] = []
+        deferred_sentinels: List[Any] = []
+        while True:
+            try:
+                item = tx.get_nowait()
+            except queue.Empty:
+                break
+            except Exception:
+                break
+            if isinstance(item, tuple) and len(item) == 2:
+                future = item[0]
+                get_loop = getattr(future, "get_loop", None)
+                if callable(get_loop):
+                    try:
+                        loop = get_loop()
+                        is_closed = getattr(loop, "is_closed", None)
+                        if callable(is_closed) and is_closed():
+                            continue
+                    except Exception:
+                        continue
+                preserved_live.append(item)
+            else:
+                deferred_sentinels.append(item)
+        for item in preserved_live:
+            try:
+                tx.put_nowait(item)
+            except Exception:
+                pass
+        return deferred_sentinels
+
+    @staticmethod
     def _close_conn_sync_quietly(conn: Optional[aiosqlite.Connection]) -> None:
         """Close an aiosqlite.Connection when its event loop is closed or unavailable."""
         if conn is None:
@@ -164,20 +228,63 @@ class Database:
             is_alive = bool(getattr(conn, "is_alive", lambda: False)())
             raw_conn = getattr(conn, "_connection", None)
             tx = getattr(conn, "_tx", None)
+            deferred_sentinels: List[Any] = []
+            if is_alive and tx is not None:
+                deferred_sentinels = Database._drain_closed_loop_tx_items(tx)
             if is_alive and raw_conn is not None and tx is not None:
-                tx.put_nowait((_DetachedCloseFuture(), raw_conn.close))
-                try:
-                    conn._connection = None
-                except Exception:
-                    pass
+                def _close_on_worker() -> None:
+                    try:
+                        raw_conn.close()
+                    finally:
+                        try:
+                            conn._connection = None
+                        except Exception:
+                            pass
+
+                tx.put_nowait((_DetachedCloseFuture(), _close_on_worker))
             if is_alive or getattr(conn, "_running", False):
                 stop_fn = getattr(conn, "_stop_running", None) or getattr(conn, "stop", None)
                 if callable(stop_fn):
                     stop_fn()
+            if tx is not None:
+                for sentinel in deferred_sentinels:
+                    try:
+                        tx.put_nowait(sentinel)
+                    except Exception:
+                        pass
             if is_alive and hasattr(conn, "join"):
                 conn.join(timeout=1.0)
+            still_alive = bool(getattr(conn, "is_alive", lambda: False)())
+            if not still_alive and getattr(conn, "_connection", None) is not None:
+                try:
+                    conn._connection = None
+                except Exception:
+                    pass
         except Exception:
             pass
+
+    @staticmethod
+    def _drain_pool_connections(
+        old_write: Optional[aiosqlite.Connection],
+        old_queue: Optional[asyncio.Queue],
+    ) -> List[aiosqlite.Connection]:
+        conns: List[aiosqlite.Connection] = []
+        if old_queue is not None:
+            while not old_queue.empty():
+                try:
+                    conn = old_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if conn is not None:
+                    conns.append(conn)
+        if old_write is not None:
+            conns.append(old_write)
+        return conns
+
+    @classmethod
+    def _close_conns_sync_quietly(cls, conns: List[aiosqlite.Connection]) -> None:
+        for conn in conns:
+            cls._close_conn_sync_quietly(conn)
 
     def _close_pool_sync(self) -> None:
         """Synchronously close pooled connections (safe for atexit or closed-loop teardown)."""
@@ -188,13 +295,9 @@ class Database:
         self._pool_loop = None
         self._pool_db_stat = None
 
-        if old_queue is not None:
-            while not old_queue.empty():
-                try:
-                    self._close_conn_sync_quietly(old_queue.get_nowait())
-                except asyncio.QueueEmpty:
-                    break
-        self._close_conn_sync_quietly(old_write)
+        old_conns = self._drain_pool_connections(old_write, old_queue)
+        if old_conns:
+            self._close_conns_sync_quietly(old_conns)
 
     async def _reset_pool_for_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         old_loop = self._pool_loop
@@ -206,23 +309,15 @@ class Database:
         self._pool_db_stat = self._current_file_stat()
 
         # Close cached connections from the previous loop; if the old loop is gone,
-        # tear down their worker threads synchronously instead of leaking threads/FDs.
+        # tear down their worker threads off the new event loop instead of leaking threads/FDs.
+        old_conns = self._drain_pool_connections(old_write, old_queue)
+        if not old_conns:
+            return
         if old_loop is loop:
-            await self._close_conn_quietly(old_write)
-            if old_queue is not None:
-                while not old_queue.empty():
-                    try:
-                        await self._close_conn_quietly(old_queue.get_nowait())
-                    except asyncio.QueueEmpty:
-                        break
+            for conn in old_conns:
+                await self._close_conn_quietly(conn)
         else:
-            if old_queue is not None:
-                while not old_queue.empty():
-                    try:
-                        self._close_conn_sync_quietly(old_queue.get_nowait())
-                    except asyncio.QueueEmpty:
-                        break
-            self._close_conn_sync_quietly(old_write)
+            await asyncio.to_thread(self._close_conns_sync_quietly, old_conns)
 
     def _needs_pool_reset(
         self,
@@ -283,29 +378,38 @@ class Database:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
-        if loop is not None and self._pool_loop is loop:
+        old_loop = self._pool_loop
+        old_write = self._write_conn
+        old_queue = self._read_pool
+        self._write_conn = None
+        self._read_pool = None
+        self._pool_loop = None
+        self._pool_db_stat = None
+        if loop is not None and old_loop is loop:
             # Close read connections BEFORE checkpointing so SQLite can TRUNCATE the WAL file.
-            if self._read_pool is not None:
-                while not self._read_pool.empty():
+            if old_queue is not None:
+                while not old_queue.empty():
                     try:
-                        await self._close_conn_quietly(self._read_pool.get_nowait())
+                        await self._close_conn_quietly(old_queue.get_nowait())
                     except asyncio.QueueEmpty:
                         break
-            if self._write_conn is not None and not self._is_memory_db():
+            if old_write is not None and not self._is_memory_db():
                 try:
-                    await self._write_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    await old_write.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 except Exception:
                     try:
-                        await self._write_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                        await old_write.execute("PRAGMA wal_checkpoint(PASSIVE)")
                     except Exception:
                         pass
-            await self._close_conn_quietly(self._write_conn)
-            self._write_conn = None
-            self._read_pool = None
-            self._pool_loop = None
-            self._pool_db_stat = None
+            await self._close_conn_quietly(old_write)
         else:
-            self._close_pool_sync()
+            old_conns = self._drain_pool_connections(old_write, old_queue)
+            if not old_conns:
+                return
+            if loop is not None:
+                await asyncio.to_thread(self._close_conns_sync_quietly, old_conns)
+            else:
+                self._close_conns_sync_quietly(old_conns)
 
     def _current_stats_date(self) -> str:
         """Return the logical date used by daily token statistics."""
@@ -2074,23 +2178,7 @@ class Database:
             await db.execute("DELETE FROM tokens WHERE id = ?", (token_id,))
             await db.commit()
             self._tokens_revision += 1
-
-        try:
-            import sys
-
-            gh_mod = sys.modules.get("src.services.generation_handler")
-            if gh_mod is not None:
-                cache = getattr(gh_mod, "_UPLOADED_IMAGE_CACHE", None)
-                if isinstance(cache, dict) and cache:
-                    tid = int(token_id)
-                    for key in [
-                        k
-                        for k in list(cache.keys())
-                        if isinstance(k, tuple) and k and k[0] == tid
-                    ]:
-                        cache.pop(key, None)
-        except Exception:
-            pass
+        _evict_uploaded_image_l1_cache(token_id=token_id)
 
     # Project operations
     async def add_project(self, project: Project) -> int:
@@ -2173,6 +2261,7 @@ class Database:
                 except Exception:
                     pass
             await db.commit()
+        _evict_uploaded_image_l1_cache(project_id=project_id)
 
     # Task operations
     async def create_task(self, task: Task) -> int:

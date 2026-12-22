@@ -90,7 +90,7 @@ class P1ModelAndQuotaTests(unittest.TestCase):
     def test_quota_models_macaron_tts_and_360p(self):
         self.assertEqual(
             normalize_quota_model_family("macaron_cookie_t2v_fast"),
-            "omni",
+            "omni-1.2",
         )
         self.assertEqual(normalize_quota_model_family("tts-1"), "gemini-tts")
         self.assertEqual(

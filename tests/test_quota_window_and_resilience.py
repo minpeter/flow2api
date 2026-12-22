@@ -84,7 +84,7 @@ class TestQuotaModelsAndChainingWindow(unittest.TestCase):
             operation="generate_video",
             model="veo_3_1_t2v_fast_landscape",
         )
-        self.assertEqual(veo["quota_scope"], "video:veo")
+        self.assertEqual(veo["quota_scope"], "video:veo-fast")
         self.assertIn("Veo 3.1", veo["image_type"])
 
     def test_extract_model_resolution_and_official_caps(self):

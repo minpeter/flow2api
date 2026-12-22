@@ -419,9 +419,9 @@ class GenerationQueueManager:
         self,
         enabled: bool,
         *,
-        reason: str = "",
-        retry_after_seconds: int = 5,
-        max_duration_seconds: int = 600,
+        reason: Optional[str] = "",
+        retry_after_seconds: Optional[int] = 5,
+        max_duration_seconds: Optional[int] = 600,
     ) -> Dict[str, Any]:
         """Enable or disable graceful drain mode in memory."""
         if enabled:
@@ -429,8 +429,12 @@ class GenerationQueueManager:
             self._drain_reason = str(reason or "").strip()[:200]
             self._drain_started_at = time.time()
             self._drain_started_mono = time.monotonic()
-            self._drain_retry_after = max(1, min(120, int(retry_after_seconds or 5)))
-            self._drain_max_duration = max(0, min(3600, int(max_duration_seconds)))
+            retry_after_val = 5 if retry_after_seconds is None else int(retry_after_seconds)
+            max_duration_val = (
+                600 if max_duration_seconds is None else int(max_duration_seconds)
+            )
+            self._drain_retry_after = max(1, min(120, retry_after_val or 5))
+            self._drain_max_duration = max(0, min(3600, max_duration_val))
         else:
             self._draining = False
             self._drain_reason = ""

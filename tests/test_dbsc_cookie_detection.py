@@ -1,6 +1,7 @@
 from http.cookiejar import Cookie, CookieJar
 import json
 import tempfile
+import time
 import types
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -414,6 +415,8 @@ class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
         post_response=None,
         post_side_effect=None,
         get_cookies: str,
+        post_session_cookies: str = "",
+        emit_dbsc_warning: bool = True,
     ):
         get_response = types.SimpleNamespace(
             text=PAGE,
@@ -425,17 +428,27 @@ class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
         session = MagicMock()
         session.__aenter__.return_value = session
         session.curl_options = {}
+        session.cookies = Cookies(_cookie_jar(input_cookies))
         if post_side_effect is not None:
             session.post = AsyncMock(side_effect=post_side_effect)
         else:
-            session.post = AsyncMock(return_value=post_response)
+            async def _post(*args, **kwargs):
+                if post_session_cookies:
+                    session.cookies = Cookies(_cookie_jar(post_session_cookies))
+                return post_response
+
+            session.post = AsyncMock(side_effect=_post)
         session.get = AsyncMock(return_value=get_response)
 
         with (
             patch("src.services.protocol_login.AsyncSession", return_value=session),
             patch("src.services.protocol_login.debug_logger.log_warning") as log_warning,
         ):
-            result = await ProtocolLogin().login(input_cookies, email=EMAIL)
+            result = await ProtocolLogin().login(
+                input_cookies,
+                email=EMAIL,
+                emit_dbsc_warning=emit_dbsc_warning,
+            )
         warnings = [call.args[0] for call in log_warning.call_args_list]
         return result, warnings
 
@@ -652,7 +665,7 @@ class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("__Secure-1PSIDRTS", warnings_post[0])
         self._assert_no_secrets_logged(warnings_post, result=result_post)
 
-    async def test_warns_when_rotate_updates_sidcc_without_rotating_psidts_via_get_infos(
+    async def test_projects_get_rotation_without_rotate_cookielist_does_not_false_positive(
         self,
     ):
         before = json.dumps(
@@ -663,7 +676,7 @@ class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
                 psidcc=SECRET_1PSIDCC_OLD,
             )
         )
-        after = json.dumps(
+        after_projects = json.dumps(
             _make_cookie_list(
                 include_dbsc=False,
                 psidts=SECRET_1PSIDTS_OLD,
@@ -671,12 +684,43 @@ class ProtocolLoginDbscDetectionTests(unittest.IsolatedAsyncioTestCase):
                 psidcc=SECRET_1PSIDCC_OLD,
             )
         )
-        # RotateCookies mock returns 200 without infos; session.get provides COOKIELIST
+        # RotateCookies returns 200 without COOKIELIST and leaves session.cookies unchanged;
+        # only the subsequent GET /projects rotates SIDCC. Must NOT false-positive.
         post_resp = types.SimpleNamespace(status_code=200)
         result, warnings = await self._run_login(
             input_cookies=before,
             post_response=post_resp,
-            get_cookies=after,
+            get_cookies=after_projects,
+        )
+        self.assertTrue(result["success"])
+        self.assertNotIn("dbsc_warning", result)
+        self.assertEqual(warnings, [])
+
+    async def test_warns_when_rotate_without_cookielist_updates_session_cookies_jar(
+        self,
+    ):
+        before = json.dumps(
+            _make_cookie_list(
+                include_dbsc=False,
+                psidts=SECRET_1PSIDTS_OLD,
+                sidcc=SECRET_SIDCC_OLD,
+                psidcc=SECRET_1PSIDCC_OLD,
+            )
+        )
+        after_rotate = json.dumps(
+            _make_cookie_list(
+                include_dbsc=False,
+                psidts=SECRET_1PSIDTS_OLD,
+                sidcc=SECRET_SIDCC_NEW,
+                psidcc=SECRET_1PSIDCC_OLD,
+            )
+        )
+        post_resp = types.SimpleNamespace(status_code=200)
+        result, warnings = await self._run_login(
+            input_cookies=before,
+            post_response=post_resp,
+            post_session_cookies=after_rotate,
+            get_cookies=after_rotate,
         )
         self.assertTrue(result["success"])
         self.assertIn("dbsc_warning", result)

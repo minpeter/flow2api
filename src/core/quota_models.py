@@ -65,7 +65,18 @@ _FAMILY_SHORT_LABELS: Dict[str, str] = {
     "flow-segments": "Flow Segments",
     "gemini-tts": "Gemini TTS",
     "omni": "Omni 1.2",
+    "omni-1.1": "Omni 1.1",
+    "omni-1.1-extend": "Omni 1.1 Extend",
+    "omni-1.2": "Omni 1.2",
+    "omni-1.2-extend": "Omni 1.2 Extend",
     "veo": "Veo 3.1",
+    "veo-lite": "Veo 3.1 Lite",
+    "veo-fast": "Veo 3.1 Fast",
+    "veo-fast-ultra": "Veo 3.1 Fast Ultra",
+    "veo-quality": "Veo 3.1 Quality",
+    "veo-ultra": "Veo 3.1 Ultra",
+    "veo-extend": "Veo 3.1 Extend",
+    "veo-r2v": "Veo 3.1 R2V",
 }
 
 _ISO_TS_RE = re.compile(
@@ -126,16 +137,63 @@ def normalize_quota_model_family(model: Optional[str]) -> Optional[str]:
     ):
         return "gemini-tts"
 
-    # Video families
+    # Video families (separate independent upstream Veo / Omni quota buckets)
+    tokens = [tok for tok in norm.split("-") if tok]
+    token_set = set(tokens)
+
+    if norm.startswith("omni-1.1") or norm.startswith("abra"):
+        if "extend" in token_set or "extension" in token_set:
+            return "omni-1.1-extend"
+        return "omni-1.1"
     if (
         norm == "omni"
-        or norm.startswith("omni-")
-        or norm.startswith("abra")
+        or norm.startswith("omni-1.2")
+        or norm.startswith("omni-portrait")
+        or norm.startswith("omni-landscape")
         or norm.startswith("macaron-cookie")
     ):
-        return "omni"
-    if norm == "veo" or norm.startswith("veo-"):
+        if "extend" in token_set or "extension" in token_set:
+            return "omni-1.2-extend"
+        return "omni-1.2"
+    if norm.startswith("omni-"):
+        version = (
+            tokens[1]
+            if len(tokens) > 1 and any(ch.isdigit() for ch in tokens[1])
+            else ""
+        )
+        base = f"omni-{version}" if version else "omni"
+        if "extend" in token_set or "extension" in token_set:
+            return f"{base}-extend"
+        return base
+
+    if norm == "veo":
         return "veo"
+    if norm.startswith("veo-"):
+        op = ""
+        if "extend" in token_set or "extension" in token_set:
+            op = "extend"
+        elif "r2v" in token_set:
+            op = "r2v"
+
+        if "lite" in token_set:
+            tier = "lite"
+        elif "fast" in token_set:
+            tier = "fast-ultra" if "ultra" in token_set else "fast"
+        elif "quality" in token_set:
+            tier = "quality"
+        elif "ultra" in token_set:
+            tier = "ultra"
+        elif op and not (token_set & {"3.1", "3", "t2v", "i2v"}):
+            tier = ""
+        else:
+            tier = "quality"
+
+        parts = ["veo"]
+        if tier:
+            parts.append(tier)
+        if op:
+            parts.append(op)
+        return "-".join(parts)
 
     return cleaned
 
@@ -222,7 +280,12 @@ def classify_request_media_type(
     family = normalize_quota_model_family(parsed_model) or ""
     if not scope and family == "gemini-tts":
         scope = "audio"
-    elif not scope and family in {"omni", "veo"}:
+    elif not scope and (
+        family == "omni"
+        or family.startswith("omni-")
+        or family == "veo"
+        or family.startswith("veo-")
+    ):
         scope = "video"
     elif not scope and family:
         scope = "image"

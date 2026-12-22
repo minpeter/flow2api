@@ -26,13 +26,15 @@ class AuthManager:
     @staticmethod
     def verify_admin(username: str, password: str) -> bool:
         """Verify admin credentials using constant-time comparison"""
-        expected_user = str(config.admin_username or "")
-        expected_pass = str(config.admin_password or "")
+        expected_user = config.admin_username
+        expected_pass = config.admin_password
+        if not username or not password or not expected_user or not expected_pass:
+            return False
         user_ok = hmac.compare_digest(
-            str(username or "").encode("utf-8"), expected_user.encode("utf-8")
+            str(username).encode("utf-8"), str(expected_user).encode("utf-8")
         )
         pass_ok = hmac.compare_digest(
-            str(password or "").encode("utf-8"), expected_pass.encode("utf-8")
+            str(password).encode("utf-8"), str(expected_pass).encode("utf-8")
         )
         return user_ok and pass_ok
 
