@@ -3303,6 +3303,8 @@ from .homelab_mcp_routes import (
     _mcp_jsonrpc_error,
     _mcp_jsonrpc_result,
     _mcp_tool_content,
+    _mcp_tool_error,
+    _validate_mcp_tool_arguments,
     get_flow_capabilities,
     mcp_streamable_http_endpoint,
     router as _homelab_mcp_routes_router,

@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import hashlib
+import json
 import os
 import struct
 import tempfile
@@ -566,6 +567,178 @@ class TestMcpCapabilitiesGlobalRefAndUploadsEviction(unittest.IsolatedAsyncioTes
                 self.assertEqual(r.status_code, 200)
                 res = r.json()["result"]
                 self.assertFalse(res.get("isError", False))
+                self.assertIn("structuredContent", res)
+                self.assertEqual(
+                    res["structuredContent"],
+                    json.loads(res["content"][0]["text"]),
+                )
+
+
+class TestMcpToolSchemaDesignConformance(unittest.TestCase):
+    def test_mcp_catalog_conforms_to_tool_schema_design(self):
+        import re
+        from src.api import homelab_mcp_routes as mcp_mod
+
+        name_re = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+        boundary_re = re.compile(r"do not use for .+ use .+ instead", re.IGNORECASE)
+
+        tools = mcp_mod._MCP_TOOLS
+        self.assertEqual(len(tools), 11)
+        seen = set()
+        for tool in tools:
+            name = tool["name"]
+            self.assertRegex(name, name_re)
+            self.assertNotIn(name, seen)
+            seen.add(name)
+
+            desc = tool["description"]
+            self.assertLessEqual(len(desc), 700, f"{name} description too long")
+            self.assertRegex(desc, boundary_re, f"{name} missing routing boundary hint")
+
+            inp = tool["inputSchema"]
+            self.assertEqual(inp.get("type"), "object")
+            self.assertIsInstance(inp.get("properties"), dict)
+            self.assertIs(inp.get("additionalProperties"), False)
+            for req in inp.get("required", []):
+                self.assertIn(req, inp["properties"])
+            inp_bytes = len(
+                json.dumps(inp, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            )
+            self.assertLessEqual(inp_bytes, 5000, f"{name} exceeds C34 5000B budget")
+
+            out = tool.get("outputSchema")
+            self.assertIsInstance(out, dict, f"{name} missing outputSchema")
+            self.assertEqual(out.get("type"), "object")
+
+        catalog_bytes = len(
+            json.dumps(tools, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        )
+        self.assertLessEqual(catalog_bytes, 65536)
+
+    def test_mcp_canonical_tools_list_and_strict_runtime_validation(self):
+        from fastapi import FastAPI, HTTPException
+        from fastapi.testclient import TestClient
+        from src.api import routes
+
+        app = FastAPI()
+        app.include_router(routes.router)
+        app.dependency_overrides[routes.verify_api_key_flexible] = lambda: "k"
+        client = TestClient(app)
+
+        # Canonical byte-identical tools/list (C35)
+        r1 = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        r2 = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r1.content, r2.content)
+
+        # Unknown extra argument rejected with actionable VALIDATION_ERROR (C06/C27)
+        r_extra = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "get_usage", "arguments": {"bogus": 1}},
+            },
+        )
+        self.assertEqual(r_extra.status_code, 200)
+        res_extra = r_extra.json()["result"]
+        self.assertTrue(res_extra["isError"])
+        err_extra = json.loads(res_extra["content"][0]["text"])
+        self.assertEqual(err_extra["error"]["code"], "VALIDATION_ERROR")
+        self.assertTrue(err_extra["error"]["retryable"])
+        self.assertIn("refresh", err_extra["error"]["retry_hint"])
+
+        # Invalid enum rejected
+        r_enum = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "list_models", "arguments": {"type": "invalid"}},
+            },
+        )
+        err_enum = json.loads(r_enum.json()["result"]["content"][0]["text"])
+        self.assertTrue(r_enum.json()["result"]["isError"])
+        self.assertEqual(err_enum["error"]["code"], "VALIDATION_ERROR")
+
+        # Out-of-bounds integer rejected
+        r_bounds = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "generate_image", "arguments": {"prompt": "cat", "n": 99}},
+            },
+        )
+        err_bounds = json.loads(r_bounds.json()["result"]["content"][0]["text"])
+        self.assertTrue(r_bounds.json()["result"]["isError"])
+        self.assertEqual(err_bounds["error"]["code"], "VALIDATION_ERROR")
+
+        # Missing media_id/image rejected on crop_image
+        r_crop = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "crop_image", "arguments": {"top": 0.1, "bottom": 0.9}},
+            },
+        )
+        err_crop = json.loads(r_crop.json()["result"]["content"][0]["text"])
+        self.assertTrue(r_crop.json()["result"]["isError"])
+        self.assertEqual(err_crop["error"]["code"], "VALIDATION_ERROR")
+
+        # Non-object arguments rejected cleanly
+        r_non_obj = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "list_models", "arguments": ["bad"]},
+            },
+        )
+        err_non_obj = json.loads(r_non_obj.json()["result"]["content"][0]["text"])
+        self.assertTrue(r_non_obj.json()["result"]["isError"])
+        self.assertEqual(err_non_obj["error"]["code"], "VALIDATION_ERROR")
+
+        # HTTPException mapping -> structured error codes
+        with patch.object(
+            routes,
+            "get_usage_summary",
+            new=AsyncMock(side_effect=HTTPException(status_code=429, detail="slow down")),
+        ):
+            r_429 = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {"name": "get_usage", "arguments": {}},
+                },
+            )
+            err_429 = json.loads(r_429.json()["result"]["content"][0]["text"])
+            self.assertTrue(r_429.json()["result"]["isError"])
+            self.assertEqual(err_429["error"]["code"], "RATE_LIMITED")
+            self.assertTrue(err_429["error"]["retryable"])
+
+        # Valid call emits both text and structuredContent
+        r_ok = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {"name": "list_models", "arguments": {"type": "image"}},
+            },
+        )
+        res_ok = r_ok.json()["result"]
+        self.assertFalse(res_ok.get("isError", False))
+        self.assertIn("structuredContent", res_ok)
+        self.assertEqual(res_ok["structuredContent"], json.loads(res_ok["content"][0]["text"]))
 
 
 if __name__ == "__main__":

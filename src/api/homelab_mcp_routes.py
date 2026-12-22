@@ -22,167 +22,574 @@ router = APIRouter()
 _MCP_PROTOCOL_VERSION = "2025-03-26"
 
 
+def _canonicalize_schema_obj(obj: Any) -> Any:
+    """Recursively sort dict keys for deterministic prompt-cache serialization (C35)."""
+    if isinstance(obj, dict):
+        return {k: _canonicalize_schema_obj(obj[k]) for k in sorted(obj)}
+    if isinstance(obj, list):
+        return [_canonicalize_schema_obj(item) for item in obj]
+    return obj
 
-_MCP_TOOLS: List[Dict[str, Any]] = [
+
+_RAW_MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "generate_image",
-        "description": "Generate one or more images via Google Flow (Imagen / Nano Banana / Gemini Image).",
+        "description": (
+            "Generate one or more new images from a text prompt via Google Flow (Imagen / Nano Banana / Gemini Image). "
+            "Use for text-to-image creation. "
+            "Do not use for modifying existing images or creating vector SVGs; use edit_image or generate_svg instead. "
+            "Consumes Flow image credits; latency is typically 5-25s. "
+            "Returns OpenAI-compatible image URLs and creation metadata."
+        ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "prompt": {"type": "string", "description": "Text prompt describing the image."},
+                "prompt": {
+                    "type": "string",
+                    "description": "Text prompt describing the image to generate.",
+                },
                 "model": {
                     "type": "string",
-                    "description": "Model name (e.g. gemini-3.1-flash-image-landscape, imagen-4).",
+                    "description": "Flow image model ID (e.g. gemini-3.1-flash-image-landscape, imagen-4).",
                     "default": "gemini-3.1-flash-image-landscape",
                 },
-                "n": {"type": "integer", "minimum": 1, "maximum": 4, "default": 1},
-                "size": {"type": "string", "description": "Optional size like 1024x1024 or 1792x1024."},
-                "aspect_ratio": {"type": "string", "description": "Optional aspect ratio like 16:9, 9:16, 1:1."},
-                "quality": {"type": "string", "description": "Optional quality tier (1k, 2k, 4k, hd)."},
-                "output_format": {"type": "string", "enum": ["png", "jpeg", "webp"]},
-                "seed": {"type": "integer"},
-                "project_id": {"type": "string"},
-                "project_name": {"type": "string"},
+                "n": {
+                    "type": "integer",
+                    "description": "Number of images to generate (1-4).",
+                    "minimum": 1,
+                    "maximum": 4,
+                    "default": 1,
+                },
+                "size": {
+                    "type": "string",
+                    "description": "Optional WxH size hint (e.g. 1024x1024, 1792x1024).",
+                },
+                "aspect_ratio": {
+                    "type": "string",
+                    "description": "Optional aspect ratio (e.g. 16:9, 9:16, 1:1, 4:3).",
+                },
+                "quality": {
+                    "type": "string",
+                    "description": "Optional quality tier (e.g. 1k, 2k, 4k, hd).",
+                },
+                "output_format": {
+                    "type": "string",
+                    "description": "Optional output image encoding.",
+                    "enum": ["png", "jpeg", "webp"],
+                },
+                "seed": {
+                    "type": "integer",
+                    "description": "Optional deterministic generation seed.",
+                },
+                "project_id": {
+                    "type": "string",
+                    "description": "Optional existing Flow project ID to place outputs in.",
+                },
+                "project_name": {
+                    "type": "string",
+                    "description": "Optional Flow project name hint.",
+                },
             },
             "required": ["prompt"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "created": {"type": "integer"},
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "url": {"type": "string"},
+                            "revised_prompt": {"type": "string"},
+                        },
+                    },
+                },
+            },
         },
     },
     {
         "name": "edit_image",
-        "description": "Edit or compose an image using reference image URLs, ref://<sha256> handles, or data URIs.",
+        "description": (
+            "Edit, restyle, or compose an image using one or more reference images plus a text instruction. "
+            "Accepts HTTPS URLs, ref://<sha256> upload handles, or base64 data URIs. "
+            "Do not use for pure text-to-image, rectangular cropping, or layer extraction; use generate_image, crop_image, or decompose_layers instead. "
+            "Consumes Flow image credits; latency is 5-25s. "
+            "Returns OpenAI-compatible edited image URLs."
+        ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "prompt": {"type": "string", "description": "Editing instructions."},
+                "prompt": {
+                    "type": "string",
+                    "description": "Editing or composition instructions referencing the input images.",
+                },
                 "images": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "List of reference image URLs, ref://<sha256> handles, or base64 data URIs.",
+                    "minItems": 1,
+                    "description": "Non-empty list of reference image URLs, ref://<sha256> handles, or base64 data URIs.",
                 },
-                "model": {"type": "string", "default": "gemini-3.1-flash-image-landscape"},
-                "n": {"type": "integer", "minimum": 1, "maximum": 4, "default": 1},
-                "aspect_ratio": {"type": "string"},
-                "quality": {"type": "string"},
-                "output_format": {"type": "string", "enum": ["png", "jpeg", "webp"]},
-                "seed": {"type": "integer"},
-                "project_id": {"type": "string"},
+                "model": {
+                    "type": "string",
+                    "description": "Flow image editing model ID.",
+                    "default": "gemini-3.1-flash-image-landscape",
+                },
+                "n": {
+                    "type": "integer",
+                    "description": "Number of edited variations to generate (1-4).",
+                    "minimum": 1,
+                    "maximum": 4,
+                    "default": 1,
+                },
+                "size": {
+                    "type": "string",
+                    "description": "Optional WxH output size hint (e.g. 1024x1024).",
+                },
+                "aspect_ratio": {
+                    "type": "string",
+                    "description": "Optional output aspect ratio (e.g. 16:9, 1:1).",
+                },
+                "quality": {
+                    "type": "string",
+                    "description": "Optional quality tier (e.g. 1k, 2k, 4k, hd).",
+                },
+                "output_format": {
+                    "type": "string",
+                    "description": "Optional output image encoding.",
+                    "enum": ["png", "jpeg", "webp"],
+                },
+                "seed": {
+                    "type": "integer",
+                    "description": "Optional deterministic seed.",
+                },
+                "project_id": {
+                    "type": "string",
+                    "description": "Optional existing Flow project ID.",
+                },
+                "project_name": {
+                    "type": "string",
+                    "description": "Optional Flow project name hint.",
+                },
             },
             "required": ["prompt", "images"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "created": {"type": "integer"},
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "url": {"type": "string"},
+                            "revised_prompt": {"type": "string"},
+                        },
+                    },
+                },
+            },
         },
     },
     {
         "name": "generate_video",
-        "description": "Submit an async video generation job (Veo 3.1 / Omni 1.2) and return the video job ID.",
+        "description": (
+            "Submit an asynchronous text-to-video generation job via Google Flow (Veo 3.1 / Omni 1.2) and return a queued video_id. "
+            "Use when creating video clips; poll progress with get_video_status. "
+            "Do not use for checking an existing job or generating still images; use get_video_status or generate_image instead. "
+            "Consumes Flow video credits and runs asynchronously in the background. "
+            "Returns the initial job object containing id, status, and model."
+        ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "prompt": {"type": "string", "description": "Text prompt describing the video."},
-                "model": {"type": "string", "default": "omni-1.2-flash"},
-                "size": {"type": "string", "description": "Optional WxH size (e.g. 1280x720, 720x1280)."},
-                "seconds": {"type": "string", "description": "Optional duration in seconds (e.g. 5, 8, 10)."},
+                "prompt": {
+                    "type": "string",
+                    "description": "Text prompt describing the video scene and motion.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Flow video model ID (e.g. omni-1.2-flash, veo_3_1_t2v_fast_landscape).",
+                    "default": "omni-1.2-flash",
+                },
+                "size": {
+                    "type": "string",
+                    "description": "Optional WxH video resolution hint (e.g. 1280x720, 720x1280).",
+                },
+                "seconds": {
+                    "type": "string",
+                    "description": "Optional clip duration in seconds as string (e.g. '5', '8', '10').",
+                },
             },
             "required": ["prompt"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "object": {"type": "string"},
+                "status": {"type": "string"},
+                "model": {"type": "string"},
+                "progress": {"type": "integer"},
+            },
         },
     },
     {
         "name": "get_video_status",
-        "description": "Retrieve the status and output URLs of a video generation job by video_id.",
+        "description": (
+            "Retrieve the current status, progress percentage, and output video URLs for an existing async video job. "
+            "Use after generate_video with its returned video_id. "
+            "Do not use for starting a new video job or inspecting global queue metrics; use generate_video or get_usage instead. "
+            "Read-only; no credits consumed and safe to poll. "
+            "Returns the serialized video job status object."
+        ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "video_id": {"type": "string", "description": "Video job ID returned by generate_video."},
+                "video_id": {
+                    "type": "string",
+                    "description": "Video job ID returned by generate_video (e.g. video_abc123...).",
+                },
             },
             "required": ["video_id"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "object": {"type": "string"},
+                "status": {"type": "string"},
+                "model": {"type": "string"},
+                "progress": {"type": "integer"},
+                "url": {"type": "string"},
+            },
         },
     },
     {
         "name": "list_models",
-        "description": "List available active Flow2API models, optionally filtered by type (image, video, audio).",
+        "description": (
+            "List available Flow2API model IDs, optionally filtered by modality (image, video, audio) or deprecation status. "
+            "Use before calling generate_image or generate_video when picking a supported model ID. "
+            "Do not use for token credit balances or server endpoint discovery; use get_usage or get_capabilities instead. "
+            "Read-only and instantaneous; no credits consumed. "
+            "Returns a models array and total count."
+        ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "type": {"type": "string", "enum": ["image", "video", "audio"]},
-                "include_deprecated": {"type": "boolean", "default": False},
+                "type": {
+                    "type": "string",
+                    "description": "Optional modality filter.",
+                    "enum": ["image", "video", "audio"],
+                },
+                "include_deprecated": {
+                    "type": "boolean",
+                    "description": "Include deprecated model IDs when true (default false).",
+                    "default": False,
+                },
+            },
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer"},
+                "models": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "type": {"type": "string"},
+                            "deprecated": {"type": "boolean"},
+                        },
+                    },
+                },
             },
         },
     },
     {
         "name": "get_capabilities",
-        "description": "Return live Flow2API capabilities, token pool summary, queue status, and supported endpoints.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": (
+            "Return a live snapshot of Flow2API endpoints, MCP tool list, active model counts, token pool summary, and queue health. "
+            "Use for service discovery and health/readiness inspection. "
+            "Do not use for per-account credit balances or full model ID listings; use get_usage or list_models instead. "
+            "Read-only and fast; no credits consumed. "
+            "Returns structured service, endpoints, mcp, models, tokens, and queue objects."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {},
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "service": {"type": "string"},
+                "endpoints": {"type": "object"},
+                "mcp": {"type": "object"},
+                "models": {"type": "object"},
+                "tokens": {"type": "object"},
+                "queue": {"type": "object"},
+            },
+        },
     },
     {
         "name": "segment_image",
-        "description": "Detect and segment objects in a Flow mediaId or image (URL, data URI, or ref://<sha256>).",
+        "description": (
+            "Detect and segment distinct objects in an image with normalized masks/bounding boxes (and optional cropped cutouts). "
+            "Provide either an existing Flow media_id or an image (URL, ref://<sha256>, or data URI). "
+            "Do not use for manual rectangular cropping or foreground/background PSD-style layer separation; use crop_image or decompose_layers instead. "
+            "Calls Google Flow CsdYNb RPC; latency is typically 3-12s. "
+            "Returns mediaId and an array of detected segments."
+        ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "media_id": {"type": "string", "description": "Existing Flow mediaId."},
-                "image": {"type": "string", "description": "Image URL, data URI, base64, or ref://<sha256>."},
-                "aspect_ratio": {"type": "string"},
-                "include_crops": {"type": "boolean", "default": False},
+                "media_id": {
+                    "type": "string",
+                    "description": "Existing Flow mediaId (provide either media_id or image).",
+                },
+                "image": {
+                    "type": "string",
+                    "description": "Image HTTPS URL, ref://<sha256> handle, or base64 data URI.",
+                },
+                "aspect_ratio": {
+                    "type": "string",
+                    "description": "Optional aspect ratio hint when uploading an image.",
+                },
+                "include_crops": {
+                    "type": "boolean",
+                    "description": "When true, include cropped cutout metadata per segment (default false).",
+                    "default": False,
+                },
+            },
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "mediaId": {"type": "string"},
+                "segments": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                },
             },
         },
     },
     {
         "name": "crop_image",
-        "description": "Crop a Flow mediaId or image using normalized bounds [top, left, bottom, right] in [0, 1].",
+        "description": (
+            "Crop a rectangular region from a Flow media_id or image using normalized coordinates [top, left, bottom, right] in [0, 1]. "
+            "Requires 0 <= top < bottom <= 1 and 0 <= left < right <= 1, plus media_id or image. "
+            "Do not use for semantic object detection or generative edits; use segment_image or edit_image instead. "
+            "Calls Google Flow sAVZzc RPC and resolves the cropped media URL; latency is 3-10s. "
+            "Returns the new cropped mediaId and image URL."
+        ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "media_id": {"type": "string", "description": "Existing Flow mediaId."},
-                "image": {"type": "string", "description": "Image URL, data URI, base64, or ref://<sha256>."},
-                "top": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0},
-                "left": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0},
-                "bottom": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0},
-                "right": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0},
-                "aspect_ratio": {"type": "string"},
+                "media_id": {
+                    "type": "string",
+                    "description": "Existing Flow mediaId (provide either media_id or image).",
+                },
+                "image": {
+                    "type": "string",
+                    "description": "Image HTTPS URL, ref://<sha256> handle, or base64 data URI.",
+                },
+                "top": {
+                    "type": "number",
+                    "description": "Normalized top bound in [0, 1) (must be < bottom).",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                    "default": 0.0,
+                },
+                "left": {
+                    "type": "number",
+                    "description": "Normalized left bound in [0, 1) (must be < right).",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                    "default": 0.0,
+                },
+                "bottom": {
+                    "type": "number",
+                    "description": "Normalized bottom bound in (0, 1] (must be > top).",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                    "default": 1.0,
+                },
+                "right": {
+                    "type": "number",
+                    "description": "Normalized right bound in (0, 1] (must be > left).",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                    "default": 1.0,
+                },
+                "aspect_ratio": {
+                    "type": "string",
+                    "description": "Optional aspect ratio hint when uploading an image.",
+                },
+            },
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "mediaId": {"type": "string"},
+                "url": {"type": "string"},
             },
         },
     },
     {
         "name": "decompose_layers",
-        "description": "Decompose a Flow mediaId or image into background + foreground layers with resolved URLs (and optional ZIP).",
+        "description": (
+            "Decompose an image into separate background and foreground transparent layers with resolved URLs and optional ZIP bundle. "
+            "Provide either media_id or image (URL, ref://<sha256>, or data URI). "
+            "Do not use for bounding-box object segmentation or SVG vector generation; use segment_image or generate_svg instead. "
+            "Calls Google Flow b7qELb + as29s RPCs; consumes Flow image credits and takes 10-30s. "
+            "Returns mediaId, layers array with URLs, and optional zip_url."
+        ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "media_id": {"type": "string", "description": "Existing Flow mediaId."},
-                "image": {"type": "string", "description": "Image URL, data URI, base64, or ref://<sha256>."},
-                "prompt": {"type": "string"},
-                "aspect_ratio": {"type": "string"},
-                "download_local": {"type": "boolean", "default": False},
+                "media_id": {
+                    "type": "string",
+                    "description": "Existing Flow mediaId (provide either media_id or image).",
+                },
+                "image": {
+                    "type": "string",
+                    "description": "Image HTTPS URL, ref://<sha256> handle, or base64 data URI.",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Optional guidance prompt for layer decomposition.",
+                },
+                "aspect_ratio": {
+                    "type": "string",
+                    "description": "Optional aspect ratio hint when uploading an image.",
+                },
+                "download_local": {
+                    "type": "boolean",
+                    "description": "When true, download layers locally and include a downloadable zip_url (default false).",
+                    "default": False,
+                },
+            },
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "mediaId": {"type": "string"},
+                "layers": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                },
+                "zip_url": {"type": "string"},
             },
         },
     },
     {
         "name": "generate_svg",
-        "description": "Generate a layered SVG vector graphic via Google Flow NY6MHc (with optional base64 raster embed and ZIP export).",
+        "description": (
+            "Generate a layered scalable vector graphic (SVG) from a prompt via Google Flow NY6MHc, with optional raster embedding and ZIP export. "
+            "Use for icons, logos, diagrams, and clean vector art. "
+            "Do not use for photorealistic raster images or editing existing raster photos; use generate_image or edit_image instead. "
+            "Consumes Flow credits; latency is typically 8-25s. "
+            "Returns mediaId, SVG markup, layer URLs, and optional zip_url."
+        ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "prompt": {"type": "string", "description": "Vector graphic prompt."},
-                "aspect_ratio": {"type": "string", "description": "Optional aspect ratio (e.g. 1:1, 16:9)."},
-                "media_id": {"type": "string"},
-                "image": {"type": "string", "description": "Optional reference image URL, data URI, or ref://<sha256>."},
-                "reference_media_ids": {"type": "array", "items": {"type": "string"}},
-                "embed": {"type": "boolean", "default": False},
-                "download_local": {"type": "boolean", "default": False},
+                "prompt": {
+                    "type": "string",
+                    "description": "Text prompt describing the vector graphic to create.",
+                },
+                "aspect_ratio": {
+                    "type": "string",
+                    "description": "Optional aspect ratio (e.g. 1:1, 16:9).",
+                },
+                "media_id": {
+                    "type": "string",
+                    "description": "Optional primary reference Flow mediaId.",
+                },
+                "image": {
+                    "type": "string",
+                    "description": "Optional reference image URL, ref://<sha256> handle, or base64 data URI.",
+                },
+                "reference_media_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of additional Flow reference mediaIds.",
+                },
+                "embed": {
+                    "type": "boolean",
+                    "description": "When true, inline raster assets as base64 data URIs inside the SVG (default false).",
+                    "default": False,
+                },
+                "download_local": {
+                    "type": "boolean",
+                    "description": "When true, package SVG and assets into a local ZIP and return zip_url (default false).",
+                    "default": False,
+                },
             },
             "required": ["prompt"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "mediaId": {"type": "string"},
+                "svg": {"type": "string"},
+                "layers": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                },
+                "embedded": {"type": "boolean"},
+                "zip_url": {"type": "string"},
+            },
         },
     },
     {
         "name": "get_usage",
-        "description": "Return active Flow account credits/tiers, today's request usage breakdown, and generation queue status.",
+        "description": (
+            "Return active Flow account credit balances, paygate tiers, today's request usage breakdown, and generation queue status. "
+            "Set refresh=true to pull live credits directly from Google Flow. "
+            "Do not use for model catalog listing or endpoint discovery; use list_models or get_capabilities instead. "
+            "Read-only; no credits consumed (refresh=true makes one upstream credit query per active token). "
+            "Returns accounts, today_usage, and generation_queue objects."
+        ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "refresh": {"type": "boolean", "default": False, "description": "If true, fetch live credits from Google Flow."},
+                "refresh": {
+                    "type": "boolean",
+                    "description": "When true, fetch live credit balances from Google Flow instead of cached DB values (default false).",
+                    "default": False,
+                },
+            },
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "accounts": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                },
+                "today_usage": {"type": "object"},
+                "generation_queue": {"type": "object"},
             },
         },
     },
 ]
+
+_MCP_TOOLS: List[Dict[str, Any]] = [_canonicalize_schema_obj(t) for t in _RAW_MCP_TOOLS]
+_MCP_TOOLS_BY_NAME: Dict[str, Dict[str, Any]] = {t["name"]: t for t in _MCP_TOOLS}
 
 
 
@@ -335,19 +742,222 @@ def _mcp_jsonrpc_result(req_id: Any, result: Any) -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
 
-
 def _mcp_jsonrpc_error(req_id: Any, code: int, message: str) -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
+def _canonical_json_response(content: Any, *, status_code: int = 200) -> Response:
+    """Return deterministic, key-sorted compact JSON for prompt-cache stability (C35)."""
+    body = json.dumps(content, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return Response(content=body, status_code=status_code, media_type="application/json")
+
 
 def _mcp_tool_content(payload: Any, *, is_error: bool = False) -> Dict[str, Any]:
-    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    text = (
+        payload
+        if isinstance(payload, str)
+        else json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    )
     out: Dict[str, Any] = {"content": [{"type": "text", "text": text}]}
     if is_error:
         out["isError"] = True
+    elif isinstance(payload, dict):
+        out["structuredContent"] = payload
     return out
 
+
+def _mcp_tool_error(
+    code: str,
+    message: str,
+    *,
+    retryable: bool = False,
+    retry_hint: str = "",
+    details: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    err: Dict[str, Any] = {
+        "code": str(code),
+        "message": str(message),
+        "retryable": bool(retryable),
+    }
+    if retry_hint:
+        err["retry_hint"] = str(retry_hint)
+    if details:
+        err["details"] = details
+    return _mcp_tool_content({"success": False, "error": err}, is_error=True)
+
+
+def _mcp_error_from_http_exception(exc: HTTPException) -> Dict[str, Any]:
+    status = int(getattr(exc, "status_code", 500) or 500)
+    detail = exc.detail
+    message = (
+        detail
+        if isinstance(detail, str)
+        else json.dumps(detail, sort_keys=True, ensure_ascii=False)
+    )
+    if status in (400, 422):
+        return _mcp_tool_error(
+            "VALIDATION_ERROR",
+            message,
+            retryable=True,
+            retry_hint="Fix the invalid parameter values and retry.",
+        )
+    if status in (401, 403):
+        return _mcp_tool_error(
+            "AUTH_SCOPE_DENIED",
+            message,
+            retryable=False,
+            retry_hint="Check API key permissions or Flow account credentials.",
+        )
+    if status == 404:
+        return _mcp_tool_error(
+            "NOT_FOUND",
+            message,
+            retryable=False,
+            retry_hint="Verify the requested resource ID exists before retrying.",
+        )
+    if status == 429:
+        return _mcp_tool_error(
+            "RATE_LIMITED",
+            message,
+            retryable=True,
+            retry_hint="Wait briefly and retry, or check queue/usage via get_usage.",
+        )
+    if status == 504:
+        return _mcp_tool_error(
+            "UPSTREAM_TIMEOUT",
+            message,
+            retryable=True,
+            retry_hint="Upstream Flow request timed out; retry after a short backoff.",
+        )
+    if status == 503:
+        return _mcp_tool_error(
+            "UPSTREAM_UNAVAILABLE",
+            message,
+            retryable=True,
+            retry_hint="Service or token pool is temporarily unavailable; check get_capabilities and retry shortly.",
+        )
+    return _mcp_tool_error(
+        "INTERNAL_ERROR",
+        message,
+        retryable=(status >= 500),
+    )
+
+
+def _validate_mcp_tool_arguments(
+    tool_name: str,
+    arguments: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Enforce closed-object schema (C06) and basic type/enum/bound checks at runtime."""
+    tool = _MCP_TOOLS_BY_NAME.get(tool_name)
+    if tool is None:
+        return None
+    schema = tool.get("inputSchema") or {}
+    props = schema.get("properties") or {}
+    allowed_list = ", ".join(sorted(props)) or "(none)"
+
+    if schema.get("additionalProperties") is False:
+        extra_keys = sorted(k for k in arguments if k not in props)
+        if extra_keys:
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"Unknown argument(s) for '{tool_name}': {', '.join(extra_keys)}.",
+                retryable=True,
+                retry_hint=f"Remove unknown arguments. Allowed parameters for {tool_name}: {allowed_list}.",
+                details={"unknown_keys": extra_keys, "allowed_keys": sorted(props)},
+            )
+
+    for req_key in schema.get("required") or []:
+        if req_key not in arguments or arguments[req_key] is None:
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"Missing required argument '{req_key}' for '{tool_name}'.",
+                retryable=True,
+                retry_hint=f"Provide '{req_key}' and retry.",
+            )
+        prop_schema = props.get(req_key) or {}
+        if prop_schema.get("type") == "string" and not str(arguments[req_key]).strip():
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"Argument '{req_key}' for '{tool_name}' must be a non-empty string.",
+                retryable=True,
+                retry_hint=f"Provide a non-empty string for '{req_key}'.",
+            )
+
+    for key, val in arguments.items():
+        if val is None or key not in props:
+            continue
+        ps = props[key]
+        expected = ps.get("type")
+        if expected == "string" and not isinstance(val, str):
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"Argument '{key}' must be a string.",
+                retryable=True,
+                retry_hint=f"Pass a string value for '{key}'.",
+            )
+        if expected == "boolean" and not isinstance(val, bool):
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"Argument '{key}' must be a boolean.",
+                retryable=True,
+                retry_hint=f"Pass true or false for '{key}'.",
+            )
+        if expected == "integer" and (isinstance(val, bool) or not isinstance(val, int)):
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"Argument '{key}' must be an integer.",
+                retryable=True,
+                retry_hint=f"Pass an integer value for '{key}'.",
+            )
+        if expected == "number" and (isinstance(val, bool) or not isinstance(val, (int, float))):
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"Argument '{key}' must be a number.",
+                retryable=True,
+                retry_hint=f"Pass a numeric value for '{key}'.",
+            )
+        if expected == "array":
+            if not isinstance(val, list):
+                return _mcp_tool_error(
+                    "VALIDATION_ERROR",
+                    f"Argument '{key}' must be an array.",
+                    retryable=True,
+                    retry_hint=f"Pass a JSON array for '{key}'.",
+                )
+            min_items = ps.get("minItems")
+            if min_items is not None and len(val) < int(min_items):
+                return _mcp_tool_error(
+                    "VALIDATION_ERROR",
+                    f"Argument '{key}' must contain at least {min_items} item(s).",
+                    retryable=True,
+                    retry_hint=f"Provide at least {min_items} item(s) in '{key}'.",
+                )
+        allowed_enum = ps.get("enum")
+        if allowed_enum is not None and val not in allowed_enum:
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"Invalid value '{val}' for '{key}'.",
+                retryable=True,
+                retry_hint=f"Allowed values for '{key}': {', '.join(map(str, allowed_enum))}.",
+            )
+        if expected in ("integer", "number"):
+            minimum = ps.get("minimum")
+            maximum = ps.get("maximum")
+            if minimum is not None and val < minimum:
+                return _mcp_tool_error(
+                    "VALIDATION_ERROR",
+                    f"Argument '{key}' ({val}) is below minimum {minimum}.",
+                    retryable=True,
+                    retry_hint=f"Use a value >= {minimum} for '{key}'.",
+                )
+            if maximum is not None and val > maximum:
+                return _mcp_tool_error(
+                    "VALIDATION_ERROR",
+                    f"Argument '{key}' ({val}) exceeds maximum {maximum}.",
+                    retryable=True,
+                    retry_hint=f"Use a value <= {maximum} for '{key}'.",
+                )
+    return None
 
 
 async def _dispatch_mcp_tool(
@@ -355,6 +965,13 @@ async def _dispatch_mcp_tool(
     arguments: Dict[str, Any],
     raw_request: Request,
 ) -> Dict[str, Any]:
+    if name not in _MCP_TOOLS_BY_NAME:
+        raise KeyError(name)
+
+    validation_err = _validate_mcp_tool_arguments(name, arguments)
+    if validation_err is not None:
+        return validation_err
+
     if name == "list_models":
         filter_type = str(arguments.get("type") or "").strip().lower()
         include_dep = bool(arguments.get("include_deprecated", False))
@@ -378,10 +995,17 @@ async def _dispatch_mcp_tool(
         return _mcp_tool_content(res)
 
     if name == "segment_image":
+        if not arguments.get("media_id") and not arguments.get("image"):
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                "Either 'media_id' or 'image' must be provided for segment_image.",
+                retryable=True,
+                retry_hint="Pass an existing Flow media_id or an image URL / ref://<sha256> / data URI.",
+            )
         req = _routes.FlowMediaToolRequest(
-            mediaId=arguments.get("media_id") or arguments.get("mediaId"),
+            mediaId=arguments.get("media_id"),
             image=arguments.get("image"),
-            aspectRatio=arguments.get("aspect_ratio") or arguments.get("aspectRatio"),
+            aspectRatio=arguments.get("aspect_ratio"),
             include_crops=bool(arguments.get("include_crops", False)),
         )
         res = await _routes.flow_segment_image(
@@ -390,14 +1014,21 @@ async def _dispatch_mcp_tool(
         return _mcp_tool_content(res)
 
     if name == "crop_image":
+        if not arguments.get("media_id") and not arguments.get("image"):
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                "Either 'media_id' or 'image' must be provided for crop_image.",
+                retryable=True,
+                retry_hint="Pass an existing Flow media_id or an image URL / ref://<sha256> / data URI.",
+            )
         req = _routes.FlowCropRequest(
-            mediaId=arguments.get("media_id") or arguments.get("mediaId"),
+            mediaId=arguments.get("media_id"),
             image=arguments.get("image"),
             top=float(arguments.get("top", 0.0)),
             left=float(arguments.get("left", 0.0)),
             bottom=float(arguments.get("bottom", 1.0)),
             right=float(arguments.get("right", 1.0)),
-            aspectRatio=arguments.get("aspect_ratio") or arguments.get("aspectRatio"),
+            aspectRatio=arguments.get("aspect_ratio"),
         )
         res = await _routes.flow_crop_image(
             req, http_request=raw_request, api_key="mcp"
@@ -405,11 +1036,18 @@ async def _dispatch_mcp_tool(
         return _mcp_tool_content(res)
 
     if name == "decompose_layers":
+        if not arguments.get("media_id") and not arguments.get("image"):
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                "Either 'media_id' or 'image' must be provided for decompose_layers.",
+                retryable=True,
+                retry_hint="Pass an existing Flow media_id or an image URL / ref://<sha256> / data URI.",
+            )
         req = _routes.FlowMediaToolRequest(
-            mediaId=arguments.get("media_id") or arguments.get("mediaId"),
+            mediaId=arguments.get("media_id"),
             image=arguments.get("image"),
             prompt=arguments.get("prompt"),
-            aspectRatio=arguments.get("aspect_ratio") or arguments.get("aspectRatio"),
+            aspectRatio=arguments.get("aspect_ratio"),
             download_local=bool(arguments.get("download_local", False)),
         )
         res = await _routes.flow_decompose_image_layers(
@@ -419,15 +1057,12 @@ async def _dispatch_mcp_tool(
 
     if name == "generate_svg":
         prompt = str(arguments.get("prompt") or "").strip()
-        if not prompt:
-            return _mcp_tool_content("prompt is required", is_error=True)
         req = _routes.FlowSvgGenerateRequest(
             prompt=prompt,
-            aspectRatio=arguments.get("aspect_ratio") or arguments.get("aspectRatio"),
-            mediaId=arguments.get("media_id") or arguments.get("mediaId"),
+            aspectRatio=arguments.get("aspect_ratio"),
+            mediaId=arguments.get("media_id"),
             image=arguments.get("image"),
-            referenceMediaIds=arguments.get("reference_media_ids")
-            or arguments.get("referenceMediaIds"),
+            referenceMediaIds=arguments.get("reference_media_ids"),
             embed=bool(arguments.get("embed", False)),
             download_local=bool(arguments.get("download_local", False)),
         )
@@ -438,8 +1073,6 @@ async def _dispatch_mcp_tool(
 
     if name == "generate_image":
         prompt = str(arguments.get("prompt") or "").strip()
-        if not prompt:
-            return _mcp_tool_content("prompt is required", is_error=True)
         resp = await _routes._execute_openai_images_request(
             raw_model=str(arguments.get("model") or "gemini-3.1-flash-image-landscape"),
             prompt=prompt,
@@ -448,7 +1081,7 @@ async def _dispatch_mcp_tool(
             size=arguments.get("size"),
             quality=arguments.get("quality"),
             response_format="url",
-            thinking_level=arguments.get("thinking_level"),
+            thinking_level=None,
             aspect_ratio_explicit=arguments.get("aspect_ratio"),
             raw_request=raw_request,
             seed=arguments.get("seed"),
@@ -461,18 +1094,19 @@ async def _dispatch_mcp_tool(
 
     if name == "edit_image":
         prompt = str(arguments.get("prompt") or "").strip()
-        raw_images = arguments.get("images")
-        if not prompt:
-            return _mcp_tool_content("prompt is required", is_error=True)
-        if not isinstance(raw_images, list) or not raw_images:
-            return _mcp_tool_content("images must be a non-empty list", is_error=True)
+        raw_images = arguments.get("images") or []
         decoded_images: List[bytes] = []
         for ref in raw_images:
             img_bytes = await _routes._load_image_bytes_from_uri(str(ref))
             if img_bytes:
                 decoded_images.append(img_bytes)
         if not decoded_images:
-            return _mcp_tool_content("Failed to load any reference images", is_error=True)
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                "Failed to load any reference images from 'images'.",
+                retryable=True,
+                retry_hint="Verify each entry is a reachable HTTPS URL, valid ref://<sha256>, or base64 data URI.",
+            )
         resp = await _routes._execute_openai_images_request(
             raw_model=str(arguments.get("model") or "gemini-3.1-flash-image-landscape"),
             prompt=prompt,
@@ -481,7 +1115,7 @@ async def _dispatch_mcp_tool(
             size=arguments.get("size"),
             quality=arguments.get("quality"),
             response_format="url",
-            thinking_level=arguments.get("thinking_level"),
+            thinking_level=None,
             aspect_ratio_explicit=arguments.get("aspect_ratio"),
             raw_request=raw_request,
             seed=arguments.get("seed"),
@@ -495,20 +1129,14 @@ async def _dispatch_mcp_tool(
     if name == "generate_video":
         drain_err = _routes._check_generation_drain()
         if drain_err is not None:
-            return _mcp_tool_content(
-                {
-                    "error": {
-                        "message": str(drain_err),
-                        "type": "service_unavailable",
-                        "code": "server_draining",
-                        "retry_after_seconds": drain_err.retry_after_seconds,
-                    }
-                },
-                is_error=True,
+            return _mcp_tool_error(
+                "UPSTREAM_UNAVAILABLE",
+                str(drain_err),
+                retryable=True,
+                retry_hint=f"Server is draining; retry after ~{drain_err.retry_after_seconds}s.",
+                details={"retry_after_seconds": drain_err.retry_after_seconds},
             )
         prompt = str(arguments.get("prompt") or "").strip()
-        if not prompt:
-            return _mcp_tool_content("prompt is required", is_error=True)
         raw_model = str(arguments.get("model") or "omni-1.2-flash").strip()
         resolved_model = _routes._resolve_openai_video_job_model(
             raw_model,
@@ -519,25 +1147,29 @@ async def _dispatch_mcp_tool(
             resolved_model
         ) or _routes._get_deprecated_model_error(raw_model)
         if deprecated_msg:
-            return _mcp_tool_content(
-                {
-                    "error": {
-                        "message": deprecated_msg,
-                        "type": "invalid_request_error",
-                        "code": "model_deprecated",
-                    }
-                },
-                is_error=True,
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                deprecated_msg,
+                retryable=True,
+                retry_hint="Call list_models(type='video') to choose an active video model.",
             )
         model_cfg = MODEL_CONFIG.get(resolved_model)
         if not model_cfg or model_cfg.get("type") != "video":
-            return _mcp_tool_content(
-                f"Unsupported video model: {raw_model}", is_error=True
+            return _mcp_tool_error(
+                "VALIDATION_ERROR",
+                f"Unsupported video model: {raw_model}",
+                retryable=True,
+                retry_hint="Call list_models(type='video') to list valid video model IDs.",
             )
         handler = _routes._ensure_generation_handler()
         db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
         if db is None:
-            return _mcp_tool_content("Database unavailable", is_error=True)
+            return _mcp_tool_error(
+                "UPSTREAM_UNAVAILABLE",
+                "Database unavailable.",
+                retryable=True,
+                retry_hint="Retry shortly after checking service readiness via get_capabilities.",
+            )
         active_tokens = (
             await db.get_active_tokens() if hasattr(db, "get_active_tokens") else []
         )
@@ -547,7 +1179,12 @@ async def _dispatch_mcp_tool(
             else None
         )
         if owner_token_id is None:
-            return _mcp_tool_content("No active Flow token available", is_error=True)
+            return _mcp_tool_error(
+                "UPSTREAM_UNAVAILABLE",
+                "No active Flow token available.",
+                retryable=True,
+                retry_hint="Check token pool status via get_usage or get_capabilities.",
+            )
         video_id = f"video_{uuid.uuid4().hex[:24]}"
         task = Task(
             task_id=video_id,
@@ -574,19 +1211,26 @@ async def _dispatch_mcp_tool(
 
     if name == "get_video_status":
         video_id = str(arguments.get("video_id") or "").strip()
-        if not video_id:
-            return _mcp_tool_content("video_id is required", is_error=True)
         handler = _routes._ensure_generation_handler()
         db = getattr(handler, "db", None) or getattr(handler.token_manager, "db", None)
         if db is None:
-            return _mcp_tool_content("Database unavailable", is_error=True)
+            return _mcp_tool_error(
+                "UPSTREAM_UNAVAILABLE",
+                "Database unavailable.",
+                retryable=True,
+                retry_hint="Retry shortly after checking get_capabilities.",
+            )
         task = await db.get_task(video_id)
         if not task:
-            return _mcp_tool_content(f"Video job '{video_id}' not found", is_error=True)
+            return _mcp_tool_error(
+                "NOT_FOUND",
+                f"Video job '{video_id}' not found.",
+                retryable=False,
+                retry_hint="Check the video_id returned by generate_video.",
+            )
         return _mcp_tool_content(_routes._serialize_openai_video_job(task))
 
     raise KeyError(name)
-
 
 
 @router.post("/mcp")
@@ -616,8 +1260,8 @@ async def mcp_streamable_http_endpoint(
         return Response(status_code=204)
 
     if method == "initialize":
-        return JSONResponse(
-            content=_mcp_jsonrpc_result(
+        return _canonical_json_response(
+            _mcp_jsonrpc_result(
                 req_id,
                 {
                     "protocolVersion": _MCP_PROTOCOL_VERSION,
@@ -628,35 +1272,52 @@ async def mcp_streamable_http_endpoint(
         )
 
     if method == "ping":
-        return JSONResponse(content=_mcp_jsonrpc_result(req_id, {}))
+        return _canonical_json_response(_mcp_jsonrpc_result(req_id, {}))
 
     if method == "tools/list":
-        return JSONResponse(content=_mcp_jsonrpc_result(req_id, {"tools": _MCP_TOOLS}))
+        return _canonical_json_response(
+            _mcp_jsonrpc_result(req_id, {"tools": _MCP_TOOLS})
+        )
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "").strip()
-        tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        raw_args = params.get("arguments")
+        if raw_args is None:
+            tool_args: Dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            tool_args = raw_args
+        else:
+            return _canonical_json_response(
+                _mcp_jsonrpc_result(
+                    req_id,
+                    _mcp_tool_error(
+                        "VALIDATION_ERROR",
+                        "Tool arguments must be a JSON object.",
+                        retryable=True,
+                        retry_hint="Pass an object mapping parameter names to values, or omit arguments for no-arg tools.",
+                    ),
+                )
+            )
         if not tool_name:
             return JSONResponse(
                 content=_mcp_jsonrpc_error(req_id, -32602, "Missing tool name")
             )
         try:
             result = await _dispatch_mcp_tool(tool_name, tool_args, raw_request)
-            return JSONResponse(content=_mcp_jsonrpc_result(req_id, result))
+            return _canonical_json_response(_mcp_jsonrpc_result(req_id, result))
         except KeyError:
             return JSONResponse(
                 content=_mcp_jsonrpc_error(req_id, -32602, f"Unknown tool: {tool_name}")
             )
         except HTTPException as exc:
-            return JSONResponse(
-                content=_mcp_jsonrpc_result(
-                    req_id, _mcp_tool_content(str(exc.detail), is_error=True)
-                )
+            return _canonical_json_response(
+                _mcp_jsonrpc_result(req_id, _mcp_error_from_http_exception(exc))
             )
         except Exception as exc:
-            return JSONResponse(
-                content=_mcp_jsonrpc_result(
-                    req_id, _mcp_tool_content(str(exc), is_error=True)
+            return _canonical_json_response(
+                _mcp_jsonrpc_result(
+                    req_id,
+                    _mcp_tool_error("INTERNAL_ERROR", str(exc), retryable=False),
                 )
             )
 
