@@ -51,7 +51,9 @@ if [ "${ALLOW_DOCKER_HEADED_CAPTCHA:-true}" = "true" ] || [ "${ALLOW_DOCKER_HEAD
     if [ ! -f "${fluxbox_dir}/init" ] || ! grep -q '^session\.styleOverlay:' "${fluxbox_dir}/init" 2>/dev/null; then
         printf '\nsession.styleOverlay: %s/overlay\n' "${fluxbox_dir}" >> "${fluxbox_dir}/init"
     fi
-    fluxbox >/tmp/fluxbox.log 2>&1 &
+    # Prevent fbsetbg from spawning a blocking xmessage dialog over Xvfb when no
+    # wallpaper setter (Esetroot/feh/etc.) is installed in headless/container images.
+    wpsetters=true fluxbox >/tmp/fluxbox.log 2>&1 &
 fi
 
 echo "[entrypoint] starting flow2api (headed browser mode)"
