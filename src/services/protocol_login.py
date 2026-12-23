@@ -238,6 +238,7 @@ class ProtocolLogin:
         return False
 
     _ROTATE_MAX_ATTEMPTS = 2
+    _PAGE_GET_MAX_ATTEMPTS = 2
     _ROTATE_RETRY_DELAY_SECONDS = 1.5
 
     @staticmethod
@@ -248,20 +249,59 @@ class ProtocolLogin:
         return any(
             marker in text
             for marker in (
-                "curl: (28)",
-                "timed out",
-                "timeout",
-                "connection reset",
-                "could not connect",
-                "connect tunnel failed",
+                "curl: (5)",
+                "curl: (6)",
                 "curl: (7)",
+                "curl: (28)",
+                "curl: (35)",
                 "curl: (52)",
                 "curl: (56)",
-                "unexpected eof",
+                "curl: (97)",
+                "timed out",
+                "timeout",
+                "tls connect error",
+                "ssl connect error",
+                "ssl_error_syscall",
                 "ssl_error_eof",
+                "unexpected eof",
                 "eof occurred",
+                "connection reset",
+                "connection aborted",
+                "connection refused",
+                "could not connect",
+                "could not resolve host",
+                "could not resolve proxy",
+                "connect tunnel failed",
+                "tunnel connection failed",
+                "proxy handshake",
+                "empty reply from server",
+                "recv failure",
+                "send failure",
             )
         )
+
+    async def _get_page_with_retry(
+        self,
+        session: AsyncSession,
+        page_url: str,
+        **get_kwargs: Any,
+    ) -> Any:
+        max_attempts = max(1, int(getattr(self, "_PAGE_GET_MAX_ATTEMPTS", 2) or 1))
+        retry_delay = max(
+            0.0, float(getattr(self, "_ROTATE_RETRY_DELAY_SECONDS", 1.5) or 0.0)
+        )
+        for attempt in range(max_attempts):
+            try:
+                return await session.get(page_url, **get_kwargs)
+            except Exception as exc:
+                if (
+                    attempt + 1 < max_attempts
+                    and self._is_transient_rotate_error(exc)
+                ):
+                    if retry_delay > 0:
+                        await asyncio.sleep(retry_delay)
+                    continue
+                raise
 
     async def _try_rotate_google_cookies(
         self,
@@ -434,7 +474,9 @@ class ProtocolLogin:
                     }
                     if extra:
                         get_kwargs["allow_redirects"] = False
-                    response = await session.get(page_url, **get_kwargs)
+                    response = await self._get_page_with_retry(
+                        session, page_url, **get_kwargs
+                    )
                     # The Python session jar only merges updates; a fresh snapshot also
                     # honors cookies deleted by Set-Cookie, including during redirects.
                     refreshed_jar = Cookies()

@@ -176,6 +176,98 @@ class TestRotateCookiesRetry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, 1)
         self.assertIsNone(res["status_code"])
 
+    async def test_transient_tls_curl_35_retries_once_and_succeeds(self):
+        service = ProtocolLogin()
+        service._ROTATE_RETRY_DELAY_SECONDS = 0.0
+
+        tls_err = (
+            "Failed to perform, curl: (35) TLS connect error: "
+            "error:00000000:invalid library (0):OPENSSL_internal:invalid library (0). "
+            "See https://curl.se/libcurl/c/libcurl-errors.html first for more details."
+        )
+        self.assertTrue(ProtocolLogin._is_transient_rotate_error(RuntimeError(tls_err)))
+        self.assertTrue(
+            ProtocolLogin._is_transient_rotate_error(
+                RuntimeError("Failed to perform, curl: (6) Could not resolve host")
+            )
+        )
+        self.assertTrue(
+            ProtocolLogin._is_transient_rotate_error(
+                RuntimeError("Failed to perform, curl: (97) Proxy handshake error")
+            )
+        )
+        self.assertFalse(
+            ProtocolLogin._is_transient_rotate_error(
+                RuntimeError("Failed to perform, curl: (60) SSL certificate problem")
+            )
+        )
+
+        calls = 0
+
+        async def _fake_post(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError(tls_err)
+            return SimpleNamespace(status_code=200)
+
+        fake_jar = [
+            SimpleNamespace(
+                name="__Secure-1PSID",
+                value="v1",
+                domain=".google.com",
+                domain_specified=True,
+            )
+        ]
+        fake_session = SimpleNamespace(
+            post=_fake_post,
+            cookies=fake_jar,
+        )
+        res = await service._try_rotate_google_cookies(fake_session, fake_jar)
+        self.assertEqual(calls, 2)
+        self.assertEqual(res["status_code"], 200)
+
+    async def test_page_get_retries_transient_tls_error_once(self):
+        service = ProtocolLogin()
+        service._ROTATE_RETRY_DELAY_SECONDS = 0.0
+
+        calls = 0
+
+        async def _fake_get(url, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError(
+                    "Failed to perform, curl: (35) TLS connect error: "
+                    "error:00000000:invalid library (0):OPENSSL_internal:invalid library (0)"
+                )
+            return SimpleNamespace(status_code=200, url=url)
+
+        fake_session = SimpleNamespace(get=_fake_get)
+        resp = await service._get_page_with_retry(
+            fake_session, "https://flow.google.com/projects", headers={}
+        )
+        self.assertEqual(calls, 2)
+        self.assertEqual(resp.status_code, 200)
+
+    async def test_page_get_does_not_retry_non_transient_error(self):
+        service = ProtocolLogin()
+        service._ROTATE_RETRY_DELAY_SECONDS = 0.0
+
+        calls = 0
+
+        async def _fake_get(url, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise ValueError("invalid redirect target")
+
+        fake_session = SimpleNamespace(get=_fake_get)
+        with self.assertRaises(ValueError):
+            await service._get_page_with_retry(
+                fake_session, "https://flow.google.com/projects", headers={}
+            )
+        self.assertEqual(calls, 1)
+
 
 class TestDatabaseDeleteProjectCascade(unittest.IsolatedAsyncioTestCase):
     async def test_delete_project_cleans_orphan_caches(self):
