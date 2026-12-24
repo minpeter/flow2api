@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..core.database import Database
 from ..core.logger import debug_logger
+from ..core.quota_models import update_live_model_credit_costs
 from .alert_notifier import AlertNotifier, alert_notifier as default_alert_notifier
 
 DEFAULT_SYNC_INTERVAL_SECONDS = 3600
@@ -54,15 +55,41 @@ def _parse_sunset_date(raw_sunset: Any) -> Optional[date]:
         return None
 
 
+def _extract_usage_tier_costs(usage: Any) -> Dict[int, int]:
+    """Extract {tier_id: credit_cost} from an HTrJv usage entry's slot [4]."""
+    costs: Dict[int, int] = {}
+    if not isinstance(usage, list) or len(usage) <= 4 or not isinstance(usage[4], list):
+        return costs
+    for entry in usage[4]:
+        if not isinstance(entry, list) or len(entry) < 2:
+            continue
+        tier_id = entry[0]
+        if not isinstance(tier_id, int) or isinstance(tier_id, bool):
+            continue
+        val = entry[1]
+        if (
+            isinstance(val, list)
+            and val
+            and isinstance(val[0], list)
+            and len(val[0]) >= 2
+            and isinstance(val[0][1], (int, float))
+            and not isinstance(val[0][1], bool)
+            and val[0][1] >= 0
+        ):
+            costs[tier_id] = int(val[0][1])
+    return costs
+
+
 def _parse_family_section(
     section: Any,
     *,
     today: Optional[date] = None,
-) -> Tuple[Set[str], List[Dict[str, Any]]]:
+) -> Tuple[Set[str], List[Dict[str, Any]], Dict[str, Dict[int, int]]]:
     keys: Set[str] = set()
     sunsets: List[Dict[str, Any]] = []
+    key_costs: Dict[str, Dict[int, int]] = {}
     if not isinstance(section, list):
-        return keys, sunsets
+        return keys, sunsets, key_costs
 
     ref_today = today or datetime.now(timezone.utc).date()
 
@@ -81,6 +108,9 @@ def _parse_family_section(
             key = ""
             if isinstance(usage, list) and usage and isinstance(usage[0], str):
                 key = usage[0].strip()
+                tier_costs = _extract_usage_tier_costs(usage)
+                if key and tier_costs:
+                    key_costs[key] = tier_costs
             elif isinstance(usage, str):
                 key = usage.strip()
             if key:
@@ -100,7 +130,7 @@ def _parse_family_section(
                 }
             )
 
-    return keys, sunsets
+    return keys, sunsets, key_costs
 
 
 def parse_htrjv_payload(
@@ -108,7 +138,7 @@ def parse_htrjv_payload(
     *,
     today: Optional[date] = None,
 ) -> Dict[str, Any]:
-    """Parse Flow's HTrJv RPC payload into live model key sets and sunset notices."""
+    """Parse Flow's HTrJv RPC payload into live model key sets, credit costs, and sunset notices."""
     root = _extract_htrjv_root(payload)
     if root is None:
         return {
@@ -116,21 +146,33 @@ def parse_htrjv_payload(
             "live_image_keys": set(),
             "live_extra_keys": set(),
             "sunsets": [],
+            "key_costs": {},
         }
 
     video_section = root[4] if len(root) > 4 else []
     image_section = root[5] if len(root) > 5 else []
     extra_section = root[7] if len(root) > 7 else []
 
-    live_video_keys, video_sunsets = _parse_family_section(video_section, today=today)
-    live_image_keys, image_sunsets = _parse_family_section(image_section, today=today)
-    live_extra_keys, extra_sunsets = _parse_family_section(extra_section, today=today)
+    live_video_keys, video_sunsets, video_costs = _parse_family_section(
+        video_section, today=today
+    )
+    live_image_keys, image_sunsets, image_costs = _parse_family_section(
+        image_section, today=today
+    )
+    live_extra_keys, extra_sunsets, extra_costs = _parse_family_section(
+        extra_section, today=today
+    )
+    key_costs: Dict[str, Dict[int, int]] = {}
+    key_costs.update(image_costs)
+    key_costs.update(extra_costs)
+    key_costs.update(video_costs)
 
     return {
         "live_video_keys": live_video_keys,
         "live_image_keys": live_image_keys,
         "live_extra_keys": live_extra_keys,
         "sunsets": video_sunsets + image_sunsets + extra_sunsets,
+        "key_costs": key_costs,
     }
 
 
@@ -405,12 +447,16 @@ class ModelCatalogSyncManager:
         self.live_extra_keys = set(live_extra_keys)
         self.upcoming_sunsets = list(upcoming_sunsets)
         self.unmapped_live_keys = list(unmapped_live_keys)
+        credit_cost_keys_count = update_live_model_credit_costs(
+            parsed.get("key_costs") or {}
+        )
 
         return {
             "applied": True,
             "live_video_key_count": len(live_video_keys),
             "live_image_key_count": len(live_image_keys),
             "live_extra_key_count": len(live_extra_keys),
+            "credit_cost_keys_count": credit_cost_keys_count,
             "newly_deprecated_models": newly_deprecated_models,
             "newly_deprecated_keys": sorted(newly_deprecated_keys),
             "upcoming_sunsets": upcoming_sunsets,

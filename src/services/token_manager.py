@@ -7,7 +7,7 @@ import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional, List
+from typing import Any, Callable, Dict, Optional, List, Tuple
 from ..core.database import Database
 from ..core.config import config
 from ..core.models import Token, Project
@@ -107,6 +107,59 @@ class TokenManager:
         self._dbsc_warned_heuristics: Dict[int, str] = {}
         self._protocol_refresher_task: Optional[asyncio.Task] = None
         self._active_tokens_cache: Optional[Tuple[int, float, List[Token]]] = None
+        self._credits_recovered_callbacks: List[Callable[[int, Optional[int], Optional[int]], Any]] = []
+        self._reset_refresh_attempts: Dict[int, float] = {}
+
+    def register_credits_recovered_callback(
+        self, callback: Callable[[int, Optional[int], Optional[int]], Any]
+    ) -> None:
+        """Register a listener invoked when a token's refreshed credits increase."""
+        if callable(callback) and callback not in self._credits_recovered_callbacks:
+            self._credits_recovered_callbacks.append(callback)
+
+    def _emit_credits_recovered(
+        self,
+        token_id: int,
+        old_credits: Optional[int],
+        new_credits: Optional[int],
+    ) -> None:
+        if new_credits is None:
+            return
+        try:
+            new_val = int(new_credits)
+        except Exception:
+            return
+        old_val: Optional[int] = None
+        if old_credits is not None:
+            try:
+                old_val = int(old_credits)
+            except Exception:
+                old_val = None
+        if old_val is not None and new_val <= old_val:
+            return
+        if old_val is None and new_val <= 0:
+            return
+        for cb in list(self._credits_recovered_callbacks):
+            try:
+                cb(int(token_id), old_val, new_val)
+            except Exception as exc:
+                debug_logger.log_warning(
+                    f"[CREDITS_RECOVERY] callback failed for token {token_id}: {exc}"
+                )
+
+    async def deduct_credits(
+        self, token_id: int, amount: int
+    ) -> Optional[int]:
+        """Optimistically decrement cached credits in DB after a paid generation succeeds."""
+        if amount <= 0 or not self._has_async_db_method("deduct_token_credits"):
+            return None
+        try:
+            return await self.db.deduct_token_credits(int(token_id), int(amount))
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[CREDITS] Token {token_id}: 本地扣减缓存积分失败: {exc}"
+            )
+            return None
 
     async def _get_token_lock(
         self,
@@ -1232,8 +1285,9 @@ class TokenManager:
         extra_updates: Dict[str, Any] = {}
         if credits_reset_at is not None:
             extra_updates["credits_reset_at"] = credits_reset_at
+        old_credits = getattr(token, "credits", None)
         if self._has_async_db_method("update_token_if_cookie_matches"):
-            return await self.db.update_token_if_cookie_matches(
+            updated = await self.db.update_token_if_cookie_matches(
                 token.id,
                 getattr(token, "google_cookies", None) or "",
                 credits=credits,
@@ -1243,6 +1297,9 @@ class TokenManager:
                 expected_login_account=getattr(token, "login_account", None),
                 **extra_updates,
             )
+            if updated and token.id is not None:
+                self._emit_credits_recovered(token.id, old_credits, credits)
+            return updated
         preserved_tier = self._preserve_confirmed_paygate_tier(
             token.user_paygate_tier, incoming_tier
         )
@@ -1252,6 +1309,8 @@ class TokenManager:
             user_paygate_tier=preserved_tier,
             **extra_updates,
         )
+        if token.id is not None:
+            self._emit_credits_recovered(token.id, old_credits, credits)
         return True
 
     async def ensure_valid_token(
@@ -1517,6 +1576,12 @@ class TokenManager:
                 )
                 if not saved:
                     raise RuntimeError("Cookie 在刷新期间已更新，请使用最新登录态重试")
+                if "credits" in updates and token is not None:
+                    self._emit_credits_recovered(
+                        token_id,
+                        getattr(token, "credits", None),
+                        updates.get("credits"),
+                    )
                 latest_cookies = merged_cookies
                 self._warn_if_dbsc_cookies(
                     latest_cookies,
@@ -1921,6 +1986,12 @@ class TokenManager:
         )
         if not saved:
             raise RuntimeError("Cookie 在刷新期间已更新，请使用最新登录态重试")
+        if "credits" in updates:
+            self._emit_credits_recovered(
+                token_id,
+                getattr(token, "credits", None),
+                updates.get("credits"),
+            )
         self._mark_at_valid(token_id)
         self._clear_refresh_failure_backoff(token_id)
         self._last_at_refresh_error.pop(token_id, None)
@@ -2289,8 +2360,27 @@ class TokenManager:
                 )
                 interval_minutes = self._normalize_refresh_interval(interval_minutes)
                 last_refresh = self._as_utc(token.last_st_refresh_at)
-                if last_refresh and now - last_refresh < timedelta(
-                    minutes=interval_minutes
+                reset_at = self._as_utc(getattr(token, "credits_reset_at", None))
+                reset_due = False
+                if reset_at is not None and now >= reset_at:
+                    last_reset_try = (
+                        self._reset_refresh_attempts.get(int(token.id), 0.0)
+                        if token.id is not None
+                        else 0.0
+                    )
+                    if time.monotonic() - last_reset_try >= 300.0:
+                        reset_due = True
+                        if token.id is not None:
+                            self._reset_refresh_attempts[int(token.id)] = (
+                                time.monotonic()
+                            )
+                elif token.id is not None:
+                    self._reset_refresh_attempts.pop(int(token.id), None)
+
+                if (
+                    not reset_due
+                    and last_refresh
+                    and now - last_refresh < timedelta(minutes=interval_minutes)
                 ):
                     continue
 

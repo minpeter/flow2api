@@ -15,6 +15,7 @@ import random
 import re
 import sys
 import time
+from types import SimpleNamespace
 import weakref
 from pathlib import Path
 from typing import Optional, AsyncGenerator, List, Dict, Any, Tuple, Union, Iterable
@@ -46,6 +47,7 @@ from ..core.account_tiers import (
 )
 from ..core.quota_models import (
     classify_request_media_type,
+    estimate_model_credit_cost,
     get_official_daily_cap,
     normalize_quota_model_family,
     parse_upstream_reset_seconds,
@@ -78,6 +80,13 @@ NON_TOKEN_FAULT_MARKERS: Tuple[str, ...] = tuple(
             "public_error_per_model_daily_quota_reached",
             "public_error_per_model_daily_quota_reached_upgradeable",
             "public_error_daily_quota_reached",
+            "public_error_insufficient_credits",
+            "insufficient_credits",
+            "not_enough_credits",
+            "out_of_credits",
+            "credits_exhausted",
+            "credit_balance_insufficient",
+            "error_insufficient_credits",
             "public_error_unsafe_generation",
             "public_error_prominent_people_filter_failed",
             "invalid_argument",
@@ -3812,6 +3821,48 @@ class GenerationHandler:
                 await self._record_quota_telemetry_success(
                     current_token, usage_scope, model, recovered=was_quota_recovered
                 )
+                estimated_cost = estimate_model_credit_cost(
+                    model,
+                    user_paygate_tier=getattr(current_token, "user_paygate_tier", None),
+                    for_image_generation=(not is_video),
+                    for_video_generation=is_video,
+                    model_config=model_config,
+                )
+                if estimated_cost > 0:
+                    new_balance: Optional[int] = None
+                    deduct_fn = getattr(self.token_manager, "deduct_credits", None)
+                    if inspect.iscoroutinefunction(deduct_fn):
+                        try:
+                            new_balance = await deduct_fn(current_token.id, estimated_cost)
+                        except Exception:
+                            new_balance = None
+                    if new_balance is not None:
+                        current_token.credits = new_balance
+                    elif isinstance(getattr(current_token, "credits", None), int):
+                        current_token.credits = max(
+                            0, int(current_token.credits) - estimated_cost
+                        )
+                        new_balance = current_token.credits
+                    post_gen_refresh_thresh = 60
+                    try:
+                        raw_refresh = os.environ.get(
+                            "FLOW2API_POST_GEN_CREDIT_REFRESH_THRESHOLD", ""
+                        )
+                        if raw_refresh.strip():
+                            post_gen_refresh_thresh = max(0, int(raw_refresh.strip()))
+                    except Exception:
+                        post_gen_refresh_thresh = 60
+                    effective_refresh_thresh = (
+                        max(post_gen_refresh_thresh, estimated_cost * 2)
+                        if post_gen_refresh_thresh > 0
+                        else 0
+                    )
+                    if (
+                        new_balance is not None
+                        and effective_refresh_thresh > 0
+                        and new_balance <= effective_refresh_thresh
+                    ):
+                        self._schedule_low_credit_refresh(current_token.id)
                 egress_mgr = getattr(self, "egress_failover_manager", None)
                 if egress_mgr is not None and hasattr(
                     egress_mgr, "record_generation_success"
@@ -4495,16 +4546,40 @@ class GenerationHandler:
                     scope = "image" if generation_type != "video" else "video"
                     if is_quota_error:
                         err_lower = str(e or "").lower()
-                        is_per_model_daily = "per_model_daily_quota_reached" in err_lower
+                        is_credit_error = self._is_credit_exhausted_error(e)
+                        is_per_model_daily = (
+                            not is_credit_error
+                            and "per_model_daily_quota_reached" in err_lower
+                        )
                         is_daily_model_quota = (
-                            is_per_model_daily
-                            or "daily_quota_reached" in err_lower
+                            not is_credit_error
+                            and (
+                                is_per_model_daily
+                                or "daily_quota_reached" in err_lower
+                            )
                         )
                         credits = (
                             None
                             if is_daily_model_quota
                             else await self._refresh_token_credits(token)
                         )
+                        if credits is not None:
+                            token.credits = credits
+                        token_reset_at = getattr(token, "credits_reset_at", None)
+                        if not is_daily_model_quota:
+                            get_tok_fn = getattr(self.token_manager, "get_token", None)
+                            if inspect.iscoroutinefunction(get_tok_fn):
+                                try:
+                                    refreshed_tok = await get_tok_fn(token.id)
+                                    if refreshed_tok is not None:
+                                        token_reset_at = getattr(
+                                            refreshed_tok, "credits_reset_at", token_reset_at
+                                        )
+                                        if getattr(refreshed_tok, "credits", None) is not None:
+                                            credits = int(refreshed_tok.credits)
+                                            token.credits = credits
+                                except Exception:
+                                    pass
                         cooldown_seconds = await self._compute_smart_quota_cooldown_seconds(
                             token.id,
                             scope,
@@ -4512,6 +4587,9 @@ class GenerationHandler:
                             e,
                             is_daily_model_quota=is_daily_model_quota,
                             tier=getattr(token, "user_paygate_tier", None),
+                            credits=credits,
+                            credits_reset_at=token_reset_at,
+                            is_credit_error=is_credit_error,
                         )
                         self.load_balancer.mark_quota_cooldown(
                             token.id,
@@ -4521,9 +4599,13 @@ class GenerationHandler:
                             model=model if is_daily_model_quota else None,
                         )
                         event_type = (
-                            "per_model_daily_quota"
-                            if is_per_model_daily
-                            else ("daily_quota" if is_daily_model_quota else "user_quota")
+                            "insufficient_credits"
+                            if is_credit_error
+                            else (
+                                "per_model_daily_quota"
+                                if is_per_model_daily
+                                else ("daily_quota" if is_daily_model_quota else "user_quota")
+                            )
                         )
                         await self._record_quota_telemetry_event(
                             token,
@@ -4533,8 +4615,16 @@ class GenerationHandler:
                             credits=credits if credits is not None else getattr(token, "credits", None),
                             detail=str(e)[:240],
                         )
-                        failover_reason = "每日模型限额" if is_daily_model_quota else "配额耗尽"
-                        failover_notice = "当前账号配额已用尽，正在切换其他账号重试...\n"
+                        failover_reason = (
+                            "积分不足"
+                            if is_credit_error
+                            else ("每日模型限额" if is_daily_model_quota else "配额耗尽")
+                        )
+                        failover_notice = (
+                            "当前账号剩余积分不足，正在切换其他账号重试...\n"
+                            if is_credit_error
+                            else "当前账号配额已用尽，正在切换其他账号重试...\n"
+                        )
                     elif is_soft_throttle:
                         throttle_s = parse_upstream_reset_seconds(e) or 35.0
                         if hasattr(self.load_balancer, "mark_soft_throttle"):
@@ -4988,8 +5078,27 @@ class GenerationHandler:
         )
 
     @staticmethod
+    def _is_credit_exhausted_error(error: Exception) -> bool:
+        """账号积分不足：换一个积分充足的账号通常可以成功。"""
+        text = str(error or "").lower()
+        return any(
+            marker in text
+            for marker in (
+                "public_error_insufficient_credits",
+                "insufficient_credits",
+                "not_enough_credits",
+                "out_of_credits",
+                "credits_exhausted",
+                "credit_balance_insufficient",
+                "error_insufficient_credits",
+            )
+        )
+
+    @staticmethod
     def _is_quota_exhausted_error(error: Exception) -> bool:
-        """账号配额/每日模型限额耗尽：换一个账号通常可以成功。"""
+        """账号配额/每日模型限额/积分耗尽：换一个账号通常可以成功。"""
+        if GenerationHandler._is_credit_exhausted_error(error):
+            return True
         text = str(error or "").lower()
         return any(
             marker in text
@@ -5000,6 +5109,34 @@ class GenerationHandler:
                 "public_error_daily_quota_reached",
             )
         )
+
+    def _schedule_low_credit_refresh(self, token_id: int) -> None:
+        """Schedule a throttled background live credit sync after a paid generation on a low-credit token."""
+        refresh_fn = getattr(self.token_manager, "refresh_credits", None)
+        if not inspect.iscoroutinefunction(refresh_fn):
+            return
+        cache = getattr(self, "_low_credit_refresh_mono", None)
+        if cache is None:
+            cache = {}
+            self._low_credit_refresh_mono = cache
+        now_mono = time.monotonic()
+        tid = int(token_id)
+        if now_mono - float(cache.get(tid, 0.0) or 0.0) < 60.0:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        cache[tid] = now_mono
+
+        async def _do_refresh() -> None:
+            try:
+                await asyncio.wait_for(refresh_fn(tid), timeout=15.0)
+            except Exception:
+                pass
+
+        task = loop.create_task(_do_refresh())
+        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
 
     @staticmethod
     def _is_soft_throttle_error(error: Exception) -> bool:
@@ -5024,9 +5161,16 @@ class GenerationHandler:
         *,
         is_daily_model_quota: bool,
         tier: Optional[str] = None,
+        credits: Optional[int] = None,
+        credits_reset_at: Optional[Any] = None,
+        is_credit_error: bool = False,
     ) -> float:
-        """Resolve cooldown TTL: upstream reset -> adaptive 2h->3h->4h probe ladder (informed by rolling predictor)."""
-        from .load_balancer import QUOTA_COOLDOWN_LADDER_SECONDS, QUOTA_COOLDOWN_SECONDS
+        """Resolve cooldown TTL: upstream reset -> credits_reset_at (when depleted) -> adaptive 2h->3h->4h ladder."""
+        from .load_balancer import (
+            QUOTA_COOLDOWN_LADDER_SECONDS,
+            QUOTA_COOLDOWN_SECONDS,
+            LoadBalancer,
+        )
 
         parsed = parse_upstream_reset_seconds(error)
         if parsed is not None:
@@ -5044,6 +5188,25 @@ class GenerationHandler:
         else:
             base_cd = float(QUOTA_COOLDOWN_LADDER_SECONDS[0])
         jitter = random.uniform(60.0, 180.0)
+
+        # When credits are truly depleted below the minimum paid video cost (< 5) and we know
+        # credits_reset_at, align cooldown with the reset timestamp instead of blind 2h-4h probes.
+        # Early credit top-ups/resets still clear cooldown immediately via credits > exhausted_credits.
+        if (
+            not is_daily_model_quota
+            and scope == "video"
+            and credits is not None
+            and int(credits) < 5
+            and credits_reset_at is not None
+        ):
+            reset_ts = LoadBalancer._parse_credits_reset_ts(
+                SimpleNamespace(credits_reset_at=credits_reset_at)
+            )
+            if reset_ts is not None:
+                rem_to_reset = reset_ts - time.time()
+                if rem_to_reset > base_cd:
+                    max_reset_cd = 35.0 * 86400.0
+                    return min(max_reset_cd, rem_to_reset + 30.0)
 
         if is_daily_model_quota:
             db = getattr(self.token_manager, "db", None)
@@ -5335,12 +5498,21 @@ class GenerationHandler:
             return "queue_timeout"
         if "per_model_daily_quota" in lower or "daily_quota_reached" in lower or "每日模型限额" in text:
             return "quota_daily"
-        if "user_quota_reached" in lower or "配额耗尽" in text:
+        if (
+            "user_quota_reached" in lower
+            or "insufficient_credits" in lower
+            or "not_enough_credits" in lower
+            or "credits_exhausted" in lower
+            or "out_of_credits" in lower
+            or "配额耗尽" in text
+            or "积分不足" in text
+        ):
             return "quota_user"
         if (
             "配额/每日限额冷却期" in text
             or "配额冷却期" in text
             or "风控冷却期" in text
+            or "剩余积分不足" in text
         ):
             return "pool_exhausted"
         if "user_requests_throttled" in lower or "concurrent_limit" in lower or "软限速" in text:

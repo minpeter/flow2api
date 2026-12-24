@@ -325,10 +325,26 @@ async def _finalize_direct_flow_call(
     if token_id is not None and handler.load_balancer is not None:
         try:
             if GenerationHandler._is_quota_exhausted_error(exc):
+                err_lower = str(exc or "").lower()
+                is_credit_err = GenerationHandler._is_credit_exhausted_error(exc)
+                is_daily_model_quota = (
+                    not is_credit_err
+                    and (
+                        "per_model_daily_quota_reached" in err_lower
+                        or "daily_quota_reached" in err_lower
+                    )
+                )
+                refreshed_credits = None
+                if not is_daily_model_quota and hasattr(handler, "_refresh_token_credits"):
+                    try:
+                        refreshed_credits = await handler._refresh_token_credits(token)
+                    except Exception:
+                        refreshed_credits = getattr(token, "credits", None)
                 handler.load_balancer.mark_quota_cooldown(
                     token_id,
                     scope,
-                    model=model,
+                    credits=refreshed_credits,
+                    model=model if is_daily_model_quota else None,
                 )
             elif GenerationHandler._is_unusual_activity_error(exc):
                 handler.load_balancer.mark_risk_cooldown(token_id, scope)
@@ -360,6 +376,8 @@ async def _select_flow_video_tool_context(
         "reserve": False,
         "enforce_concurrency_filter": False,
         "track_pending": False,
+        "skip_quota_exhausted": True,
+        "allow_quota_probe": not bool(exclude_token_ids),
     }
     if model:
         select_kwargs["model"] = model
@@ -852,6 +870,11 @@ def _translate_flow_image_tool_error(exc: Exception) -> HTTPException:
             "PUBLIC_ERROR_USER_QUOTA_REACHED",
             "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED",
             "PUBLIC_ERROR_DAILY_QUOTA_REACHED",
+            "PUBLIC_ERROR_INSUFFICIENT_CREDITS",
+            "INSUFFICIENT_CREDITS",
+            "NOT_ENOUGH_CREDITS",
+            "OUT_OF_CREDITS",
+            "CREDITS_EXHAUSTED",
             "PUBLIC_ERROR_UNUSUAL_ACTIVITY",
             "RESOURCE_EXHAUSTED",
             "ERROR_NO_SLOT_AVAILABLE",

@@ -2150,6 +2150,30 @@ class Database:
                 self._tokens_revision += 1
             return cursor.rowcount > 0
 
+    async def deduct_token_credits(
+        self, token_id: int, amount: int
+    ) -> Optional[int]:
+        """Atomically decrement a token's cached credit balance (clamped at 0) and return new balance."""
+        deduct = max(0, int(amount))
+        if deduct <= 0:
+            return None
+        async with self._connect(write=True) as db:
+            cursor = await db.execute(
+                "UPDATE tokens SET credits = MAX(0, credits - ?) WHERE id = ? AND credits IS NOT NULL",
+                (deduct, int(token_id)),
+            )
+            if cursor.rowcount <= 0:
+                await db.commit()
+                return None
+            row_cur = await db.execute(
+                "SELECT credits FROM tokens WHERE id = ?",
+                (int(token_id),),
+            )
+            row = await row_cur.fetchone()
+            await db.commit()
+            self._tokens_revision += 1
+            return int(row[0]) if row and row[0] is not None else None
+
     async def delete_token(self, token_id: int):
         """Delete token and related data"""
         async with self._connect(write=True) as db:

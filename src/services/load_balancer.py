@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from datetime import datetime, timezone
+import inspect
 import os
 import random
 import time
@@ -24,6 +26,7 @@ from ..core.config import config
 from ..core.logger import debug_logger
 from ..core.models import Token
 from ..core.quota_models import (
+    estimate_model_credit_cost,
     get_official_daily_cap,
     get_quota_unit_weight,
     normalize_quota_model_family,
@@ -72,6 +75,11 @@ HEALTH_RECOVERY_STEP = 0.08
 # Soft-cap utilization ratio for deprioritizing accounts nearing daily cap (0.90 = 90%)
 DEFAULT_SOFT_CAP_RATIO = 0.90
 
+# Proactive credit-aware routing defaults (only apply to models with credit cost > 0)
+DEFAULT_CREDIT_RESERVE_FLOOR = 0
+DEFAULT_LOW_CREDIT_THRESHOLD = 1000
+POST_RESET_CREDIT_REFRESH_THROTTLE_SECONDS = 60.0
+
 
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.environ.get(name)
@@ -86,6 +94,16 @@ def _env_float(name: str, default: float) -> float:
         return default
     try:
         return float(raw.strip())
+    except Exception:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw.strip())
     except Exception:
         return default
 
@@ -141,6 +159,8 @@ class LoadBalancer:
         self._window_usage_counts: Dict[tuple[int, str], int] = {}
         # (token_id, "scope:family") -> deque[(unix_ts, weight)] for true 24h rolling decay
         self._window_usage_events: Dict[tuple[int, str], Deque[tuple[float, int]]] = {}
+        # Throttle on-demand post-reset credit refreshes per token_id
+        self._post_reset_refresh_mono: Dict[int, float] = {}
 
     @staticmethod
     def _scope(for_image_generation: bool, for_video_generation: bool) -> Optional[str]:
@@ -626,8 +646,65 @@ class LoadBalancer:
             and credits > exhausted_credits
         ):
             self._expire_key(key)
+            db = self._get_db()
+            if db is not None and hasattr(db, "delete_token_quota_cooldown"):
+                self._schedule_db_task(
+                    db.delete_token_quota_cooldown(key[0], scope_key=key[1])
+                )
+            debug_logger.log_info(
+                f"[LOAD_BALANCER] Token {key[0]} {key[1]} 余额回升 "
+                f"({exhausted_credits} -> {credits})，已自动解除配额冷却"
+            )
             return False
         return True
+
+    def notify_credits_recovered(
+        self,
+        token_id: int,
+        old_credits: Optional[int],
+        new_credits: Optional[int],
+    ) -> int:
+        """Clear scope-level / credit-bound quota cooldowns when a token's credits increase."""
+        if new_credits is None:
+            return 0
+        try:
+            new_val = int(new_credits)
+        except Exception:
+            return 0
+        if old_credits is not None:
+            try:
+                if new_val <= int(old_credits):
+                    return 0
+            except Exception:
+                pass
+
+        tid = int(token_id)
+        cleared = 0
+        db = self._get_db()
+        for key in list(self._quota_cooldown):
+            if key[0] != tid:
+                continue
+            recorded = self._quota_credits.get(key)
+            is_credit_bound = recorded is not None and new_val > recorded
+            is_scope_level_quota = (
+                key in self._quota_exhausted and ":" not in key[1]
+            )
+            if not (is_credit_bound or is_scope_level_quota):
+                continue
+            self._expire_key(key)
+            self._quota_hit_streak.pop(key, None)
+            if db is not None and hasattr(db, "delete_token_quota_cooldown"):
+                self._schedule_db_task(
+                    db.delete_token_quota_cooldown(tid, scope_key=key[1])
+                )
+            cleared += 1
+
+        if cleared:
+            debug_logger.log_info(
+                f"[LOAD_BALANCER] Token {tid} 余额恢复 ({old_credits} -> {new_val})，"
+                f"已自动解除 {cleared} 条配额/积分冷却"
+            )
+        return cleared
 
     def get_adaptive_quota_cooldown_seconds(
         self,
@@ -1010,6 +1087,147 @@ class LoadBalancer:
         except Exception as exc:
             return False, f"扩展路由检查失败: {exc}"
 
+    @staticmethod
+    def _parse_credits_reset_ts(token: Any) -> Optional[float]:
+        raw = getattr(token, "credits_reset_at", None)
+        if raw is None:
+            return None
+        if isinstance(raw, datetime):
+            dt = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            return val / 1000.0 if val > 10_000_000_000 else val
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            if not cleaned:
+                return None
+            try:
+                dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.timestamp()
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _resolve_model_credit_cost(
+        model: Optional[str],
+        *,
+        user_paygate_tier: Optional[str] = None,
+        for_image_generation: bool = False,
+        for_video_generation: bool = False,
+    ) -> int:
+        model_cfg = None
+        if model:
+            try:
+                from .generation_handler import MODEL_CONFIG
+
+                model_cfg = MODEL_CONFIG.get(model)
+            except Exception:
+                model_cfg = None
+        return estimate_model_credit_cost(
+            model,
+            user_paygate_tier=user_paygate_tier,
+            for_image_generation=for_image_generation,
+            for_video_generation=for_video_generation,
+            model_config=model_cfg,
+        )
+
+    def _evaluate_token_credits(
+        self,
+        token: Token,
+        *,
+        for_image_generation: bool = False,
+        for_video_generation: bool = False,
+        model: Optional[str] = None,
+        normalized_tier: Optional[str] = None,
+        reserve_floor: int = DEFAULT_CREDIT_RESERVE_FLOOR,
+        low_credit_threshold: int = DEFAULT_LOW_CREDIT_THRESHOLD,
+    ) -> tuple[bool, str, int, bool]:
+        """Evaluate proactive credit eligibility & low-credit deprioritization.
+
+        Returns (eligible, reason, required_credits, is_low_credit).
+        Zero-credit models (images, TTS, 1080p/360p upsamplers) are never blocked or penalized.
+        """
+        if not _env_bool("FLOW2API_CREDIT_ROUTING_ENABLED", True):
+            return True, "", 0, False
+
+        required_credits = self._resolve_model_credit_cost(
+            model,
+            user_paygate_tier=normalized_tier or getattr(token, "user_paygate_tier", None),
+            for_image_generation=for_image_generation,
+            for_video_generation=for_video_generation,
+        )
+        if required_credits <= 0:
+            return True, "", 0, False
+
+        raw_credits = getattr(token, "credits", None)
+        if raw_credits is None or isinstance(raw_credits, bool):
+            return True, "", required_credits, False
+        try:
+            credits = int(raw_credits)
+        except Exception:
+            return True, "", required_credits, False
+
+        needed = required_credits + max(0, int(reserve_floor))
+        if credits < needed:
+            return (
+                False,
+                f"剩余积分不足 ({credits} < {needed})",
+                required_credits,
+                True,
+            )
+
+        is_low_credit = low_credit_threshold > 0 and credits < low_credit_threshold
+        return True, "", required_credits, is_low_credit
+
+    async def _maybe_refresh_post_reset_credits(self, token: Token) -> Token:
+        """If a credit-depleted token is past its credits_reset_at, refresh credits on demand (throttled)."""
+        token_id = getattr(token, "id", None)
+        if token_id is None:
+            return token
+        reset_ts = self._parse_credits_reset_ts(token)
+        if reset_ts is None or reset_ts > time.time():
+            return token
+
+        now_mono = time.monotonic()
+        last_try = self._post_reset_refresh_mono.get(int(token_id), 0.0)
+        if now_mono - last_try < POST_RESET_CREDIT_REFRESH_THROTTLE_SECONDS:
+            return token
+
+        refresh_fn = getattr(self.token_manager, "refresh_credits", None)
+        if not inspect.iscoroutinefunction(refresh_fn):
+            return token
+
+        self._post_reset_refresh_mono[int(token_id)] = now_mono
+        old_credits = getattr(token, "credits", None)
+        try:
+            new_credits = await asyncio.wait_for(refresh_fn(int(token_id)), timeout=10.0)
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[LOAD_BALANCER] Token {token_id} 重置时间已过但按需刷新积分失败: {exc}"
+            )
+            return token
+
+        if new_credits is not None:
+            try:
+                token.credits = int(new_credits)
+            except Exception:
+                pass
+            if old_credits is not None and token.credits is not None and token.credits > int(old_credits):
+                self.notify_credits_recovered(int(token_id), int(old_credits), int(token.credits))
+        get_tok_fn = getattr(self.token_manager, "get_token", None)
+        if inspect.iscoroutinefunction(get_tok_fn):
+            try:
+                reloaded = await get_tok_fn(int(token_id))
+                if reloaded is not None:
+                    return reloaded
+            except Exception:
+                pass
+        return token
+
     async def _check_static_eligibility(
         self,
         token: Token,
@@ -1127,6 +1345,12 @@ class LoadBalancer:
         norm_family = self._normalize_model(model)
         soft_cap_ratio = max(0.0, min(1.0, _env_float("FLOW2API_SOFT_CAP_RATIO", DEFAULT_SOFT_CAP_RATIO)))
         soft_cap_hard_pause = _env_bool("FLOW2API_SOFT_CAP_HARD_PAUSE", False)
+        credit_reserve_floor = max(
+            0, _env_int("FLOW2API_CREDIT_RESERVE_FLOOR", DEFAULT_CREDIT_RESERVE_FLOOR)
+        )
+        low_credit_threshold = max(
+            0, _env_int("FLOW2API_LOW_CREDIT_THRESHOLD", DEFAULT_LOW_CREDIT_THRESHOLD)
+        )
 
         for token in active_tokens:
             if required_token_id is not None and token.id != required_token_id:
@@ -1143,6 +1367,33 @@ class LoadBalancer:
             )
             if not eligible:
                 filtered_reasons[token.id] = reason
+                continue
+            credit_ok, credit_reason, required_credits, low_credits = (
+                self._evaluate_token_credits(
+                    token,
+                    for_image_generation=for_image_generation,
+                    for_video_generation=for_video_generation,
+                    model=model,
+                    normalized_tier=normalized_tier,
+                    reserve_floor=credit_reserve_floor,
+                    low_credit_threshold=low_credit_threshold,
+                )
+            )
+            if not credit_ok:
+                token = await self._maybe_refresh_post_reset_credits(token)
+                credit_ok, credit_reason, required_credits, low_credits = (
+                    self._evaluate_token_credits(
+                        token,
+                        for_image_generation=for_image_generation,
+                        for_video_generation=for_video_generation,
+                        model=model,
+                        normalized_tier=normalized_tier,
+                        reserve_floor=credit_reserve_floor,
+                        low_credit_threshold=low_credit_threshold,
+                    )
+                )
+            if not credit_ok:
+                filtered_reasons[token.id] = credit_reason
                 continue
             if (
                 for_image_generation
@@ -1236,6 +1487,8 @@ class LoadBalancer:
                     "quota_exhausted_keys": quota_exhausted_keys,
                     "soft_throttled": soft_throttled,
                     "soft_capped": soft_capped,
+                    "low_credits": low_credits,
+                    "required_credits": required_credits,
                     "tier_overkill": tier_overkill,
                     "health_score": health_score,
                     "last_used_mono": last_used_mono,
@@ -1316,11 +1569,14 @@ class LoadBalancer:
                 min_cooldown_rank = min(
                     item["cooldown_rank"] for item in available_tokens
                 )
-                round_robin_candidates = [
+                rank_candidates = [
                     item
                     for item in available_tokens
                     if item["cooldown_rank"] == min_cooldown_rank
                 ] or available_tokens
+                round_robin_candidates = [
+                    item for item in rank_candidates if not item["low_credits"]
+                ] or rank_candidates
                 first_candidate = await self._select_round_robin(
                     round_robin_candidates, scenario
                 )
@@ -1345,9 +1601,23 @@ class LoadBalancer:
                     for item in available_tokens
                     if not item["needs_refresh"]
                     and not item["soft_capped"]
+                    and not item["low_credits"]
+                    and item["cooldown_rank"][0] == 0
+                    and (item["remaining"] is None or item["remaining"] > 0)
+                ] or [
+                    item
+                    for item in available_tokens
+                    if not item["needs_refresh"]
+                    and not item["soft_capped"]
                     and item["cooldown_rank"][0] == 0
                     and (item["remaining"] is None or item["remaining"] > 0)
                 ] or available_tokens
+                has_non_low_credit = any(
+                    not item["low_credits"]
+                    and not item["soft_capped"]
+                    and item["cooldown_rank"][0] == 0
+                    for item in available_tokens
+                )
                 min_inflight = min(item["inflight"] for item in healthy_pool)
 
                 def _default_sort_key(item: Dict[str, Any]):
@@ -1368,12 +1638,14 @@ class LoadBalancer:
                         and has_free_slot
                         and within_affinity_load_cap
                         and not item["soft_capped"]
+                        and (not item["low_credits"] or not has_non_low_credit)
                         and item["health_score"] >= 0.7
                         and item["cooldown_rank"][0] == 0
                     )
                     return (
                         1 if item["needs_refresh"] else 0,
                         1 if item["soft_capped"] else 0,
+                        1 if item["low_credits"] else 0,
                         item["tier_overkill"],
                         0 if has_free_slot else 1,
                         0 if is_affinity else 1,
@@ -1413,7 +1685,8 @@ class LoadBalancer:
                 f"[LOAD_BALANCER]   - Token {token.id} ({token.email}) "
                 f"inflight={item['inflight']}, remaining={remaining}, "
                 f"health={item['health_score']:.2f}, win24h={item['window_used']}, "
-                f"soft_cap={item['soft_capped']}, cooldown={item['cooldown_rank']}, credits={token.credits}"
+                f"soft_cap={item['soft_capped']}, low_credits={item['low_credits']}, "
+                f"cooldown={item['cooldown_rank']}, credits={token.credits}"
             )
 
         for item in available_tokens:
@@ -1591,6 +1864,36 @@ class LoadBalancer:
 
         scope = self._scope(for_image_generation, for_video_generation)
         if capability_tokens and scope is not None:
+            credit_reserve_floor = max(
+                0, _env_int("FLOW2API_CREDIT_RESERVE_FLOOR", DEFAULT_CREDIT_RESERVE_FLOOR)
+            )
+            credit_blocked_costs: list[int] = []
+            for token in capability_tokens:
+                normalized_tier = normalize_user_paygate_tier(
+                    getattr(token, "user_paygate_tier", None)
+                )
+                credit_ok, _, req_cost, _ = self._evaluate_token_credits(
+                    token,
+                    for_image_generation=for_image_generation,
+                    for_video_generation=for_video_generation,
+                    model=model,
+                    normalized_tier=normalized_tier,
+                    reserve_floor=credit_reserve_floor,
+                )
+                if not credit_ok:
+                    credit_blocked_costs.append(req_cost + credit_reserve_floor)
+            if len(credit_blocked_costs) == len(capability_tokens):
+                min_needed = min(credit_blocked_costs)
+                if model:
+                    return (
+                        f"当前所有可用账号在模型 {model} 上剩余积分不足"
+                        f"（需要 >= {min_needed} 积分），请等待积分重置或补充账号后重试。"
+                    )
+                return (
+                    f"当前所有可用账号剩余积分不足（需要 >= {min_needed} 积分），"
+                    "请等待积分重置或补充账号后重试。"
+                )
+
             all_exhausted = all(
                 bool(
                     self._get_active_quota_exhausted_keys(
@@ -1622,6 +1925,7 @@ class LoadBalancer:
         self._warm_tokens.discard(tid)
         self._warmup_locks.pop(tid, None)
         self._token_success_counts.pop(tid, None)
+        self._post_reset_refresh_mono.pop(tid, None)
         for key, val in list(self._round_robin_state.items()):
             if val == tid:
                 self._round_robin_state[key] = None
@@ -1699,17 +2003,53 @@ class LoadBalancer:
             )
 
         now = time.monotonic()
+        now_wall = time.time()
         min_remaining: Optional[float] = None
         all_quota = True
         soft_cap_blocked = 0
+        credit_blocked = 0
+        min_credit_needed: Optional[int] = None
+        credit_reserve_floor = max(
+            0, _env_int("FLOW2API_CREDIT_RESERVE_FLOOR", DEFAULT_CREDIT_RESERVE_FLOOR)
+        )
         for token, normalized_tier in capability_tokens:
+            credit_ok, _, req_cost, _ = self._evaluate_token_credits(
+                token,
+                for_image_generation=for_image_generation,
+                for_video_generation=for_video_generation,
+                model=model,
+                normalized_tier=normalized_tier,
+                reserve_floor=credit_reserve_floor,
+            )
+            if not credit_ok:
+                reset_ts = self._parse_credits_reset_ts(token)
+                if reset_ts is not None and reset_ts <= now_wall:
+                    # Reset timestamp already passed: allow entry so select_token can refresh live credits.
+                    return None, 0
+                credit_blocked += 1
+                needed = req_cost + credit_reserve_floor
+                min_credit_needed = (
+                    needed
+                    if min_credit_needed is None
+                    else min(min_credit_needed, needed)
+                )
+                if reset_ts is not None and reset_ts > now_wall:
+                    cur_min = max(1.0, reset_ts - now_wall)
+                    min_remaining = (
+                        cur_min
+                        if min_remaining is None
+                        else min(min_remaining, cur_min)
+                    )
+                all_quota = False
+                continue
+
             credits = getattr(token, "credits", None)
             quota_keys = self._get_active_quota_exhausted_keys(
                 token.id, scope, credits, model=model
             )
             if quota_keys:
                 probe_inflight = any(
-                    self._quota_probe_inflight.get(k, 0.0) > now for k in quota_keys
+                    self._get_probe_lease(k, now=now) is not None for k in quota_keys
                 )
                 last_probe = max(
                     (self._quota_last_probe.get(k, 0.0) for k in quota_keys),
@@ -1763,6 +2103,19 @@ class LoadBalancer:
             # At least one healthy (or merely soft-throttled) token exists -> enter queue normally.
             return None, 0
 
+        if credit_blocked == len(capability_tokens):
+            needed_label = min_credit_needed or 0
+            msg = (
+                f"当前所有可用账号在模型 {model} 上剩余积分不足"
+                f"（需要 >= {needed_label} 积分），请等待积分重置或补充账号后重试。"
+                if model
+                else (
+                    f"当前所有可用账号剩余积分不足（需要 >= {needed_label} 积分），"
+                    "请等待积分重置或补充账号后重试。"
+                )
+            )
+            return msg, QUOTA_EXHAUSTED_RETRY_AFTER_SECONDS
+
         if soft_cap_blocked == len(capability_tokens):
             msg = (
                 f"当前所有可用账号在模型 {model} 上均已达到软上限暂停，请稍后重试。"
@@ -1806,11 +2159,15 @@ class LoadBalancer:
         except Exception:
             return 0
         now = time.monotonic()
+        now_wall = time.time()
         norm_family = self._normalize_model(model)
         soft_cap_ratio = max(
             0.0, min(1.0, _env_float("FLOW2API_SOFT_CAP_RATIO", DEFAULT_SOFT_CAP_RATIO))
         )
         soft_cap_hard_pause = _env_bool("FLOW2API_SOFT_CAP_HARD_PAUSE", False)
+        credit_reserve_floor = max(
+            0, _env_int("FLOW2API_CREDIT_RESERVE_FLOOR", DEFAULT_CREDIT_RESERVE_FLOOR)
+        )
         required_tier = get_required_paygate_tier_for_model(model)
         eligible = 0
         for token in active_tokens or []:
@@ -1823,6 +2180,18 @@ class LoadBalancer:
             )
             if not is_static_ok:
                 continue
+            credit_ok, _, _, _ = self._evaluate_token_credits(
+                token,
+                for_image_generation=for_image_generation,
+                for_video_generation=for_video_generation,
+                model=model,
+                normalized_tier=normalized_tier,
+                reserve_floor=credit_reserve_floor,
+            )
+            if not credit_ok:
+                reset_ts = self._parse_credits_reset_ts(token)
+                if reset_ts is None or reset_ts > now_wall:
+                    continue
             credits = getattr(token, "credits", None)
             if self._get_active_quota_exhausted_keys(
                 token.id, scope, credits, model=model
@@ -1900,6 +2269,10 @@ class LoadBalancer:
         except Exception:
             return None, None
         now = time.monotonic()
+        now_wall = time.time()
+        credit_reserve_floor = max(
+            0, _env_int("FLOW2API_CREDIT_RESERVE_FLOOR", DEFAULT_CREDIT_RESERVE_FLOOR)
+        )
         min_remaining: Optional[float] = None
         for token in active_tokens or []:
             normalized_tier = normalize_user_paygate_tier(
@@ -1912,25 +2285,42 @@ class LoadBalancer:
             if for_video_generation and not getattr(token, "video_enabled", False):
                 continue
             credits = getattr(token, "credits", None)
+            credit_ok, _, _, _ = self._evaluate_token_credits(
+                token,
+                for_image_generation=for_image_generation,
+                for_video_generation=for_video_generation,
+                model=model,
+                normalized_tier=normalized_tier,
+                reserve_floor=credit_reserve_floor,
+            )
             active_keys = [
                 k
                 for k in self._matching_cooldown_keys(token.id, scope, model=model)
                 if self._is_key_in_cooldown(k, credits)
             ]
-            if not active_keys:
+            if credit_ok and not active_keys:
                 return None, None
-            tok_rem = max(
-                1.0,
-                max(self._quota_cooldown.get(k, now) - now for k in active_keys),
-            )
+            waits: list[float] = []
+            if active_keys:
+                waits.append(
+                    max(
+                        1.0,
+                        max(self._quota_cooldown.get(k, now) - now for k in active_keys),
+                    )
+                )
+            if not credit_ok:
+                reset_ts = self._parse_credits_reset_ts(token)
+                if reset_ts is not None and reset_ts > now_wall:
+                    waits.append(max(1.0, reset_ts - now_wall))
+            if not waits:
+                continue
+            tok_rem = max(waits)
             min_remaining = (
                 tok_rem if min_remaining is None else min(min_remaining, tok_rem)
             )
         if min_remaining is None:
             return None, None
         rem_sec = max(1, int(round(min_remaining)))
-        from datetime import datetime, timezone
-
         eta_iso = datetime.fromtimestamp(
             time.time() + rem_sec, tz=timezone.utc
         ).strftime("%Y-%m-%dT%H:%M:%SZ")

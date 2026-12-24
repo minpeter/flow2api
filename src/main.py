@@ -499,6 +499,7 @@ flow_client = FlowClient(proxy_manager, db)
 token_manager = TokenManager(db, flow_client, alert_notifier=alert_notifier)
 concurrency_manager = ConcurrencyManager()
 load_balancer = LoadBalancer(token_manager, concurrency_manager)
+token_manager.register_credits_recovered_callback(load_balancer.notify_credits_recovered)
 generation_queue = GenerationQueueManager()
 generation_handler = GenerationHandler(
     flow_client,
