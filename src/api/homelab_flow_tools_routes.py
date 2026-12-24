@@ -30,7 +30,12 @@ from ..core.memory_trim import (
     maybe_trim_process_memory,
 )
 from ..core.models import RequestLog
-from ..core.quota_models import estimate_model_credit_cost
+from ..core.monitoring import record_generation_result, record_upload_cache
+from ..core.quota_models import (
+    estimate_model_credit_cost,
+    normalize_quota_model_family,
+    parse_upstream_reset_seconds,
+)
 from ..services.egress_failover import is_proxy_transport_error
 from ..services.generation_handler import (
     GenerationHandler,
@@ -278,6 +283,11 @@ async def _finalize_direct_flow_call(
         return
     token_id = getattr(token, "id", None)
     scope = "video" if is_video else "image"
+    telemetry_scope = (
+        "audio"
+        if (model and normalize_quota_model_family(model) == "gemini-tts")
+        else scope
+    )
     if hasattr(handler.token_manager, "persist_rotated_cookies"):
         try:
             await handler.token_manager.persist_rotated_cookies(token)
@@ -303,19 +313,52 @@ async def _finalize_direct_flow_call(
                     _routes.debug_logger.log_warning(
                         f"[DIRECT_FLOW] record_success failed for token {token_id}: {success_exc}"
                     )
+            was_quota_recovered = False
             if handler.load_balancer is not None and hasattr(
                 handler.load_balancer, "record_generation_success"
             ):
                 try:
-                    handler.load_balancer.record_generation_success(
-                        token_id,
-                        scope=scope,
-                        model=model,
+                    was_quota_recovered = bool(
+                        handler.load_balancer.record_generation_success(
+                            token_id,
+                            scope=scope,
+                            model=model,
+                        )
                     )
                 except Exception as lb_exc:
                     _routes.debug_logger.log_warning(
                         f"[DIRECT_FLOW] record_generation_success failed for token {token_id}: {lb_exc}"
                     )
+            if model:
+                telemetry_fn = getattr(handler, "_record_quota_telemetry_success", None)
+                if callable(telemetry_fn):
+                    try:
+                        res = telemetry_fn(
+                            token,
+                            telemetry_scope,
+                            model,
+                            recovered=was_quota_recovered,
+                        )
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception as tel_exc:
+                        _routes.debug_logger.log_warning(
+                            f"[DIRECT_FLOW] quota telemetry success failed for token {token_id}: {tel_exc}"
+                        )
+                else:
+                    db = getattr(handler, "db", None) or getattr(
+                        handler.token_manager, "db", None
+                    )
+                    usage_event_fn = getattr(db, "record_quota_usage_event", None)
+                    if callable(usage_event_fn):
+                        try:
+                            res = usage_event_fn(token_id, telemetry_scope, model)
+                            if inspect.isawaitable(res):
+                                await res
+                        except Exception as tel_exc:
+                            _routes.debug_logger.log_warning(
+                                f"[DIRECT_FLOW] record_quota_usage_event failed for token {token_id}: {tel_exc}"
+                            )
         return
 
     if is_fatal_session_auth_error(exc) and hasattr(
@@ -328,14 +371,20 @@ async def _finalize_direct_flow_call(
                 f"[DIRECT_FLOW] _maybe_quarantine_expired_token failed for token {token_id}: {quarantine_exc}"
             )
     if token_id is not None and handler.load_balancer is not None:
+        event_type: Optional[str] = None
+        event_credits: Optional[int] = getattr(token, "credits", None)
         try:
             if GenerationHandler._is_quota_exhausted_error(exc):
                 err_lower = str(exc or "").lower()
                 is_credit_err = GenerationHandler._is_credit_exhausted_error(exc)
+                is_per_model_daily = (
+                    not is_credit_err
+                    and "per_model_daily_quota_reached" in err_lower
+                )
                 is_daily_model_quota = (
                     not is_credit_err
                     and (
-                        "per_model_daily_quota_reached" in err_lower
+                        is_per_model_daily
                         or "daily_quota_reached" in err_lower
                     )
                 )
@@ -345,18 +394,68 @@ async def _finalize_direct_flow_call(
                         refreshed_credits = await handler._refresh_token_credits(token)
                     except Exception:
                         refreshed_credits = getattr(token, "credits", None)
+                cooldown_kwargs: Dict[str, Any] = {
+                    "credits": refreshed_credits,
+                    "model": model if is_daily_model_quota else None,
+                }
+                parsed_reset = parse_upstream_reset_seconds(exc)
+                if parsed_reset is not None:
+                    cooldown_kwargs["seconds"] = parsed_reset
                 handler.load_balancer.mark_quota_cooldown(
                     token_id,
                     scope,
-                    credits=refreshed_credits,
-                    model=model if is_daily_model_quota else None,
+                    **cooldown_kwargs,
                 )
+                event_type = (
+                    "insufficient_credits"
+                    if is_credit_err
+                    else (
+                        "per_model_daily_quota"
+                        if is_per_model_daily
+                        else ("daily_quota" if is_daily_model_quota else "user_quota")
+                    )
+                )
+                if refreshed_credits is not None:
+                    event_credits = refreshed_credits
+            elif GenerationHandler._is_soft_throttle_error(exc):
+                throttle_s = parse_upstream_reset_seconds(exc) or 35.0
+                if hasattr(handler.load_balancer, "mark_soft_throttle"):
+                    handler.load_balancer.mark_soft_throttle(
+                        token_id,
+                        scope,
+                        seconds=throttle_s,
+                        model=model,
+                    )
+                else:
+                    handler.load_balancer.mark_risk_cooldown(
+                        token_id, scope, seconds=throttle_s
+                    )
+                event_type = "soft_throttle"
             elif GenerationHandler._is_unusual_activity_error(exc):
                 handler.load_balancer.mark_risk_cooldown(token_id, scope)
+                event_type = "risk_cooldown"
         except Exception as cd_exc:
             _routes.debug_logger.log_warning(
                 f"[DIRECT_FLOW] cooldown update failed for token {token_id}: {cd_exc}"
             )
+        if event_type is not None:
+            ev_fn = getattr(handler, "_record_quota_telemetry_event", None)
+            if callable(ev_fn):
+                try:
+                    res = ev_fn(
+                        token,
+                        telemetry_scope,
+                        model or scope,
+                        event_type,
+                        credits=event_credits,
+                        detail=str(exc)[:240],
+                    )
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception as ev_exc:
+                    _routes.debug_logger.log_warning(
+                        f"[DIRECT_FLOW] quota telemetry event failed for token {token_id}: {ev_exc}"
+                    )
 
 
 
@@ -1305,11 +1404,13 @@ async def _execute_flow_image_tool_with_retry(
                 handler,
                 token_id=None,
                 operation=operation,
+                model_name=model_for_tier,
                 request_summary=request_summary or {},
                 response_summary={"error": http_err.detail, "attempts": attempts_made},
                 status_code=http_err.status_code,
                 duration=time.monotonic() - started_at,
             )
+            record_generation_result("image", "no_token", time.monotonic() - started_at)
             raise http_err
 
         token_id_val = getattr(token, "id", None)
@@ -1373,15 +1474,18 @@ async def _execute_flow_image_tool_with_retry(
                 else {"keys": sorted(result.keys())[:10]}
             )
             resp_summary["attempts"] = attempts_made
+            elapsed_s = time.monotonic() - started_at
             await _record_flow_tool_request_log(
                 handler,
                 token_id=validated_token.id,
                 operation=operation,
+                model_name=model_for_tier,
                 request_summary=request_summary or {},
                 response_summary=resp_summary,
                 status_code=200,
-                duration=time.monotonic() - started_at,
+                duration=elapsed_s,
             )
+            record_generation_result("image", "success", elapsed_s)
             return result
         except Exception as exc:
             call_exc = exc
@@ -1408,18 +1512,21 @@ async def _execute_flow_image_tool_with_retry(
     http_err = _translate_flow_image_tool_error(
         last_exc or RuntimeError(f"{operation} failed")
     )
+    elapsed_s = time.monotonic() - started_at
     await _record_flow_tool_request_log(
         handler,
         token_id=last_token_id,
         operation=operation,
+        model_name=model_for_tier,
         request_summary=request_summary or {},
         response_summary={
             "error": str(http_err.detail)[:500],
             "attempts": attempts_made,
         },
         status_code=http_err.status_code,
-        duration=time.monotonic() - started_at,
+        duration=elapsed_s,
     )
+    record_generation_result("image", "failed", elapsed_s)
     raise http_err
 
 
@@ -1850,6 +1957,7 @@ async def flow_upsample_image(
 ):
     """Upsample a Flow image to 2K (SPrCad), 4K (SPrCad), or 8K (LcEY2c)."""
     async with _routes._track_direct_generation_request("image_upsample"):
+        started_at = time.monotonic()
         res_lower = str(request.resolution or "2k").strip().lower()
         if "8k" in res_lower or res_lower == "e":
             target_res = "UPSAMPLE_IMAGE_RESOLUTION_E"
@@ -1891,6 +1999,11 @@ async def flow_upsample_image(
                 is_video=False,
                 model=tier_model,
                 exc=call_exc,
+            )
+            record_generation_result(
+                "image",
+                "success" if call_exc is None else "failed",
+                time.monotonic() - started_at,
             )
         return {
             "mediaId": resolved_media_id,
@@ -2076,6 +2189,7 @@ async def flow_upsample_video(
                     )
                 else:
                     egress_mgr.record_generation_success(token.id)
+            elapsed_s = time.monotonic() - started_at
             await _record_flow_tool_request_log(
                 handler,
                 token_id=getattr(token, "id", None),
@@ -2090,9 +2204,11 @@ async def flow_upsample_video(
                     "frontendRpc": "p0UkFb",
                 },
                 status_code=200,
-                duration=time.monotonic() - started_at,
+                duration=elapsed_s,
             )
+            record_generation_result("video", "success", elapsed_s)
         except HTTPException as http_err:
+            elapsed_s = time.monotonic() - started_at
             await _record_flow_tool_request_log(
                 handler,
                 token_id=getattr(token, "id", None),
@@ -2101,8 +2217,9 @@ async def flow_upsample_video(
                 request_summary=req_summary,
                 response_summary={"error": str(http_err.detail)[:500]},
                 status_code=http_err.status_code,
-                duration=time.monotonic() - started_at,
+                duration=elapsed_s,
             )
+            record_generation_result("video", "failed", elapsed_s)
             raise
         except Exception as exc:
             await _finalize_direct_flow_call(
@@ -2125,6 +2242,7 @@ async def flow_upsample_video(
                     except Exception:
                         pass
             http_err = _translate_flow_image_tool_error(exc)
+            elapsed_s = time.monotonic() - started_at
             await _record_flow_tool_request_log(
                 handler,
                 token_id=getattr(token, "id", None),
@@ -2133,8 +2251,9 @@ async def flow_upsample_video(
                 request_summary=req_summary,
                 response_summary={"error": str(http_err.detail)[:500]},
                 status_code=http_err.status_code,
-                duration=time.monotonic() - started_at,
+                duration=elapsed_s,
             )
+            record_generation_result("video", "failed", elapsed_s)
             raise http_err
         finally:
             if (
@@ -2327,6 +2446,7 @@ async def flow_edit_video(
                         **select_ctx_kwargs
                     )
                 except HTTPException as select_err:
+                    elapsed_s = time.monotonic() - started_at
                     if last_error is not None:
                         http_err = _translate_flow_image_tool_error(last_error)
                         if last_handler is not None:
@@ -2341,8 +2461,9 @@ async def flow_edit_video(
                                     "attempts": attempts_made,
                                 },
                                 status_code=http_err.status_code,
-                                duration=time.monotonic() - started_at,
+                                duration=elapsed_s,
                             )
+                        record_generation_result("video", "failed", elapsed_s)
                         raise http_err
                     if last_handler is not None:
                         await _record_flow_tool_request_log(
@@ -2356,8 +2477,13 @@ async def flow_edit_video(
                                 "attempts": attempts_made,
                             },
                             status_code=select_err.status_code,
-                            duration=time.monotonic() - started_at,
+                            duration=elapsed_s,
                         )
+                    record_generation_result(
+                        "video",
+                        "no_token" if select_err.status_code == 503 else "failed",
+                        elapsed_s,
+                    )
                     raise
 
                 last_handler = handler
@@ -2410,8 +2536,9 @@ async def flow_edit_video(
                             if aspect_ratio == "VIDEO_ASPECT_RATIO_PORTRAIT"
                             else "IMAGE_ASPECT_RATIO_LANDSCAPE"
                         )
+                        upload_started_at = time.monotonic()
                         if hasattr(handler, "_upload_images_parallel"):
-                            uploaded_ref_ids, _, _ = await handler._upload_images_parallel(
+                            uploaded_ref_ids, up_hits, up_misses = await handler._upload_images_parallel(
                                 token=token,
                                 project_id=project_id,
                                 images=image_upload_payloads,
@@ -2419,6 +2546,13 @@ async def flow_edit_video(
                                 stats=upload_stats,
                             )
                             reference_media_ids.extend(uploaded_ref_ids)
+                            record_upload_cache(
+                                hits=up_hits,
+                                misses=up_misses,
+                                duration_seconds=(time.monotonic() - upload_started_at)
+                                if up_misses > 0
+                                else None,
+                            )
                         else:
                             for image_bytes in image_upload_payloads:
                                 uploaded_ref_id = await handler.flow_client.upload_image(
@@ -2490,6 +2624,7 @@ async def flow_edit_video(
                             )
                         else:
                             egress_mgr.record_generation_success(token.id)
+                    elapsed_s = time.monotonic() - started_at
                     await _record_flow_tool_request_log(
                         handler,
                         token_id=getattr(token, "id", None),
@@ -2509,10 +2644,12 @@ async def flow_edit_video(
                             "frontendRpc": "jIps6",
                         },
                         status_code=200,
-                        duration=time.monotonic() - started_at,
+                        duration=elapsed_s,
                     )
+                    record_generation_result("video", "success", elapsed_s)
                     break
                 except HTTPException as http_err:
+                    elapsed_s = time.monotonic() - started_at
                     await _record_flow_tool_request_log(
                         handler,
                         token_id=getattr(token, "id", None),
@@ -2524,8 +2661,9 @@ async def flow_edit_video(
                             "attempts": attempts_made,
                         },
                         status_code=http_err.status_code,
-                        duration=time.monotonic() - started_at,
+                        duration=elapsed_s,
                     )
+                    record_generation_result("video", "failed", elapsed_s)
                     raise
                 except Exception as exc:
                     last_error = exc
@@ -2556,6 +2694,7 @@ async def flow_edit_video(
                             continue
                         is_failover = (
                             GenerationHandler._is_quota_exhausted_error(exc)
+                            or GenerationHandler._is_soft_throttle_error(exc)
                             or GenerationHandler._is_unusual_activity_error(exc)
                             or GenerationHandler._is_captcha_queue_timeout_error(exc)
                             or is_proxy_transport_error(exc)
@@ -2564,6 +2703,7 @@ async def flow_edit_video(
                             failed_token_ids.add(token.id)
                             continue
                     http_err = _translate_flow_image_tool_error(exc)
+                    elapsed_s = time.monotonic() - started_at
                     await _record_flow_tool_request_log(
                         handler,
                         token_id=getattr(token, "id", None),
@@ -2575,8 +2715,9 @@ async def flow_edit_video(
                             "attempts": attempts_made,
                         },
                         status_code=http_err.status_code,
-                        duration=time.monotonic() - started_at,
+                        duration=elapsed_s,
                     )
+                    record_generation_result("video", "failed", elapsed_s)
                     raise http_err
                 finally:
                     if (
@@ -2607,6 +2748,7 @@ async def flow_edit_video(
                     if last_error is not None
                     else HTTPException(status_code=503, detail="Failed to edit video")
                 )
+                elapsed_s = time.monotonic() - started_at
                 if last_handler is not None:
                     await _record_flow_tool_request_log(
                         last_handler,
@@ -2619,8 +2761,9 @@ async def flow_edit_video(
                             "attempts": attempts_made,
                         },
                         status_code=http_err.status_code,
-                        duration=time.monotonic() - started_at,
+                        duration=elapsed_s,
                     )
+                record_generation_result("video", "failed", elapsed_s)
                 raise http_err
 
             return {
@@ -3270,6 +3413,7 @@ async def create_audio_speech(
                     continue
                 is_failover = (
                     GenerationHandler._is_quota_exhausted_error(exc)
+                    or GenerationHandler._is_soft_throttle_error(exc)
                     or GenerationHandler._is_unusual_activity_error(exc)
                     or GenerationHandler._is_captcha_queue_timeout_error(exc)
                     or is_proxy_transport_error(exc)

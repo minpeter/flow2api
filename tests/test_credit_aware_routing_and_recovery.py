@@ -1103,6 +1103,275 @@ class VariablePricingAndDirectVideoToolsTests(unittest.IsolatedAsyncioTestCase):
         finally:
             api_routes.set_generation_handler(orig_handler)
 
+    async def test_direct_flow_tools_record_quota_telemetry_upload_cache_and_generation_metrics(self):
+        import base64
+        from src.api import homelab_flow_tools_routes as flow_tools
+        from src.api import routes as api_routes
+        from src.core.monitoring import (
+            GENERATION_REQUESTS_TOTAL,
+            get_runtime_perf_summary,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Database(
+                db_path=str(Path(tmpdir) / "flow_direct_telemetry_test.db"),
+                pool_connections=False,
+            )
+            await db.init_db()
+            tok_id = await db.add_token(
+                Token(
+                    st="st-tel-1",
+                    at="at-tel-1",
+                    email="tel1@example.com",
+                    is_active=True,
+                    credits=2000,
+                    user_paygate_tier="PAYGATE_TIER_TWO",
+                    google_cookies="SID=abc; __Secure-1PSID=xyz",
+                )
+            )
+            token = await db.get_token(tok_id)
+            tm = TokenManager(db, MagicMock())
+            tm.ensure_valid_token = AsyncMock(return_value=token)
+            tm.ensure_project_exists = AsyncMock(return_value="proj-tel-1")
+            tm.persist_rotated_cookies = AsyncMock()
+
+            lb = LoadBalancer(tm)
+            lb.select_token = AsyncMock(return_value=token)
+
+            flow_client = SimpleNamespace(
+                clear_request_fingerprint=MagicMock(),
+                get_updated_flow_cookies=MagicMock(side_effect=lambda c: c),
+                upload_video=AsyncMock(
+                    return_value={"mediaId": "vid-src-tel", "durationSeconds": 4.0}
+                ),
+                upload_image=AsyncMock(return_value="ref-media-tel"),
+                generate_video_edit=AsyncMock(
+                    return_value={
+                        "direct_media": True,
+                        "video_url": "https://flow-content.google/video/edited-tel?sig=ok",
+                        "media_id": "vid-edited-tel",
+                    }
+                ),
+                upsample_video=AsyncMock(
+                    return_value={
+                        "direct_media": True,
+                        "video_url": "https://flow-content.google/video/up4k-tel?sig=ok",
+                        "media_id": "vid-up4k-tel",
+                    }
+                ),
+            )
+            handler = GenerationHandler(
+                flow_client=flow_client,
+                token_manager=tm,
+                load_balancer=lb,
+                db=db,
+                concurrency_manager=SimpleNamespace(),
+                proxy_manager=None,
+            )
+            handler._refresh_token_credentials_snapshot = AsyncMock(return_value=True)
+
+            raw_video = b"1" * 16
+            raw_png = b"\x89PNG\r\n\x1a\n" + b"tel-img"
+            video_b64 = "data:video/mp4;base64," + base64.b64encode(raw_video).decode("ascii")
+            img_b64 = "data:image/png;base64," + base64.b64encode(raw_png).decode("ascii")
+
+            before_perf = get_runtime_perf_summary()
+            before_vid_ok = GENERATION_REQUESTS_TOTAL.labels(
+                generation_type="video", result="success"
+            )._value.get()
+            before_img_ok = GENERATION_REQUESTS_TOTAL.labels(
+                generation_type="image", result="success"
+            )._value.get()
+
+            orig_handler = api_routes.generation_handler
+            api_routes.set_generation_handler(handler)
+            try:
+                # 1st edit_video -> upload cache miss; 2nd edit_video -> upload cache hit
+                for prompt_text in ("first pass", "second pass"):
+                    await api_routes.flow_edit_video(
+                        api_routes.FlowVideoEditRequest(
+                            prompt=prompt_text,
+                            video=video_b64,
+                            images=[img_b64],
+                            aspectRatio="16:9",
+                            resolution="720p",
+                        ),
+                        api_key="k",
+                    )
+
+                # 4K upsample_video
+                await api_routes.flow_upsample_video(
+                    api_routes.FlowVideoUpsampleRequest(
+                        mediaId="vid-edited-tel",
+                        resolution="4k",
+                        aspectRatio="16:9",
+                    ),
+                    api_key="k",
+                )
+
+                # Image tool via _execute_flow_image_tool_with_retry
+                await flow_tools._execute_flow_image_tool_with_retry(
+                    operation="segment_image",
+                    model_for_tier="gemini-flow-segments",
+                    media_id="img-src-tel",
+                    request_summary={"mediaId": "img-src-tel"},
+                    execute_fn=AsyncMock(return_value={"segments": []}),
+                )
+
+                after_perf = get_runtime_perf_summary()
+                self.assertGreaterEqual(
+                    after_perf["upload_cache_misses"] - before_perf["upload_cache_misses"],
+                    1,
+                )
+                self.assertGreaterEqual(
+                    after_perf["upload_cache_hits"] - before_perf["upload_cache_hits"],
+                    1,
+                )
+                after_vid_ok = GENERATION_REQUESTS_TOTAL.labels(
+                    generation_type="video", result="success"
+                )._value.get()
+                after_img_ok = GENERATION_REQUESTS_TOTAL.labels(
+                    generation_type="image", result="success"
+                )._value.get()
+                self.assertEqual(after_vid_ok - before_vid_ok, 3.0)
+                self.assertEqual(after_img_ok - before_img_ok, 1.0)
+
+                summary = await db.get_quota_telemetry_summary()
+                by_family = {
+                    (row["token_id"], row["model_family"]): row
+                    for row in summary["per_account_models"]
+                }
+                self.assertEqual(by_family[(tok_id, "omni-1.2")]["last_1h_ok"], 2)
+                self.assertEqual(by_family[(tok_id, "veo-quality")]["last_1h_ok"], 1)
+                self.assertEqual(by_family[(tok_id, "flow-segments")]["last_1h_ok"], 1)
+
+                logs = await db.get_logs(limit=10)
+                seg_logs = [row for row in logs if row["operation"] == "segment_image"]
+                self.assertEqual(len(seg_logs), 1)
+                self.assertEqual(seg_logs[0]["model_name"], "gemini-flow-segments")
+                self.assertEqual(seg_logs[0]["quota_scope"], "image:flow-segments")
+            finally:
+                api_routes.set_generation_handler(orig_handler)
+
+    async def test_direct_flow_soft_throttle_failover_and_quota_event_telemetry(self):
+        import base64
+        from src.api import homelab_flow_tools_routes as flow_tools
+        from src.api import routes as api_routes
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Database(
+                db_path=str(Path(tmpdir) / "flow_direct_events_test.db"),
+                pool_connections=False,
+            )
+            await db.init_db()
+            t1_id = await db.add_token(
+                Token(
+                    st="st-ev-1",
+                    at="at-ev-1",
+                    email="ev1@example.com",
+                    is_active=True,
+                    credits=1000,
+                    user_paygate_tier="PAYGATE_TIER_TWO",
+                )
+            )
+            t2_id = await db.add_token(
+                Token(
+                    st="st-ev-2",
+                    at="at-ev-2",
+                    email="ev2@example.com",
+                    is_active=True,
+                    credits=1000,
+                    user_paygate_tier="PAYGATE_TIER_TWO",
+                )
+            )
+            tok1 = await db.get_token(t1_id)
+            tok2 = await db.get_token(t2_id)
+            tm = TokenManager(db, MagicMock())
+            tm.ensure_valid_token = AsyncMock(side_effect=lambda t: t)
+            tm.ensure_project_exists = AsyncMock(return_value="proj-ev")
+            tm.persist_rotated_cookies = AsyncMock()
+            lb = LoadBalancer(tm)
+
+            async def _gen_edit(*args, **kwargs):
+                if kwargs.get("token_id") == t1_id:
+                    raise RuntimeError(
+                        "Flow frontend RPC rejected: rpc=jIps6, error=PUBLIC_ERROR_USER_REQUESTS_THROTTLED"
+                    )
+                return {
+                    "direct_media": True,
+                    "video_url": "https://flow-content.google/video/ev-ok?sig=ok",
+                    "media_id": "vid-ev-ok",
+                }
+
+            flow_client = SimpleNamespace(
+                clear_request_fingerprint=MagicMock(),
+                get_updated_flow_cookies=MagicMock(side_effect=lambda c: c),
+                upload_video=AsyncMock(
+                    side_effect=[
+                        {"mediaId": "up-ev-1", "durationSeconds": 4.0},
+                        {"mediaId": "up-ev-2", "durationSeconds": 4.0},
+                    ]
+                ),
+                generate_video_edit=AsyncMock(side_effect=_gen_edit),
+            )
+            handler = GenerationHandler(
+                flow_client=flow_client,
+                token_manager=tm,
+                load_balancer=lb,
+                db=db,
+                concurrency_manager=SimpleNamespace(),
+                proxy_manager=None,
+            )
+            handler._refresh_token_credentials_snapshot = AsyncMock(return_value=True)
+
+            # Force select_token to return tok1 first, then tok2 when tok1 is excluded
+            async def _select_tok(**kwargs):
+                excluded = set(kwargs.get("exclude_token_ids") or ())
+                return tok2 if t1_id in excluded else tok1
+
+            lb.select_token = AsyncMock(side_effect=_select_tok)
+            video_b64 = "data:video/mp4;base64," + base64.b64encode(b"fake-mp4").decode("ascii")
+
+            orig_handler = api_routes.generation_handler
+            api_routes.set_generation_handler(handler)
+            try:
+                res = await api_routes.flow_edit_video(
+                    api_routes.FlowVideoEditRequest(
+                        prompt="neon skyline",
+                        video=video_b64,
+                        aspectRatio="16:9",
+                        resolution="720p",
+                    ),
+                    api_key="k",
+                )
+                self.assertEqual(res["mediaId"], "vid-ev-ok")
+                # tok1 should have a soft_throttle event and pacing gear downshift
+                self.assertGreater(lb._pacing_gear.get(t1_id, 0), 0)
+
+                # Also verify daily quota -> recovery event telemetry via _finalize_direct_flow_call
+                await flow_tools._finalize_direct_flow_call(
+                    handler,
+                    tok1,
+                    is_video=True,
+                    model="macaron_cookie_edit",
+                    exc=RuntimeError("PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED"),
+                )
+                await flow_tools._finalize_direct_flow_call(
+                    handler,
+                    tok1,
+                    is_video=True,
+                    model="macaron_cookie_edit",
+                    exc=None,
+                )
+
+                summary = await db.get_quota_telemetry_summary()
+                event_types = [ev["event_type"] for ev in summary["recent_events"]]
+                self.assertIn("soft_throttle", event_types)
+                self.assertIn("per_model_daily_quota", event_types)
+                self.assertIn("recovered", event_types)
+            finally:
+                api_routes.set_generation_handler(orig_handler)
+
 
 if __name__ == "__main__":
     unittest.main()

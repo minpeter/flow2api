@@ -3246,7 +3246,9 @@ class Database:
         model_str = str(model or "unknown").strip() or "unknown"
         family = normalize_quota_model_family(model_str) or model_str
         meta = classify_request_media_type(
-            "generate_video" if scope == "video" else "generate_image",
+            "generate_video"
+            if scope == "video"
+            else ("generate_audio" if scope == "audio" else "generate_image"),
             model_str,
         )
         eff_image_type = str(image_type or meta.get("image_type") or "").strip()
