@@ -1381,7 +1381,18 @@ async def _extract_prompt_and_images_from_gemini_contents(
             if mime_type.startswith("video/"):
                 continue  # collected by _extract_source_videos_from_gemini_contents
             if mime_type.startswith("image/"):
-                images.append(base64.b64decode(part.inlineData.data))
+                raw_data = str(part.inlineData.data or "").strip()
+                if raw_data.startswith("data:"):
+                    _, decoded_img = _decode_data_url(
+                        raw_data, max_bytes=MAX_IMAGE_UPLOAD_BYTES
+                    )
+                else:
+                    decoded_img = _decode_base64_payload(
+                        raw_data,
+                        max_bytes=MAX_IMAGE_UPLOAD_BYTES,
+                        label="inlineData image",
+                    )
+                images.append(decoded_img)
             else:
                 raise HTTPException(
                     status_code=400,
@@ -3575,8 +3586,9 @@ async def generate_content(
             content=_build_gemini_error_payload(exc.status_code, str(exc.detail)),
         )
     except Exception as exc:
-        debug_logger.log_error(
-            f"[GEMINI] generate_content unhandled error (model={model}): {type(exc).__name__}: {exc}"
+        debug_logger.log_ops(
+            f"[GEMINI] generate_content unhandled error (model={model}): {type(exc).__name__}: {exc}",
+            level="error",
         )
         return JSONResponse(
             status_code=500,
@@ -3635,8 +3647,9 @@ async def stream_generate_content(
             content=_build_gemini_error_payload(exc.status_code, str(exc.detail)),
         )
     except Exception as exc:
-        debug_logger.log_error(
-            f"[GEMINI] stream_generate_content unhandled error (model={model}): {type(exc).__name__}: {exc}"
+        debug_logger.log_ops(
+            f"[GEMINI] stream_generate_content unhandled error (model={model}): {type(exc).__name__}: {exc}",
+            level="error",
         )
         return JSONResponse(
             status_code=500,

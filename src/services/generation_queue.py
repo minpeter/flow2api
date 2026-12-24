@@ -16,6 +16,7 @@ DEFAULT_IMAGE_QUEUE_CONCURRENCY = 4
 DEFAULT_VIDEO_QUEUE_CONCURRENCY = 2
 DEFAULT_QUEUE_MAX_DEPTH = 64
 DEFAULT_QUEUE_WAIT_TIMEOUT_SECONDS = 300.0
+DEFAULT_VIDEO_QUEUE_WAIT_TIMEOUT_SECONDS = 1200.0
 
 IMAGE_QUEUE_CONCURRENCY_BOUNDS = (0, 64)
 VIDEO_QUEUE_CONCURRENCY_BOUNDS = (0, 32)
@@ -65,6 +66,30 @@ def _parse_env_float(name: str, default: float, lo: float, hi: float) -> float:
     if not math.isfinite(value):
         return max(lo, min(hi, float(default)))
     return max(lo, min(hi, value))
+
+
+def _resolve_lane_wait_timeout(
+    *,
+    lane_override: Optional[float],
+    shared_override: Optional[float],
+    lane_env: str,
+    shared_env: str,
+    default: float,
+) -> float:
+    lo, hi = QUEUE_WAIT_TIMEOUT_BOUNDS
+    if lane_override is not None:
+        val = float(lane_override)
+        return max(lo, min(hi, val if math.isfinite(val) else default))
+    if shared_override is not None:
+        val = float(shared_override)
+        return max(lo, min(hi, val if math.isfinite(val) else default))
+    lane_raw = os.environ.get(lane_env)
+    if lane_raw is not None and str(lane_raw).strip():
+        return _parse_env_float(lane_env, default, lo, hi)
+    shared_raw = os.environ.get(shared_env)
+    if shared_raw is not None and str(shared_raw).strip():
+        return _parse_env_float(shared_env, default, lo, hi)
+    return max(lo, min(hi, float(default)))
 
 
 @dataclass(frozen=True)
@@ -314,6 +339,8 @@ class GenerationQueueManager:
         video_concurrency: Optional[int] = None,
         max_depth: Optional[int] = None,
         wait_timeout_seconds: Optional[float] = None,
+        image_wait_timeout_seconds: Optional[float] = None,
+        video_wait_timeout_seconds: Optional[float] = None,
     ):
         img_conc = (
             _parse_env_int(
@@ -351,17 +378,19 @@ class GenerationQueueManager:
                 min(QUEUE_MAX_DEPTH_BOUNDS[1], int(max_depth)),
             )
         )
-        timeout = (
-            _parse_env_float(
-                "FLOW2API_QUEUE_WAIT_TIMEOUT_SECONDS",
-                DEFAULT_QUEUE_WAIT_TIMEOUT_SECONDS,
-                *QUEUE_WAIT_TIMEOUT_BOUNDS,
-            )
-            if wait_timeout_seconds is None
-            else max(
-                QUEUE_WAIT_TIMEOUT_BOUNDS[0],
-                min(QUEUE_WAIT_TIMEOUT_BOUNDS[1], float(wait_timeout_seconds)),
-            )
+        image_timeout = _resolve_lane_wait_timeout(
+            lane_override=image_wait_timeout_seconds,
+            shared_override=wait_timeout_seconds,
+            lane_env="FLOW2API_IMAGE_QUEUE_WAIT_TIMEOUT_SECONDS",
+            shared_env="FLOW2API_QUEUE_WAIT_TIMEOUT_SECONDS",
+            default=DEFAULT_QUEUE_WAIT_TIMEOUT_SECONDS,
+        )
+        video_timeout = _resolve_lane_wait_timeout(
+            lane_override=video_wait_timeout_seconds,
+            shared_override=wait_timeout_seconds,
+            lane_env="FLOW2API_VIDEO_QUEUE_WAIT_TIMEOUT_SECONDS",
+            shared_env="FLOW2API_QUEUE_WAIT_TIMEOUT_SECONDS",
+            default=DEFAULT_VIDEO_QUEUE_WAIT_TIMEOUT_SECONDS,
         )
 
         self._lanes: Dict[str, _LaneState] = {
@@ -369,13 +398,13 @@ class GenerationQueueManager:
                 name="image",
                 max_concurrency=img_conc,
                 max_depth=depth,
-                wait_timeout_seconds=timeout,
+                wait_timeout_seconds=image_timeout,
             ),
             "video": _LaneState(
                 name="video",
                 max_concurrency=vid_conc,
                 max_depth=depth,
-                wait_timeout_seconds=timeout,
+                wait_timeout_seconds=video_timeout,
             ),
         }
         self._draining: bool = False

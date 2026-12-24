@@ -295,6 +295,41 @@ class GenerationQueueManagerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(st["video"]["max_concurrency"], 0)
             self.assertEqual(st["image"]["max_depth"], 12)
             self.assertEqual(st["image"]["wait_timeout_seconds"], 3600.0)
+            self.assertEqual(st["video"]["wait_timeout_seconds"], 3600.0)
+
+    def test_per_lane_default_and_env_wait_timeouts(self):
+        with patch.dict(os.environ, {}, clear=False):
+            for key in (
+                "FLOW2API_QUEUE_WAIT_TIMEOUT_SECONDS",
+                "FLOW2API_IMAGE_QUEUE_WAIT_TIMEOUT_SECONDS",
+                "FLOW2API_VIDEO_QUEUE_WAIT_TIMEOUT_SECONDS",
+            ):
+                os.environ.pop(key, None)
+            mgr = GenerationQueueManager()
+            st = mgr.get_status()
+            self.assertEqual(st["image"]["wait_timeout_seconds"], 300.0)
+            self.assertEqual(st["video"]["wait_timeout_seconds"], 1200.0)
+
+        with patch.dict(
+            os.environ,
+            {
+                "FLOW2API_QUEUE_WAIT_TIMEOUT_SECONDS": "450",
+                "FLOW2API_VIDEO_QUEUE_WAIT_TIMEOUT_SECONDS": "1500",
+            },
+            clear=False,
+        ):
+            os.environ.pop("FLOW2API_IMAGE_QUEUE_WAIT_TIMEOUT_SECONDS", None)
+            mgr = GenerationQueueManager()
+            st = mgr.get_status()
+            self.assertEqual(st["image"]["wait_timeout_seconds"], 450.0)
+            self.assertEqual(st["video"]["wait_timeout_seconds"], 1500.0)
+
+        mgr_kw = GenerationQueueManager(
+            wait_timeout_seconds=60.0, video_wait_timeout_seconds=900.0
+        )
+        st_kw = mgr_kw.get_status()
+        self.assertEqual(st_kw["image"]["wait_timeout_seconds"], 60.0)
+        self.assertEqual(st_kw["video"]["wait_timeout_seconds"], 900.0)
 
     @staticmethod
     async def _hold_briefly(mgr: GenerationQueueManager, lane: str):
@@ -1044,6 +1079,80 @@ class AdminQueueStatusEndpointTests(unittest.IsolatedAsyncioTestCase):
             for _ in range(4):
                 self.assertIsNone(await mgr.record_risk_rejection(1, "TOO_MUCH_TRAFFIC"))
             self.assertEqual(len(updates), 1)
+
+
+class GeminiInlineDataAndUnhandledErrorOpsLogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_gemini_inline_data_invalid_base64_returns_400_and_data_url_decodes(self):
+        import base64
+        from fastapi import HTTPException
+        from src.api.routes import _extract_prompt_and_images_from_gemini_contents
+        from src.core.models import GeminiContent, GeminiInlineData, GeminiPart
+
+        bad_contents = [
+            GeminiContent(
+                role="user",
+                parts=[
+                    GeminiPart(text="animate"),
+                    GeminiPart(
+                        inlineData=GeminiInlineData(
+                            mimeType="image/png", data="not-valid-base64!!!"
+                        )
+                    ),
+                ],
+            )
+        ]
+        with self.assertRaises(HTTPException) as ctx:
+            await _extract_prompt_and_images_from_gemini_contents(bad_contents)
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        raw_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        b64_png = base64.b64encode(raw_png).decode("ascii")
+        data_url_contents = [
+            GeminiContent(
+                role="user",
+                parts=[
+                    GeminiPart(text="animate"),
+                    GeminiPart(
+                        inlineData=GeminiInlineData(
+                            mimeType="image/png",
+                            data=f"data:image/png;base64,{b64_png}",
+                        )
+                    ),
+                ],
+            )
+        ]
+        prompt, imgs = await _extract_prompt_and_images_from_gemini_contents(
+            data_url_contents
+        )
+        self.assertEqual(prompt, "animate")
+        self.assertEqual(imgs, [raw_png])
+
+    async def test_gemini_stream_unhandled_500_logs_via_log_ops(self):
+        from src.api import routes
+        from src.core.models import GeminiContent, GeminiGenerateContentRequest, GeminiPart
+
+        req = GeminiGenerateContentRequest(
+            contents=[GeminiContent(role="user", parts=[GeminiPart(text="hello")])]
+        )
+        raw_req = types.SimpleNamespace(
+            headers={}, url=types.SimpleNamespace(scheme="http")
+        )
+        with patch.object(
+            routes,
+            "_normalize_gemini_request",
+            new=AsyncMock(side_effect=RuntimeError("boom")),
+        ), patch.object(routes.debug_logger, "log_ops") as mock_log_ops:
+            resp = await routes.stream_generate_content(
+                model="omni-1.2-flash-fl",
+                request=req,
+                raw_request=raw_req,
+                alt="sse",
+                api_key="test-key",
+            )
+        self.assertEqual(resp.status_code, 500)
+        mock_log_ops.assert_called_once()
+        self.assertIn("omni-1.2-flash-fl", mock_log_ops.call_args.args[0])
+        self.assertEqual(mock_log_ops.call_args.kwargs.get("level"), "error")
 
 
 if __name__ == "__main__":
