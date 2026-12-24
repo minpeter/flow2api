@@ -2058,7 +2058,10 @@ class _FlowClientBase(FlowFrontendMixin):
                             image_count=count,
                         ),
                         cookie_header="",
-                        timeout=max(config.flow_image_request_timeout, 90),
+                        timeout=max(
+                            config.flow_image_request_timeout,
+                            150 if "THINKING" in str(model_name or "").upper() else 90,
+                        ),
                         project_id=project_id,
                         cookie_storage=frontend_cookie_storage,
                     )

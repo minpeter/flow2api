@@ -1067,6 +1067,19 @@ class CurrentFlowClientMixin:
         )
         return uploaded
 
+    def _resolve_image_request_timeout(
+        self,
+        *,
+        model_name: str,
+        thinking_level: Optional[Any] = None,
+    ) -> int:
+        configured = int(self._get_runtime_config().flow_image_request_timeout or 90)
+        is_thinking = (
+            thinking_level is not None
+            or "THINKING" in str(model_name or "").upper()
+        )
+        return max(configured, 150 if is_thinking else 90)
+
     async def generate_image(
         self,
         at: str,
@@ -1164,8 +1177,9 @@ class CurrentFlowClientMixin:
                     character_entity_id=character_entity_id,
                     character_slot=character_slot,
                 )
-                image_timeout = max(
-                    self._get_runtime_config().flow_image_request_timeout, 90
+                image_timeout = self._resolve_image_request_timeout(
+                    model_name=model_name,
+                    thinking_level=thinking_level,
                 )
                 used_async_rpc = False
                 try:

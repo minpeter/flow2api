@@ -202,7 +202,7 @@ class ImageModelRolloutTests(unittest.IsolatedAsyncioTestCase):
             return_value={"mediaIds": ["media"]}
         )
 
-    async def generate(self, model_name="BELUGA", image_inputs=None):
+    async def generate(self, model_name="BELUGA", image_inputs=None, thinking_level=None):
         with patch.object(
             type(config),
             "captcha_method",
@@ -217,6 +217,7 @@ class ImageModelRolloutTests(unittest.IsolatedAsyncioTestCase):
                 "IMAGE_ASPECT_RATIO_LANDSCAPE",
                 image_inputs=image_inputs,
                 token_id=7,
+                thinking_level=thinking_level,
             )
 
     async def test_not_found_does_not_submit_a_retired_model(self):
@@ -438,6 +439,36 @@ class ImageModelRolloutTests(unittest.IsolatedAsyncioTestCase):
             for call in self.client._current_rpc.call_args_list
         ]
         self.assertEqual(models, ["BELUGA", "BELUGA"])
+
+    async def test_thinking_image_model_uses_extended_rpc_timeout_floor(self):
+        self.client._get_recaptcha_token = AsyncMock(return_value=("CAPTCHA", None))
+        self.client._get_runtime_config = lambda: types.SimpleNamespace(
+            flow_max_retries=1,
+            flow_image_request_timeout=40,
+        )
+
+        # Standard non-thinking model keeps the 90s floor
+        await self.generate(model_name="BELUGA")
+        self.assertEqual(self.client._current_rpc.call_args.kwargs["timeout"], 90)
+
+        # Thinking model gets the 150s floor to avoid premature 90s curl(28) aborts
+        self.client._current_rpc.reset_mock()
+        await self.generate(model_name="BELUGA_THINKING_MED")
+        self.assertEqual(self.client._current_rpc.call_args.kwargs["timeout"], 150)
+
+        # Explicit thinking_level also gets the 150s floor
+        self.client._current_rpc.reset_mock()
+        await self.generate(model_name="BELUGA", thinking_level="high")
+        self.assertEqual(self.client._current_rpc.call_args.kwargs["timeout"], 150)
+
+        # Higher configured timeout is still respected
+        self.client._current_rpc.reset_mock()
+        self.client._get_runtime_config = lambda: types.SimpleNamespace(
+            flow_max_retries=1,
+            flow_image_request_timeout=200,
+        )
+        await self.generate(model_name="BELUGA_THINKING_MED")
+        self.assertEqual(self.client._current_rpc.call_args.kwargs["timeout"], 200)
 
 
 if __name__ == "__main__":
