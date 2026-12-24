@@ -5632,8 +5632,11 @@ class GenerationHandler:
         image_sha256s: Optional[Iterable[str]],
         exclude_token_ids: Optional[Iterable[int]] = None,
     ) -> Optional[int]:
-        """Inspect L1 _UPLOADED_IMAGE_CACHE (zero I/O) to find the warmest non-excluded token."""
-        if not image_sha256s or not _UPLOADED_IMAGE_CACHE:
+        """Inspect L1 _UPLOADED_IMAGE_CACHE and active _UPLOADED_IMAGE_INFLIGHT (zero I/O)
+        to find the warmest non-excluded token."""
+        if not image_sha256s or (
+            not _UPLOADED_IMAGE_CACHE and not _UPLOADED_IMAGE_INFLIGHT
+        ):
             return None
         ttl_seconds = _get_upload_cache_ttl_seconds()
         if ttl_seconds <= 0:
@@ -5657,6 +5660,17 @@ class GenerationHandler:
                 continue
             hits_by_token.setdefault(token_id, set()).add(img_sha)
 
+        for (token_id, _project_id, img_sha), inflight_fut in list(
+            _UPLOADED_IMAGE_INFLIGHT.items()
+        ):
+            if token_id in excluded:
+                continue
+            if img_sha not in target_hashes:
+                continue
+            if inflight_fut is None or inflight_fut.done():
+                continue
+            hits_by_token.setdefault(token_id, set()).add(img_sha)
+
         if not hits_by_token:
             return None
 
@@ -5667,9 +5681,14 @@ class GenerationHandler:
         token_id: Optional[int],
         image_sha256s: Optional[Iterable[str]],
     ) -> Optional[str]:
-        """Inspect L1 _UPLOADED_IMAGE_CACHE (zero I/O) for the warmest cached project_id
-        of the selected token so round-robin project rotation does not invalidate upload cache hits."""
-        if token_id is None or not image_sha256s or not _UPLOADED_IMAGE_CACHE:
+        """Inspect L1 _UPLOADED_IMAGE_CACHE and active _UPLOADED_IMAGE_INFLIGHT (zero I/O)
+        for the warmest cached/in-flight project_id of the selected token so round-robin
+        project rotation does not invalidate upload cache hits or singleflight dedup."""
+        if (
+            token_id is None
+            or not image_sha256s
+            or (not _UPLOADED_IMAGE_CACHE and not _UPLOADED_IMAGE_INFLIGHT)
+        ):
             return None
         ttl_seconds = _get_upload_cache_ttl_seconds()
         if ttl_seconds <= 0:
@@ -5699,6 +5718,25 @@ class GenerationHandler:
                 entry[0].add(img_sha)
                 if float(cached_at) > entry[1]:
                     hits_by_project[project_id] = (entry[0], float(cached_at))
+
+        for (inflight_token_id, project_id, img_sha), inflight_fut in list(
+            _UPLOADED_IMAGE_INFLIGHT.items()
+        ):
+            if inflight_token_id != int(token_id):
+                continue
+            if not project_id:
+                continue
+            if img_sha not in target_hashes:
+                continue
+            if inflight_fut is None or inflight_fut.done():
+                continue
+            entry = hits_by_project.get(project_id)
+            if entry is None:
+                hits_by_project[project_id] = ({img_sha}, now)
+            else:
+                entry[0].add(img_sha)
+                if now > entry[1]:
+                    hits_by_project[project_id] = (entry[0], now)
 
         if not hits_by_project:
             return None

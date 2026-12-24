@@ -237,14 +237,56 @@ class TestMemoryTrimHelper(unittest.TestCase):
                         min_interval_seconds=60.0, run_gc=False
                     )
                 )
-                # Forced bypasses throttle
+                # Forced bypasses throttle and cancels pending trailing timer
                 self.assertTrue(
                     memory_trim.maybe_trim_process_memory(
                         min_interval_seconds=60.0, run_gc=False, force=True
                     )
                 )
             self.assertEqual(calls, [0, 0])
+            self.assertIsNone(memory_trim._TRAILING_TIMER)
         finally:
+            with memory_trim._TRIM_LOCK:
+                memory_trim._cancel_trailing_timer_locked()
+            memory_trim._LAST_TRIM_MONO = orig_last
+
+    def test_maybe_trim_coalesces_single_trailing_trim_after_burst(self):
+        import time as _time
+
+        calls = []
+
+        def fake_trim(pad: int) -> int:
+            calls.append(pad)
+            return 1
+
+        orig_last = memory_trim._LAST_TRIM_MONO
+        try:
+            memory_trim._LAST_TRIM_MONO = 0.0
+            with patch.object(memory_trim, "_resolve_malloc_trim", return_value=fake_trim):
+                self.assertTrue(
+                    memory_trim.maybe_trim_process_memory(
+                        min_interval_seconds=0.12, run_gc=False
+                    )
+                )
+                # Multiple throttled calls during concurrent burst coalesce into ONE trailing trim
+                self.assertFalse(
+                    memory_trim.maybe_trim_process_memory(
+                        min_interval_seconds=0.12, run_gc=False
+                    )
+                )
+                self.assertFalse(
+                    memory_trim.maybe_trim_process_memory(
+                        min_interval_seconds=0.12, run_gc=False
+                    )
+                )
+                self.assertEqual(calls, [0])
+                deadline = _time.monotonic() + 1.5
+                while len(calls) < 2 and _time.monotonic() < deadline:
+                    _time.sleep(0.02)
+            self.assertEqual(calls, [0, 0])
+        finally:
+            with memory_trim._TRIM_LOCK:
+                memory_trim._cancel_trailing_timer_locked()
             memory_trim._LAST_TRIM_MONO = orig_last
 
 

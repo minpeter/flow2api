@@ -365,6 +365,8 @@ async def _select_flow_video_tool_context(
     source_media_id: Optional[str] = None,
     model: Optional[str] = None,
     exclude_token_ids: Optional[set[int]] = None,
+    image_sha256s: Optional[List[str]] = None,
+    track_pending: bool = False,
 ):
     handler = _routes._ensure_generation_handler()
     if hasattr(handler.flow_client, "clear_request_fingerprint"):
@@ -375,15 +377,34 @@ async def _select_flow_video_tool_context(
         else None
     )
     preferred_token_id = origin[0] if origin else None
+    preferred_tiebreak_token_id = None
+    if (
+        preferred_token_id is None
+        and image_sha256s
+        and hasattr(handler, "_find_upload_cache_affinity_token_id_async")
+    ):
+        try:
+            preferred_tiebreak_token_id = (
+                await handler._find_upload_cache_affinity_token_id_async(
+                    image_sha256s, exclude_token_ids=exclude_token_ids
+                )
+            )
+        except Exception:
+            preferred_tiebreak_token_id = None
+    should_track_pending = bool(
+        track_pending and hasattr(handler.load_balancer, "release_pending")
+    )
     select_kwargs: Dict[str, Any] = {
         "for_video_generation": True,
         "preferred_token_id": preferred_token_id,
         "reserve": False,
         "enforce_concurrency_filter": False,
-        "track_pending": False,
+        "track_pending": should_track_pending,
         "skip_quota_exhausted": True,
         "allow_quota_probe": not bool(exclude_token_ids),
     }
+    if preferred_tiebreak_token_id is not None:
+        select_kwargs["preferred_tiebreak_token_id"] = preferred_tiebreak_token_id
     if model:
         select_kwargs["model"] = model
     if exclude_token_ids:
@@ -401,18 +422,49 @@ async def _select_flow_video_tool_context(
             detail=reason or "No available video-enabled Flow token",
         )
 
-    token = await handler.token_manager.ensure_valid_token(token)
-    if not token:
-        raise HTTPException(status_code=503, detail="Failed to validate Flow token")
+    selected_token_id = getattr(token, "id", None)
+    try:
+        token = await handler.token_manager.ensure_valid_token(token)
+        if not token:
+            raise HTTPException(status_code=503, detail="Failed to validate Flow token")
 
-    if (
-        origin
-        and origin[1]
-        and (origin[0] is None or origin[0] == token.id)
-    ):
-        project_id = origin[1]
-    else:
-        project_id = await handler.token_manager.ensure_project_exists(token.id)
+        if (
+            origin
+            and origin[1]
+            and (origin[0] is None or origin[0] == token.id)
+        ):
+            project_id = origin[1]
+        else:
+            affinity_project_id = None
+            if (
+                image_sha256s
+                and hasattr(handler, "_find_upload_cache_affinity_project_id_async")
+            ):
+                try:
+                    affinity_project_id = (
+                        await handler._find_upload_cache_affinity_project_id_async(
+                            token.id, image_sha256s
+                        )
+                    )
+                except Exception:
+                    affinity_project_id = None
+            if affinity_project_id:
+                project_id = affinity_project_id
+            else:
+                project_id = await handler.token_manager.ensure_project_exists(token.id)
+    except BaseException:
+        if (
+            should_track_pending
+            and selected_token_id is not None
+            and hasattr(handler.load_balancer, "release_pending")
+        ):
+            try:
+                await handler.load_balancer.release_pending(
+                    selected_token_id, for_video_generation=True
+                )
+            except Exception:
+                pass
+        raise
 
     return handler, token, project_id
 
@@ -1110,16 +1162,24 @@ async def _record_flow_tool_request_log(
     response_summary: Dict[str, Any],
     status_code: int,
     duration: float,
+    model_name: Optional[str] = None,
 ) -> None:
     """Persist a sanitized request_logs row for REST Flow image-tool endpoints."""
     db = getattr(handler, "db", None)
     if db is None or not hasattr(db, "add_request_log"):
         return
+    resolved_model_name = str(
+        model_name
+        or request_summary.get("modelKey")
+        or request_summary.get("model")
+        or ""
+    ).strip()
     try:
         await db.add_request_log(
             RequestLog(
                 token_id=token_id,
                 operation=operation,
+                model_name=resolved_model_name,
                 request_body=json.dumps(request_summary, ensure_ascii=False)[:1000],
                 response_body=json.dumps(response_summary, ensure_ascii=False)[:1500],
                 status_code=int(status_code),
@@ -1967,6 +2027,7 @@ async def flow_upsample_video(
         handler, token, project_id = await _routes._select_flow_video_tool_context(
             source_media_id=source_media_id,
             model=model_key,
+            track_pending=True,
         )
         if hasattr(handler.flow_client, "clear_request_fingerprint"):
             handler.flow_client.clear_request_fingerprint()
@@ -2019,6 +2080,7 @@ async def flow_upsample_video(
                 handler,
                 token_id=getattr(token, "id", None),
                 operation="upsample_video",
+                model_name=model_key,
                 request_summary=req_summary,
                 response_summary={
                     "mediaId": completed["media_id"],
@@ -2035,6 +2097,7 @@ async def flow_upsample_video(
                 handler,
                 token_id=getattr(token, "id", None),
                 operation="upsample_video",
+                model_name=model_key,
                 request_summary=req_summary,
                 response_summary={"error": str(http_err.detail)[:500]},
                 status_code=http_err.status_code,
@@ -2066,6 +2129,7 @@ async def flow_upsample_video(
                 handler,
                 token_id=getattr(token, "id", None),
                 operation="upsample_video",
+                model_name=model_key,
                 request_summary=req_summary,
                 response_summary={"error": str(http_err.detail)[:500]},
                 status_code=http_err.status_code,
@@ -2073,6 +2137,18 @@ async def flow_upsample_video(
             )
             raise http_err
         finally:
+            if (
+                token is not None
+                and getattr(token, "id", None) is not None
+                and handler.load_balancer is not None
+                and hasattr(handler.load_balancer, "release_pending")
+            ):
+                try:
+                    await handler.load_balancer.release_pending(
+                        token.id, for_video_generation=True
+                    )
+                except Exception:
+                    pass
             if (
                 not finalized
                 and token is not None
@@ -2190,7 +2266,11 @@ async def flow_edit_video(
         # Validate & decode media inputs up front before touching Flow tokens.
         video_upload_payload: Optional[tuple[bytes, str, str]] = None
         image_upload_payloads: List[bytes] = []
+        image_sha256s: List[str] = []
         estimated_payload_bytes = 0
+        raw_text_payload_bytes = (
+            len(request.video) if isinstance(request.video, str) else 0
+        ) + sum(len(item) for item in raw_images if isinstance(item, str))
         try:
             if not source_media_id and request.video:
                 video_upload_payload = await _load_flow_tool_video_bytes(request.video)
@@ -2198,7 +2278,11 @@ async def flow_edit_video(
             for image_item in raw_images:
                 img_bytes = await _load_flow_tool_image_bytes(image_item)
                 image_upload_payloads.append(img_bytes)
+                image_sha256s.append(hashlib.sha256(img_bytes).hexdigest())
                 estimated_payload_bytes += len(img_bytes)
+            estimated_payload_bytes = max(
+                estimated_payload_bytes, raw_text_payload_bytes
+            )
             # Release large raw base64/data-URI strings on the request object immediately.
             raw_images.clear()
             try:
@@ -2231,10 +2315,16 @@ async def flow_edit_video(
 
             for attempt_idx in range(max_attempts):
                 try:
+                    select_ctx_kwargs: Dict[str, Any] = {
+                        "source_media_id": source_media_id or None,
+                        "model": model_key,
+                        "exclude_token_ids": failed_token_ids or None,
+                        "track_pending": True,
+                    }
+                    if image_sha256s:
+                        select_ctx_kwargs["image_sha256s"] = image_sha256s
                     handler, token, project_id = await _routes._select_flow_video_tool_context(
-                        source_media_id=source_media_id or None,
-                        model=model_key,
-                        exclude_token_ids=failed_token_ids or None,
+                        **select_ctx_kwargs
                     )
                 except HTTPException as select_err:
                     if last_error is not None:
@@ -2244,6 +2334,7 @@ async def flow_edit_video(
                                 last_handler,
                                 token_id=last_token_id,
                                 operation="edit_video",
+                                model_name=model_key,
                                 request_summary=req_summary,
                                 response_summary={
                                     "error": str(http_err.detail)[:500],
@@ -2258,6 +2349,7 @@ async def flow_edit_video(
                             last_handler,
                             token_id=last_token_id,
                             operation="edit_video",
+                            model_name=model_key,
                             request_summary=req_summary,
                             response_summary={
                                 "error": str(select_err.detail)[:500],
@@ -2402,6 +2494,7 @@ async def flow_edit_video(
                         handler,
                         token_id=getattr(token, "id", None),
                         operation="edit_video",
+                        model_name=model_key,
                         request_summary=req_summary,
                         response_summary={
                             "mediaId": completed["media_id"],
@@ -2424,6 +2517,7 @@ async def flow_edit_video(
                         handler,
                         token_id=getattr(token, "id", None),
                         operation="edit_video",
+                        model_name=model_key,
                         request_summary=req_summary,
                         response_summary={
                             "error": str(http_err.detail)[:500],
@@ -2474,6 +2568,7 @@ async def flow_edit_video(
                         handler,
                         token_id=getattr(token, "id", None),
                         operation="edit_video",
+                        model_name=model_key,
                         request_summary=req_summary,
                         response_summary={
                             "error": str(http_err.detail)[:500],
@@ -2484,6 +2579,18 @@ async def flow_edit_video(
                     )
                     raise http_err
                 finally:
+                    if (
+                        token is not None
+                        and getattr(token, "id", None) is not None
+                        and handler.load_balancer is not None
+                        and hasattr(handler.load_balancer, "release_pending")
+                    ):
+                        try:
+                            await handler.load_balancer.release_pending(
+                                token.id, for_video_generation=True
+                            )
+                        except Exception:
+                            pass
                     if (
                         not finalized
                         and token is not None
@@ -2505,6 +2612,7 @@ async def flow_edit_video(
                         last_handler,
                         token_id=last_token_id,
                         operation="edit_video",
+                        model_name=model_key,
                         request_summary=req_summary,
                         response_summary={
                             "error": str(http_err.detail)[:500],

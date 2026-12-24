@@ -215,6 +215,12 @@ def extract_model_resolution(
         return "4K"
     if "2K" in up_hint:
         return "2K"
+    if "1080P" in up_hint:
+        return "1080p"
+    if "720P" in up_hint:
+        return "720p"
+    if "360P" in up_hint:
+        return "360p"
 
     norm = str(model or "").strip().lower().replace("_", "-")
     if not norm:
@@ -252,6 +258,7 @@ def classify_request_media_type(
     """Return structured log metadata: model_name, model_family, image_type, resolution, quota_scope."""
     parsed_model = str(model or "").strip()
     image_size_hint: Optional[str] = None
+    resolution_hint: Optional[str] = upsample
     if request_body is not None:
         parsed_body = request_body
         if isinstance(request_body, str) and request_body.strip():
@@ -260,8 +267,12 @@ def classify_request_media_type(
             except Exception:
                 parsed_body = None
         if isinstance(parsed_body, dict):
-            if not parsed_model and parsed_body.get("model"):
-                parsed_model = str(parsed_body.get("model") or "").strip()
+            if not parsed_model and (parsed_body.get("model") or parsed_body.get("modelKey")):
+                parsed_model = str(
+                    parsed_body.get("model") or parsed_body.get("modelKey") or ""
+                ).strip()
+            if not resolution_hint and parsed_body.get("resolution"):
+                resolution_hint = str(parsed_body.get("resolution") or "").strip()
             gen_cfg = parsed_body.get("generationConfig")
             if isinstance(gen_cfg, dict):
                 img_cfg = gen_cfg.get("imageConfig")
@@ -291,7 +302,7 @@ def classify_request_media_type(
         scope = "image"
 
     resolution = extract_model_resolution(
-        parsed_model, image_size=image_size_hint, upsample=upsample
+        parsed_model, image_size=image_size_hint, upsample=resolution_hint
     )
     short_label = _FAMILY_SHORT_LABELS.get(family, family or parsed_model)
     if short_label and resolution and family not in {

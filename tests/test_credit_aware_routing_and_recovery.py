@@ -866,13 +866,161 @@ class VariablePricingAndDirectVideoToolsTests(unittest.IsolatedAsyncioTestCase):
                     updated_tok2 = await db.get_token(tok_id)
                     self.assertEqual(updated_tok2.credits, 926)
 
-                    # Verify request_logs recorded both edit_video and upsample_video
+                    # Verify request_logs recorded both edit_video and upsample_video with model metadata
                     logs = await db.get_logs(limit=10)
                     ops = [row["operation"] for row in logs]
                     self.assertEqual(ops.count("edit_video"), 2)
                     self.assertEqual(ops.count("upsample_video"), 1)
                     self.assertTrue(all(row["status_code"] == 200 for row in logs))
+                    edit_logs = [row for row in logs if row["operation"] == "edit_video"]
+                    up_logs = [row for row in logs if row["operation"] == "upsample_video"]
+                    self.assertTrue(
+                        all(row["model_name"] == "macaron_cookie_edit" for row in edit_logs)
+                    )
+                    self.assertTrue(
+                        all(row["quota_scope"] == "video:omni-1.2" for row in edit_logs)
+                    )
+                    self.assertEqual(up_logs[0]["model_name"], "veo_3_1_upsampler_4k")
+                    self.assertEqual(up_logs[0]["quota_scope"], "video:veo-quality")
             finally:
+                api_routes.set_generation_handler(orig_handler)
+
+    async def test_flow_edit_video_upload_cache_project_and_inflight_affinity_across_round_robin_projects(self):
+        import base64
+        import hashlib
+        from src.api import routes as api_routes
+        from src.services import generation_handler as gh_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Database(
+                db_path=str(Path(tmpdir) / "flow_edit_affinity_test.db"),
+                pool_connections=False,
+            )
+            await db.init_db()
+            tok_id = await db.add_token(
+                Token(
+                    st="st-aff-1",
+                    at="at-aff-1",
+                    email="aff1@example.com",
+                    is_active=True,
+                    credits=20000,
+                    user_paygate_tier="PAYGATE_TIER_TWO",
+                    google_cookies="SID=abc; __Secure-1PSID=xyz",
+                )
+            )
+            token = await db.get_token(tok_id)
+            tm = TokenManager(db, MagicMock())
+            tm.ensure_valid_token = AsyncMock(return_value=token)
+            # Simulate a 4-project round-robin pool (P1 -> P2 -> P3 -> P4)
+            rr_projects = ["proj-rr-1", "proj-rr-2", "proj-rr-3", "proj-rr-4"]
+            rr_idx = {"i": 0}
+
+            async def _rr_project(_tid):
+                pid = rr_projects[rr_idx["i"] % len(rr_projects)]
+                rr_idx["i"] += 1
+                return pid
+
+            tm.ensure_project_exists = AsyncMock(side_effect=_rr_project)
+            tm.persist_rotated_cookies = AsyncMock()
+
+            lb = LoadBalancer(tm)
+            lb.select_token = AsyncMock(wraps=lb.select_token)
+            used_projects: list[str] = []
+
+            async def _upload_video(*args, **kwargs):
+                used_projects.append(kwargs.get("project_id"))
+                return {"mediaId": f"vid-src-{len(used_projects)}", "durationSeconds": 4.0}
+
+            flow_client = SimpleNamespace(
+                clear_request_fingerprint=MagicMock(),
+                get_updated_flow_cookies=MagicMock(side_effect=lambda c: c),
+                upload_video=AsyncMock(side_effect=_upload_video),
+                upload_image=AsyncMock(side_effect=["ref-m-1", "ref-m-2", "ref-m-3"]),
+                generate_video_edit=AsyncMock(
+                    return_value={
+                        "direct_media": True,
+                        "video_url": "https://flow-content.google/video/aff-out?sig=ok",
+                        "media_id": "vid-aff-out",
+                    }
+                ),
+            )
+            handler = GenerationHandler(
+                flow_client=flow_client,
+                token_manager=tm,
+                load_balancer=lb,
+                db=db,
+                concurrency_manager=SimpleNamespace(),
+                proxy_manager=None,
+            )
+            handler._refresh_token_credentials_snapshot = AsyncMock(return_value=True)
+
+            raw_video = b"1" * 16
+            raw_png_a = b"\x89PNG\r\n\x1a\n" + b"unique-aff-a"
+            raw_png_b = b"\x89PNG\r\n\x1a\n" + b"unique-aff-b"
+            video_b64 = "data:video/mp4;base64," + base64.b64encode(raw_video).decode("ascii")
+            img_a_b64 = "data:image/png;base64," + base64.b64encode(raw_png_a).decode("ascii")
+            img_b_b64 = "data:image/png;base64," + base64.b64encode(raw_png_b).decode("ascii")
+
+            orig_handler = api_routes.generation_handler
+            api_routes.set_generation_handler(handler)
+            gh_mod.evict_uploaded_image_cache_for_token(tok_id)
+            try:
+                with patch.object(
+                    type(config),
+                    "call_logic_mode",
+                    new_callable=PropertyMock,
+                    return_value="default",
+                ):
+                    await api_routes.flow_edit_video(
+                        api_routes.FlowVideoEditRequest(
+                            prompt="shot 1",
+                            video=video_b64,
+                            images=[img_a_b64, img_b_b64],
+                            aspectRatio="16:9",
+                            resolution="720p",
+                        ),
+                        api_key="k",
+                    )
+                    # Second call with same reference images must reuse proj-rr-1 via affinity
+                    # instead of round-robining to proj-rr-2, yielding 100% upload cache hits!
+                    await api_routes.flow_edit_video(
+                        api_routes.FlowVideoEditRequest(
+                            prompt="shot 2",
+                            video=video_b64,
+                            images=[img_a_b64, img_b_b64],
+                            aspectRatio="16:9",
+                            resolution="720p",
+                        ),
+                        api_key="k",
+                    )
+
+                self.assertEqual(used_projects, ["proj-rr-1", "proj-rr-1"])
+                self.assertEqual(flow_client.upload_image.await_count, 2)
+                # Pending video slot must be cleanly released back to 0
+                self.assertEqual(lb._video_pending.get(tok_id, 0), 0)
+
+                # Also verify active _UPLOADED_IMAGE_INFLIGHT provides token + project affinity
+                sha_inflight = hashlib.sha256(b"inflight-brand-new-ref").hexdigest()
+                loop = asyncio.get_running_loop()
+                fut = loop.create_future()
+                inflight_key = (tok_id, "proj-inflight-7", sha_inflight)
+                gh_mod._UPLOADED_IMAGE_INFLIGHT[inflight_key] = fut
+                try:
+                    self.assertEqual(
+                        GenerationHandler._find_upload_cache_affinity_token_id([sha_inflight]),
+                        tok_id,
+                    )
+                    self.assertEqual(
+                        GenerationHandler._find_upload_cache_affinity_project_id(
+                            tok_id, [sha_inflight]
+                        ),
+                        "proj-inflight-7",
+                    )
+                finally:
+                    gh_mod._UPLOADED_IMAGE_INFLIGHT.pop(inflight_key, None)
+                    fut.cancel()
+            finally:
+                gh_mod.evict_uploaded_image_cache_for_token(tok_id)
                 api_routes.set_generation_handler(orig_handler)
 
     async def test_flow_edit_video_marks_quota_cooldown_and_fails_over_on_credit_exhaustion(self):
