@@ -55,8 +55,68 @@ def _parse_sunset_date(raw_sunset: Any) -> Optional[date]:
         return None
 
 
+def _extract_usage_default_resolution_id(usage: Any) -> Optional[int]:
+    """Extract the default resolution enum ID from an HTrJv usage entry's slot [23] (e.g. [[1]] -> 1)."""
+    if not isinstance(usage, list) or len(usage) <= 23:
+        return None
+    slot23 = usage[23]
+    if (
+        isinstance(slot23, list)
+        and slot23
+        and isinstance(slot23[0], list)
+        and slot23[0]
+        and isinstance(slot23[0][0], int)
+        and not isinstance(slot23[0][0], bool)
+    ):
+        return int(slot23[0][0])
+    return None
+
+
+def _extract_usage_variable_tier_costs(usage: Any) -> Dict[int, Dict[int, int]]:
+    """Extract {tier_id: {duration_s: credit_cost}} from an HTrJv usage entry's slot [25].
+
+    Variable-duration models (e.g. macaron_cookie_edit, video upsamplers) store 0 in slot [4]
+    and carry per-(tier_id, duration_s, resolution_id) credit costs inside slot [25][0].
+    """
+    var_costs: Dict[int, Dict[int, int]] = {}
+    if not isinstance(usage, list) or len(usage) <= 25:
+        return var_costs
+    slot25 = usage[25]
+    if not isinstance(slot25, list) or not slot25 or not isinstance(slot25[0], list):
+        return var_costs
+    target_res_id = _extract_usage_default_resolution_id(usage)
+    for row in slot25[0]:
+        if not isinstance(row, list) or len(row) < 2:
+            continue
+        dims, price = row[0], row[1]
+        if not isinstance(dims, list) or len(dims) < 2:
+            continue
+        tier_id = dims[0]
+        duration_s = dims[1]
+        if (
+            not isinstance(tier_id, int)
+            or isinstance(tier_id, bool)
+            or not isinstance(duration_s, int)
+            or isinstance(duration_s, bool)
+            or duration_s < 1
+        ):
+            continue
+        if target_res_id is not None:
+            if len(dims) < 3 or dims[2] != target_res_id:
+                continue
+        if (
+            isinstance(price, list)
+            and len(price) >= 2
+            and isinstance(price[1], (int, float))
+            and not isinstance(price[1], bool)
+            and price[1] >= 0
+        ):
+            var_costs.setdefault(int(tier_id), {})[int(duration_s)] = int(price[1])
+    return var_costs
+
+
 def _extract_usage_tier_costs(usage: Any) -> Dict[int, int]:
-    """Extract {tier_id: credit_cost} from an HTrJv usage entry's slot [4]."""
+    """Extract {tier_id: credit_cost} from an HTrJv usage entry's slot [4] and slot [25]."""
     costs: Dict[int, int] = {}
     if not isinstance(usage, list) or len(usage) <= 4 or not isinstance(usage[4], list):
         return costs
@@ -77,6 +137,18 @@ def _extract_usage_tier_costs(usage: Any) -> Dict[int, int]:
             and val[0][1] >= 0
         ):
             costs[tier_id] = int(val[0][1])
+
+    # Variable-duration models (e.g. macaron_cookie_edit*) report 0 in slot [4]
+    # and carry real per-duration pricing in slot [25]. Use the standard 8s entry
+    # (or nearest duration to 8s) as the representative routing cost when slot [4] is 0/absent.
+    var_costs = _extract_usage_variable_tier_costs(usage)
+    for tier_id, dur_map in var_costs.items():
+        if not dur_map:
+            continue
+        ref_dur = 8 if 8 in dur_map else min(dur_map, key=lambda d: (abs(d - 8), d))
+        default_var_cost = int(dur_map[ref_dur])
+        if tier_id not in costs or (costs[tier_id] == 0 and default_var_cost > 0):
+            costs[tier_id] = default_var_cost
     return costs
 
 
@@ -84,12 +156,18 @@ def _parse_family_section(
     section: Any,
     *,
     today: Optional[date] = None,
-) -> Tuple[Set[str], List[Dict[str, Any]], Dict[str, Dict[int, int]]]:
+) -> Tuple[
+    Set[str],
+    List[Dict[str, Any]],
+    Dict[str, Dict[int, int]],
+    Dict[str, Dict[int, Dict[int, int]]],
+]:
     keys: Set[str] = set()
     sunsets: List[Dict[str, Any]] = []
     key_costs: Dict[str, Dict[int, int]] = {}
+    duration_key_costs: Dict[str, Dict[int, Dict[int, int]]] = {}
     if not isinstance(section, list):
-        return keys, sunsets, key_costs
+        return keys, sunsets, key_costs, duration_key_costs
 
     ref_today = today or datetime.now(timezone.utc).date()
 
@@ -111,6 +189,9 @@ def _parse_family_section(
                 tier_costs = _extract_usage_tier_costs(usage)
                 if key and tier_costs:
                     key_costs[key] = tier_costs
+                var_costs = _extract_usage_variable_tier_costs(usage)
+                if key and var_costs:
+                    duration_key_costs[key] = var_costs
             elif isinstance(usage, str):
                 key = usage.strip()
             if key:
@@ -130,7 +211,7 @@ def _parse_family_section(
                 }
             )
 
-    return keys, sunsets, key_costs
+    return keys, sunsets, key_costs, duration_key_costs
 
 
 def parse_htrjv_payload(
@@ -147,19 +228,20 @@ def parse_htrjv_payload(
             "live_extra_keys": set(),
             "sunsets": [],
             "key_costs": {},
+            "duration_key_costs": {},
         }
 
     video_section = root[4] if len(root) > 4 else []
     image_section = root[5] if len(root) > 5 else []
     extra_section = root[7] if len(root) > 7 else []
 
-    live_video_keys, video_sunsets, video_costs = _parse_family_section(
+    live_video_keys, video_sunsets, video_costs, video_dur_costs = _parse_family_section(
         video_section, today=today
     )
-    live_image_keys, image_sunsets, image_costs = _parse_family_section(
+    live_image_keys, image_sunsets, image_costs, image_dur_costs = _parse_family_section(
         image_section, today=today
     )
-    live_extra_keys, extra_sunsets, extra_costs = _parse_family_section(
+    live_extra_keys, extra_sunsets, extra_costs, extra_dur_costs = _parse_family_section(
         extra_section, today=today
     )
     key_costs: Dict[str, Dict[int, int]] = {}
@@ -167,12 +249,18 @@ def parse_htrjv_payload(
     key_costs.update(extra_costs)
     key_costs.update(video_costs)
 
+    duration_key_costs: Dict[str, Dict[int, Dict[int, int]]] = {}
+    duration_key_costs.update(image_dur_costs)
+    duration_key_costs.update(extra_dur_costs)
+    duration_key_costs.update(video_dur_costs)
+
     return {
         "live_video_keys": live_video_keys,
         "live_image_keys": live_image_keys,
         "live_extra_keys": live_extra_keys,
         "sunsets": video_sunsets + image_sunsets + extra_sunsets,
         "key_costs": key_costs,
+        "duration_key_costs": duration_key_costs,
     }
 
 
@@ -448,7 +536,8 @@ class ModelCatalogSyncManager:
         self.upcoming_sunsets = list(upcoming_sunsets)
         self.unmapped_live_keys = list(unmapped_live_keys)
         credit_cost_keys_count = update_live_model_credit_costs(
-            parsed.get("key_costs") or {}
+            parsed.get("key_costs") or {},
+            duration_key_costs=parsed.get("duration_key_costs") or {},
         )
 
         return {

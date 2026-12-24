@@ -645,8 +645,11 @@ def parse_upstream_reset_seconds(
 # Credit cost estimation (live HTrJv catalog + deterministic fallback)
 # ---------------------------------------------------------------------------
 
-# Live upstream HTrJv credit costs: model_key -> {htrjv_tier_id (1=Free, 2=Plus, 3=Ultra): cost}
+# Live upstream HTrJv credit costs:
+# - fixed/default: model_key -> {htrjv_tier_id (1=Free, 2=Plus, 3=Ultra): cost}
+# - variable duration (slot[25]): model_key -> {htrjv_tier_id: {duration_s: cost}}
 _LIVE_MODEL_KEY_CREDITS: Dict[str, Dict[int, int]] = {}
+_LIVE_MODEL_KEY_DURATION_CREDITS: Dict[str, Dict[int, Dict[int, int]]] = {}
 _DURATION_SECONDS_RE = re.compile(r"(?:^|[-_])(\d{1,2})s(?:$|[-_])", re.IGNORECASE)
 
 
@@ -661,45 +664,99 @@ def _paygate_tier_to_htrjv_tier_id(user_paygate_tier: Optional[str]) -> int:
 
 def update_live_model_credit_costs(
     key_costs: Dict[str, Dict[int, int]],
+    duration_key_costs: Optional[Dict[str, Dict[int, Dict[int, int]]]] = None,
 ) -> int:
-    """Replace/merge live HTrJv per-model-key tier credit costs."""
-    if not isinstance(key_costs, dict):
-        return 0
+    """Replace/merge live HTrJv per-model-key tier credit costs (and variable duration tables)."""
     updated = 0
-    for raw_key, tier_map in key_costs.items():
-        key = str(raw_key or "").strip()
-        if not key or not isinstance(tier_map, dict):
-            continue
-        cleaned_tiers: Dict[int, int] = {}
-        for tid, cost in tier_map.items():
-            if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
-                try:
-                    cleaned_tiers[int(tid)] = int(cost)
-                except Exception:
+    if isinstance(key_costs, dict):
+        for raw_key, tier_map in key_costs.items():
+            key = str(raw_key or "").strip()
+            if not key or not isinstance(tier_map, dict):
+                continue
+            cleaned_tiers: Dict[int, int] = {}
+            for tid, cost in tier_map.items():
+                if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
+                    try:
+                        cleaned_tiers[int(tid)] = int(cost)
+                    except Exception:
+                        continue
+            if cleaned_tiers:
+                _LIVE_MODEL_KEY_CREDITS[key] = cleaned_tiers
+                updated += 1
+    if isinstance(duration_key_costs, dict):
+        for raw_key, tier_dur_map in duration_key_costs.items():
+            key = str(raw_key or "").strip()
+            if not key or not isinstance(tier_dur_map, dict):
+                continue
+            cleaned_tier_durs: Dict[int, Dict[int, int]] = {}
+            for tid, dur_map in tier_dur_map.items():
+                if not isinstance(dur_map, dict):
                     continue
-        if cleaned_tiers:
-            _LIVE_MODEL_KEY_CREDITS[key] = cleaned_tiers
-            updated += 1
+                cleaned_durs: Dict[int, int] = {}
+                for dur_s, cost in dur_map.items():
+                    if (
+                        isinstance(cost, (int, float))
+                        and not isinstance(cost, bool)
+                        and cost >= 0
+                    ):
+                        try:
+                            d_int = int(dur_s)
+                            if d_int >= 1:
+                                cleaned_durs[d_int] = int(cost)
+                        except Exception:
+                            continue
+                if cleaned_durs:
+                    try:
+                        cleaned_tier_durs[int(tid)] = cleaned_durs
+                    except Exception:
+                        continue
+            if cleaned_tier_durs:
+                _LIVE_MODEL_KEY_DURATION_CREDITS[key] = cleaned_tier_durs
     return updated
 
 
 def clear_live_model_credit_costs() -> None:
     """Clear live HTrJv credit cost cache (primarily for unit tests)."""
     _LIVE_MODEL_KEY_CREDITS.clear()
+    _LIVE_MODEL_KEY_DURATION_CREDITS.clear()
 
 
 def get_live_model_credit_cost(
     model_key: Optional[str],
     user_paygate_tier: Optional[str] = None,
+    *,
+    duration_seconds: Optional[float] = None,
 ) -> Optional[int]:
     """Look up a single upstream model_key credit cost from live HTrJv cache."""
     key = str(model_key or "").strip()
     if not key:
         return None
+    tier_id = _paygate_tier_to_htrjv_tier_id(user_paygate_tier)
+
+    if duration_seconds is not None and not isinstance(duration_seconds, bool):
+        try:
+            dur_val = float(duration_seconds)
+        except Exception:
+            dur_val = 0.0
+        if dur_val > 0:
+            dur_tier_map = _LIVE_MODEL_KEY_DURATION_CREDITS.get(key)
+            if dur_tier_map:
+                dur_map = dur_tier_map.get(tier_id)
+                if not dur_map:
+                    for fallback_tid in (3, 2, 1):
+                        if fallback_tid in dur_tier_map:
+                            dur_map = dur_tier_map[fallback_tid]
+                            break
+                if dur_map:
+                    target_s = max(1, int(round(dur_val)))
+                    if target_s in dur_map:
+                        return int(dur_map[target_s])
+                    nearest_s = min(dur_map, key=lambda d: (abs(d - target_s), d))
+                    return int(dur_map[nearest_s])
+
     tier_map = _LIVE_MODEL_KEY_CREDITS.get(key)
     if not tier_map:
         return None
-    tier_id = _paygate_tier_to_htrjv_tier_id(user_paygate_tier)
     if tier_id in tier_map:
         return int(tier_map[tier_id])
     # Fallback to nearest lower/any known tier cost when exact tier wasn't listed
@@ -715,19 +772,24 @@ def _estimate_single_key_credit_cost(
     user_paygate_tier: Optional[str] = None,
     for_image_generation: bool = False,
     for_video_generation: bool = False,
+    duration_seconds: Optional[float] = None,
 ) -> int:
     cleaned = str(key_or_model or "").strip()
     if not cleaned:
         return 5 if for_video_generation else 0
 
-    live_cost = get_live_model_credit_cost(cleaned, user_paygate_tier)
+    live_cost = get_live_model_credit_cost(
+        cleaned,
+        user_paygate_tier,
+        duration_seconds=duration_seconds,
+    )
     if live_cost is not None:
         return live_cost
 
     norm = cleaned.lower().replace("_", "-")
     tier_id = _paygate_tier_to_htrjv_tier_id(user_paygate_tier)
 
-    # Known 0-credit models: images, TTS, video 1080p/360p upsamplers, edit, low-priority
+    # Known 0-credit models: images, TTS, standard <=10s 1080p/360p upsamplers, low-priority
     if (
         for_image_generation
         and not for_video_generation
@@ -737,8 +799,16 @@ def _estimate_single_key_credit_cost(
     if norm in {
         "veo-3-1-upsampler-1080p",
         "omni-upsampler-360p",
-        "gemini-v4s-tts-flow",
-    } or norm.startswith(
+    }:
+        if duration_seconds is not None and not isinstance(duration_seconds, bool):
+            try:
+                dur_int = int(round(float(duration_seconds)))
+                if dur_int > 10:
+                    return max(0, min(15, dur_int) - 10)
+            except Exception:
+                pass
+        return 0
+    if norm == "gemini-v4s-tts-flow" or norm.startswith(
         (
             "gemini-tts",
             "tts-",
@@ -749,24 +819,37 @@ def _estimate_single_key_credit_cost(
             "harbor-seal",
             "beluga",
             "upsampler-e",
-            "macaron-cookie-edit",
         )
     ):
         return 0
     if "low-priority" in norm:
         return 0
     if "upsampler-4k" in norm:
+        if duration_seconds is not None and not isinstance(duration_seconds, bool):
+            try:
+                dur_int = int(round(float(duration_seconds)))
+                if dur_int > 10:
+                    return 50 + (min(15, dur_int) - 10) * 5
+            except Exception:
+                pass
         return 50
 
-    # Omni 1.2 Flash (macaron_cookie) / Omni pricing verified from live HTrJv (Dec 2026)
+    # Omni 1.2 Flash (macaron_cookie, including V2V edit) / Omni pricing verified from live HTrJv (Dec 2026)
     if (
         norm == "omni"
         or norm.startswith(("omni-", "macaron-cookie", "abra"))
     ):
-        if "-edit" in norm or norm.endswith("-edit"):
-            return 0
-        dur_match = _DURATION_SECONDS_RE.search(norm)
-        duration_s = int(dur_match.group(1)) if dur_match else 8
+        duration_s: Optional[int] = None
+        if duration_seconds is not None and not isinstance(duration_seconds, bool):
+            try:
+                dur_val = float(duration_seconds)
+                if dur_val > 0:
+                    duration_s = int(round(dur_val))
+            except Exception:
+                duration_s = None
+        if duration_s is None:
+            dur_match = _DURATION_SECONDS_RE.search(norm)
+            duration_s = int(dur_match.group(1)) if dur_match else 8
         duration_s = max(3, min(15, duration_s))
         if "360p" in norm:
             base = duration_s if duration_s <= 10 else 10 + (duration_s - 10) * 2
@@ -800,12 +883,14 @@ def estimate_model_credit_cost(
     for_image_generation: bool = False,
     for_video_generation: bool = False,
     model_config: Optional[Dict[str, Any]] = None,
+    duration_seconds: Optional[float] = None,
 ) -> int:
     """Estimate required Google Flow credits for a generation request.
 
-    Prefers live HTrJv per-key/per-tier pricing when synced, falling back to verified
+    Prefers live HTrJv per-key/per-tier pricing (including slot[25] variable-duration
+    tables for V2V edit and video upsamplers) when synced, falling back to verified
     Flow pricing rules. Image and TTS models cost 0 credits (governed by daily caps);
-    paid video models and 4K video upsampling return their positive credit cost.
+    paid video/edit models and 4K video upsampling return their positive credit cost.
     """
     cfg = model_config if isinstance(model_config, dict) else None
     effective_video = bool(
@@ -824,6 +909,7 @@ def estimate_model_credit_cost(
             user_paygate_tier=user_paygate_tier,
             for_image_generation=effective_image and not effective_video,
             for_video_generation=effective_video,
+            duration_seconds=duration_seconds,
         )
         upsample_cfg = cfg.get("upsample")
         upsample_key = (
@@ -837,6 +923,7 @@ def estimate_model_credit_cost(
                 user_paygate_tier=user_paygate_tier,
                 for_image_generation=effective_image and not effective_video,
                 for_video_generation=effective_video,
+                duration_seconds=duration_seconds,
             )
         return max(0, int(total))
 
@@ -848,6 +935,7 @@ def estimate_model_credit_cost(
                 user_paygate_tier=user_paygate_tier,
                 for_image_generation=effective_image and not effective_video,
                 for_video_generation=effective_video,
+                duration_seconds=duration_seconds,
             )
         ),
     )

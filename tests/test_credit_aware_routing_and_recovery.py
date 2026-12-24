@@ -551,5 +551,410 @@ class CreditExhaustionFailoverAndRecoveryTests(unittest.IsolatedAsyncioTestCase)
             )
 
 
+class VariablePricingAndDirectVideoToolsTests(unittest.IsolatedAsyncioTestCase):
+    def tearDown(self):
+        clear_live_model_credit_costs()
+
+    def _build_htrjv_variable_payload(self):
+        slot25_edit = [
+            [
+                [[2, 3, 1], [None, 9]],
+                [[3, 3, 1], [None, 9]],
+                [[2, 4, 1], [None, 12]],
+                [[3, 4, 1], [None, 12]],
+                [[2, 8, 1], [None, 24]],
+                [[3, 8, 1], [None, 24]],
+                [[2, 15, 1], [None, 60]],
+                [[3, 15, 1], [None, 60]],
+                [[2, 4, 4], [None, 4]],
+                [[3, 4, 4], [None, 4]],
+                [[2, 8, 4], [None, 8]],
+                [[3, 8, 4], [None, 8]],
+                [[2, 15, 4], [None, 20]],
+                [[3, 15, 4], [None, 20]],
+            ]
+        ]
+        slot25_up1080 = [
+            [
+                [[2, 8, 2], [None, 0]],
+                [[3, 8, 2], [None, 0]],
+                [[2, 12, 2], [None, 2]],
+                [[3, 12, 2], [None, 2]],
+            ]
+        ]
+        slot25_up4k = [
+            [
+                [[3, 8, 3], [None, 50]],
+                [[3, 12, 3], [None, 60]],
+            ]
+        ]
+        return [
+            None,
+            None,
+            [],
+            [],
+            [
+                [
+                    "Omni 1.2 Flash",
+                    [
+                        [
+                            "macaron_cookie_edit",
+                            None, None, None,
+                            [[1, [None, []]], [2, [[None, 0]]], [3, [[None, 0]]]],
+                            None, None, None, None, None, None, None, None, None,
+                            None, None, None, None, None, None, None, None, None,
+                            [[1]],
+                            None,
+                            slot25_edit,
+                        ],
+                        [
+                            "macaron_cookie_edit_360p",
+                            None, None, None,
+                            [[1, [None, []]], [2, [[None, 0]]], [3, [[None, 0]]]],
+                            None, None, None, None, None, None, None, None, None,
+                            None, None, None, None, None, None, None, None, None,
+                            [[4]],
+                            None,
+                            slot25_edit,
+                        ],
+                        [
+                            "veo_3_1_upsampler_1080p",
+                            None, None, None,
+                            [[1, [None, []]], [2, [[None, 0]]], [3, [[None, 0]]]],
+                            None, None, None, None, None, None, None, None, None,
+                            None, None, None, None, None, None, None, None, None,
+                            [[2]],
+                            None,
+                            slot25_up1080,
+                        ],
+                        [
+                            "veo_3_1_upsampler_4k",
+                            None, None, None,
+                            [[3, [[None, 50]]]],
+                            None, None, None, None, None, None, None, None, None,
+                            None, None, None, None, None, None, None, None, None,
+                            [[3]],
+                            None,
+                            slot25_up4k,
+                        ],
+                    ],
+                ]
+            ],
+            [],
+            [],
+            [],
+        ]
+
+    async def test_htrjv_slot25_variable_costs_and_low_credit_protection_for_edit(self):
+        # Built-in fallback before HTrJv sync: macaron_cookie_edit is NOT 0 credits
+        self.assertEqual(
+            estimate_model_credit_cost(
+                "macaron_cookie_edit",
+                user_paygate_tier="PAYGATE_TIER_TWO",
+                for_video_generation=True,
+            ),
+            24,
+        )
+        self.assertEqual(
+            estimate_model_credit_cost(
+                "macaron_cookie_edit",
+                user_paygate_tier="PAYGATE_TIER_TWO",
+                for_video_generation=True,
+                duration_seconds=4.0,
+            ),
+            12,
+        )
+        self.assertEqual(
+            estimate_model_credit_cost(
+                "macaron_cookie_edit_360p",
+                user_paygate_tier="PAYGATE_TIER_TWO",
+                for_video_generation=True,
+                duration_seconds=4.0,
+            ),
+            4,
+        )
+
+        # Parse live HTrJv payload where slot[4] is 0 and slot[25] has variable pricing
+        parsed = parse_htrjv_payload(self._build_htrjv_variable_payload())
+        self.assertEqual(parsed["key_costs"]["macaron_cookie_edit"], {2: 24, 3: 24})
+        self.assertEqual(parsed["key_costs"]["macaron_cookie_edit_360p"], {2: 8, 3: 8})
+        self.assertEqual(parsed["key_costs"]["veo_3_1_upsampler_1080p"], {2: 0, 3: 0})
+        self.assertEqual(parsed["key_costs"]["veo_3_1_upsampler_4k"], {3: 50})
+
+        update_live_model_credit_costs(
+            parsed["key_costs"],
+            duration_key_costs=parsed["duration_key_costs"],
+        )
+        self.assertEqual(
+            estimate_model_credit_cost(
+                "macaron_cookie_edit",
+                user_paygate_tier="PAYGATE_TIER_TWO",
+                for_video_generation=True,
+                duration_seconds=4.0,
+            ),
+            12,
+        )
+        self.assertEqual(
+            estimate_model_credit_cost(
+                "macaron_cookie_edit",
+                user_paygate_tier="PAYGATE_TIER_TWO",
+                for_video_generation=True,
+                duration_seconds=15.0,
+            ),
+            60,
+        )
+        self.assertEqual(
+            estimate_model_credit_cost(
+                "veo_3_1_upsampler_1080p",
+                user_paygate_tier="PAYGATE_TIER_TWO",
+                for_video_generation=True,
+            ),
+            0,
+        )
+        self.assertEqual(
+            estimate_model_credit_cost(
+                "veo_3_1_upsampler_4k",
+                user_paygate_tier="PAYGATE_TIER_TWO",
+                for_video_generation=True,
+                duration_seconds=12.0,
+            ),
+            60,
+        )
+
+        # LoadBalancer must deprioritize low-credit token (id=2, 647 credits) for macaron_cookie_edit
+        low_tok = _make_token(2, credits=647)
+        high_tok = _make_token(3, credits=22264)
+        tm = SimpleNamespace(
+            get_active_tokens=AsyncMock(return_value=[low_tok, high_tok]),
+            needs_at_refresh=MagicMock(return_value=False),
+            ensure_valid_token=AsyncMock(side_effect=lambda t: t),
+            db=None,
+        )
+        lb = LoadBalancer(tm)
+        with patch.object(
+            type(config),
+            "call_logic_mode",
+            new_callable=PropertyMock,
+            return_value="default",
+        ):
+            for _ in range(5):
+                picked = await lb.select_token(
+                    for_video_generation=True,
+                    model="macaron_cookie_edit",
+                    reserve=False,
+                    enforce_concurrency_filter=False,
+                    track_pending=False,
+                )
+                self.assertIsNotNone(picked)
+                self.assertEqual(picked.id, 3)
+
+    async def test_flow_edit_video_logs_deducts_credits_caches_refs_and_trims_memory(self):
+        import base64
+        from src.api import homelab_flow_tools_routes as flow_tools
+        from src.api import routes as api_routes
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Database(
+                db_path=str(Path(tmpdir) / "flow_tools_test.db"),
+                pool_connections=False,
+            )
+            await db.init_db()
+            tok_id = await db.add_token(
+                Token(
+                    st="st-edit-1",
+                    at="at-edit-1",
+                    email="edit1@example.com",
+                    is_active=True,
+                    credits=1000,
+                    user_paygate_tier="PAYGATE_TIER_TWO",
+                    google_cookies="SID=abc; __Secure-1PSID=xyz",
+                )
+            )
+            token = await db.get_token(tok_id)
+            tm = TokenManager(db, MagicMock())
+            tm.ensure_valid_token = AsyncMock(return_value=token)
+            tm.ensure_project_exists = AsyncMock(return_value="proj-edit-1")
+            tm.persist_rotated_cookies = AsyncMock()
+
+            lb = LoadBalancer(tm)
+            lb.select_token = AsyncMock(return_value=token)
+
+            flow_client = SimpleNamespace(
+                clear_request_fingerprint=MagicMock(),
+                get_updated_flow_cookies=MagicMock(side_effect=lambda c: c),
+                upload_video=AsyncMock(
+                    return_value={"mediaId": "vid-src-1", "durationSeconds": 4.0}
+                ),
+                upload_image=AsyncMock(return_value="ref-media-1"),
+                generate_video_edit=AsyncMock(
+                    return_value={
+                        "direct_media": True,
+                        "video_url": "https://flow-content.google/video/edited-1?sig=ok",
+                        "media_id": "vid-edited-1",
+                    }
+                ),
+                upsample_video=AsyncMock(
+                    return_value={
+                        "direct_media": True,
+                        "video_url": "https://flow-content.google/video/up4k-1?sig=ok",
+                        "media_id": "vid-up4k-1",
+                    }
+                ),
+            )
+            handler = GenerationHandler(
+                flow_client=flow_client,
+                token_manager=tm,
+                load_balancer=lb,
+                db=db,
+                concurrency_manager=SimpleNamespace(),
+                proxy_manager=None,
+            )
+            handler._refresh_token_credentials_snapshot = AsyncMock(return_value=True)
+
+            raw_video = b"0" * 16
+            raw_png = b"\x89PNG\r\n\x1a\n" + b"abcd"
+            video_b64 = "data:video/mp4;base64," + base64.b64encode(raw_video).decode("ascii")
+            img_b64 = "data:image/png;base64," + base64.b64encode(raw_png).decode("ascii")
+
+            orig_handler = api_routes.generation_handler
+            api_routes.set_generation_handler(handler)
+            try:
+                with patch.object(
+                    flow_tools, "LARGE_BINARY_PAYLOAD_TRIM_THRESHOLD_BYTES", 8
+                ), patch.object(
+                    flow_tools, "maybe_trim_process_memory"
+                ) as trim_mock:
+                    # Two edits sharing the same reference image: second call must hit uploaded_image_cache!
+                    req1 = api_routes.FlowVideoEditRequest(
+                        prompt="cinematic rain",
+                        video=video_b64,
+                        images=[img_b64],
+                        aspectRatio="16:9",
+                        resolution="720p",
+                    )
+                    res1 = await api_routes.flow_edit_video(req1, api_key="k")
+                    self.assertEqual(res1["mediaId"], "vid-edited-1")
+                    self.assertIsNone(req1.video)
+                    self.assertIsNone(req1.images)
+                    trim_mock.assert_called_once()
+
+                    req2 = api_routes.FlowVideoEditRequest(
+                        prompt="sunset glow",
+                        video=video_b64,
+                        images=[img_b64],
+                        aspectRatio="16:9",
+                        resolution="720p",
+                    )
+                    res2 = await api_routes.flow_edit_video(req2, api_key="k")
+                    self.assertEqual(res2["mediaId"], "vid-edited-1")
+
+                    # Reference image uploaded ONCE across both calls (2nd hit uploaded_image_cache)
+                    self.assertEqual(flow_client.upload_image.await_count, 1)
+
+                    # Two 4s 720p edits => 2 * 12 = 24 credits deducted optimistically (1000 -> 976)
+                    updated_tok = await db.get_token(tok_id)
+                    self.assertEqual(updated_tok.credits, 976)
+
+                    # 4K upsample deducts 50 credits (976 -> 926) and writes request_logs
+                    up_req = api_routes.FlowVideoUpsampleRequest(
+                        mediaId="vid-edited-1",
+                        resolution="4k",
+                        aspectRatio="16:9",
+                    )
+                    up_res = await api_routes.flow_upsample_video(up_req, api_key="k")
+                    self.assertEqual(up_res["mediaId"], "vid-up4k-1")
+                    updated_tok2 = await db.get_token(tok_id)
+                    self.assertEqual(updated_tok2.credits, 926)
+
+                    # Verify request_logs recorded both edit_video and upsample_video
+                    logs = await db.get_logs(limit=10)
+                    ops = [row["operation"] for row in logs]
+                    self.assertEqual(ops.count("edit_video"), 2)
+                    self.assertEqual(ops.count("upsample_video"), 1)
+                    self.assertTrue(all(row["status_code"] == 200 for row in logs))
+            finally:
+                api_routes.set_generation_handler(orig_handler)
+
+    async def test_flow_edit_video_marks_quota_cooldown_and_fails_over_on_credit_exhaustion(self):
+        import base64
+        from src.api import routes as api_routes
+
+        tok_low = _make_token(2, credits=5)
+        tok_low.at = "at-2"
+        tok_high = _make_token(3, credits=20000)
+        tok_high.at = "at-3"
+
+        async def _select_token(**kwargs):
+            excluded = kwargs.get("exclude_token_ids") or set()
+            for t in (tok_low, tok_high):
+                if t.id not in excluded:
+                    return t
+            return None
+
+        tm = SimpleNamespace(
+            ensure_valid_token=AsyncMock(side_effect=lambda t: t),
+            ensure_project_exists=AsyncMock(side_effect=lambda tid: f"proj-{tid}"),
+            persist_rotated_cookies=AsyncMock(),
+            deduct_credits=AsyncMock(return_value=19988),
+        )
+        lb = LoadBalancer(tm)
+        lb.select_token = AsyncMock(side_effect=_select_token)
+        lb.mark_quota_cooldown = MagicMock(wraps=lb.mark_quota_cooldown)
+
+        async def _gen_edit(*args, **kwargs):
+            if kwargs.get("token_id") == 2:
+                raise RuntimeError(
+                    "Flow frontend RPC rejected: rpc=jIps6, error=PUBLIC_ERROR_INSUFFICIENT_CREDITS"
+                )
+            return {"operations": [{"name": "op-3"}]}
+
+        handler = SimpleNamespace(
+            generation_queue=None,
+            load_balancer=lb,
+            token_manager=tm,
+            db=None,
+            _refresh_token_credits=AsyncMock(return_value=0),
+            flow_client=SimpleNamespace(
+                clear_request_fingerprint=MagicMock(),
+                upload_video=AsyncMock(
+                    side_effect=[
+                        {"mediaId": "up-2", "durationSeconds": 4.0},
+                        {"mediaId": "up-3", "durationSeconds": 4.0},
+                    ]
+                ),
+                generate_video_edit=AsyncMock(side_effect=_gen_edit),
+            ),
+            poll_video_operation_result=AsyncMock(
+                return_value={
+                    "media_id": "edited-3",
+                    "video_url": "https://flow-content.google/video/edited-3?sig=ok",
+                }
+            ),
+        )
+        video_b64 = "data:video/mp4;base64," + base64.b64encode(b"fake-mp4").decode("ascii")
+        orig_handler = api_routes.generation_handler
+        api_routes.set_generation_handler(handler)
+        try:
+            res = await api_routes.flow_edit_video(
+                api_routes.FlowVideoEditRequest(
+                    prompt="cyberpunk neon",
+                    video=video_b64,
+                    aspectRatio="16:9",
+                    resolution="720p",
+                ),
+                api_key="k",
+            )
+            self.assertEqual(res["mediaId"], "edited-3")
+            # Token 2 must be placed in quota cooldown with refreshed credits=0
+            lb.mark_quota_cooldown.assert_called_once_with(
+                2, "video", credits=0, model=None
+            )
+            self.assertTrue(lb._in_quota_cooldown(2, "video", 0))
+            # Token 3 gets optimistic 12-credit deduction (4s 720p edit)
+            tm.deduct_credits.assert_awaited_once_with(3, 12)
+        finally:
+            api_routes.set_generation_handler(orig_handler)
+
+
 if __name__ == "__main__":
     unittest.main()
