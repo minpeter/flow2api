@@ -23,6 +23,10 @@ try:
 except ImportError:  # pragma: no cover - optional fallback outside Starlette runtime
     anyio = None
 from ..core.logger import debug_logger
+from ..core.memory_trim import (
+    LARGE_BINARY_PAYLOAD_TRIM_THRESHOLD_BYTES,
+    maybe_trim_process_memory,
+)
 from ..core.config import config
 from ..core.monitoring import (
     record_generation_result,
@@ -3502,6 +3506,19 @@ class GenerationHandler:
                     queue_ticket = queue_manager.reserve(
                         queue_lane, **reserve_kwargs
                     )
+                    if (
+                        isinstance(perf_trace, dict)
+                        and getattr(queue_ticket, "max_concurrency", 0) > 0
+                    ):
+                        raw_eff = perf_trace.get("effective_queue_concurrency")
+                        if raw_eff is not None:
+                            perf_trace["effective_queue_concurrency"] = max(
+                                1, min(int(queue_ticket.max_concurrency), int(raw_eff))
+                            )
+                        else:
+                            perf_trace["effective_queue_concurrency"] = int(
+                                queue_ticket.max_concurrency
+                            )
                     if queue_ticket.initial_position > 0:
                         await self._update_request_log_progress(
                             request_log_state,
@@ -3696,6 +3713,28 @@ class GenerationHandler:
                 queue_ticket.release()
             elif queue_ctx is not None:
                 await queue_ctx.__aexit__(None, None, None)
+            _input_binary_bytes = (
+                sum(len(b) for b in images if isinstance(b, (bytes, bytearray)))
+                if images
+                else 0
+            ) + (
+                len(video_bytes)
+                if isinstance(video_bytes, (bytes, bytearray))
+                else 0
+            ) + (
+                sum(
+                    len(b)
+                    for b in source_videos
+                    if isinstance(b, (bytes, bytearray))
+                )
+                if source_videos
+                else 0
+            )
+            if (
+                _input_binary_bytes >= LARGE_BINARY_PAYLOAD_TRIM_THRESHOLD_BYTES
+                or model_config.get("upsample") == "UPSAMPLE_IMAGE_RESOLUTION_4K"
+            ):
+                maybe_trim_process_memory()
 
     async def _run_generation_attempts(
         self,

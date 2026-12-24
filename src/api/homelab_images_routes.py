@@ -436,7 +436,7 @@ async def create_image_generation(
         "images_gen",
         raw_request,
         _exec,
-        request_payload=request.model_dump(exclude_none=True),
+        request_payload_factory=lambda: request.model_dump(exclude_none=True),
     )
 
 
@@ -685,6 +685,8 @@ async def create_image_edit(
             project_name=project_name,
             segment_edits=segment_edits,
         )
+
+    _routes._release_raw_request_body(raw_request)
 
     return await _routes._run_with_idempotency(
         "images_edit", raw_request, _exec_edit, request_payload=idem_payload

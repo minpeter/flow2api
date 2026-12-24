@@ -888,6 +888,8 @@ async def create_openai_video(
         _routes._ACTIVE_VIDEO_JOBS[video_id] = bg
         return JSONResponse(content=_serialize_openai_video_job(task))
 
+    _routes._release_raw_request_body(raw_request)
+
     return await _routes._run_with_idempotency(
         "videos_create", raw_request, _create_job, request_payload=idem_payload
     )

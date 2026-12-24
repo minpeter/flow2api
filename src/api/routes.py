@@ -49,6 +49,10 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from ..core.auth import AuthManager, verify_api_key_flexible
 from ..core.logger import debug_logger
+from ..core.memory_trim import (
+    LARGE_BINARY_PAYLOAD_TRIM_THRESHOLD_BYTES,
+    maybe_trim_process_memory,
+)
 from ..core.monitoring import get_runtime_perf_summary
 from ..core.model_resolver import (
     ASPECT_RATIO_MAP,
@@ -2942,24 +2946,217 @@ def _record_generation_result_cache(
     _GENERATION_RESULTS_CACHE[key] = (now, payload)
 
 
+_LARGE_PAYLOAD_RELEASE_THRESHOLD_BYTES = 65536
+
+
+def _release_raw_request_body(
+    raw_request: Optional[Request],
+    *,
+    min_bytes: int = _LARGE_PAYLOAD_RELEASE_THRESHOLD_BYTES,
+) -> int:
+    """Release Starlette's cached raw HTTP body once parsed & hashed.
+
+    Starlette's Request.is_disconnected() only reads self._receive() and never
+    touches self._body, so clearing oversized bodies prevents multi-hundred-MB
+    JSON payloads from staying pinned across 120-205s generation + queue waits.
+    """
+    if raw_request is None:
+        return 0
+    try:
+        body = getattr(raw_request, "_body", None)
+        if isinstance(body, (bytes, bytearray)) and len(body) >= min_bytes:
+            released = len(body)
+            setattr(raw_request, "_body", b"")
+            return released
+    except Exception:
+        pass
+    return 0
+
+
+def _release_large_gemini_request_media(
+    request: Optional[GeminiGenerateContentRequest],
+    *,
+    min_chars: int = _LARGE_PAYLOAD_RELEASE_THRESHOLD_BYTES,
+) -> int:
+    """Clear oversized inlineData base64 strings after decoding into bytes."""
+    if request is None:
+        return 0
+    released = 0
+    blocks: List[Any] = []
+    contents = getattr(request, "contents", None)
+    if isinstance(contents, list):
+        blocks.extend(contents)
+    sys_inst = getattr(request, "systemInstruction", None)
+    if sys_inst is not None:
+        blocks.append(sys_inst)
+    for block in blocks:
+        parts = getattr(block, "parts", None)
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            inline = getattr(part, "inlineData", None)
+            if inline is None:
+                continue
+            data = getattr(inline, "data", None)
+            if isinstance(data, str) and len(data) >= min_chars:
+                released += len(data)
+                try:
+                    inline.data = ""
+                except Exception:
+                    pass
+    return released
+
+
+def _release_large_openai_request_media(
+    request: Optional[ChatCompletionRequest],
+    *,
+    min_chars: int = _LARGE_PAYLOAD_RELEASE_THRESHOLD_BYTES,
+) -> int:
+    """Clear oversized inline base64 strings from ChatCompletionRequest after decoding."""
+    if request is None:
+        return 0
+    released = 0
+    for attr in ("image", "video"):
+        val = getattr(request, attr, None)
+        if isinstance(val, str) and len(val) >= min_chars:
+            released += len(val)
+            try:
+                setattr(request, attr, "")
+            except Exception:
+                pass
+    messages = getattr(request, "messages", None)
+    if isinstance(messages, list):
+        for msg in messages:
+            content = getattr(msg, "content", None)
+            if not isinstance(content, list):
+                continue
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                img_url = item.get("image_url")
+                if isinstance(img_url, dict):
+                    url_val = img_url.get("url")
+                    if isinstance(url_val, str) and len(url_val) >= min_chars:
+                        released += len(url_val)
+                        img_url["url"] = ""
+                elif isinstance(img_url, str) and len(img_url) >= min_chars:
+                    released += len(img_url)
+                    item["image_url"] = ""
+                for key in ("url", "data", "b64_json", "base64", "image", "video"):
+                    v = item.get(key)
+                    if isinstance(v, str) and len(v) >= min_chars:
+                        released += len(v)
+                        item[key] = ""
+                for inline_key in ("inline_data", "inlineData"):
+                    inline_obj = item.get(inline_key)
+                    if isinstance(inline_obj, dict):
+                        d = inline_obj.get("data")
+                        if isinstance(d, str) and len(d) >= min_chars:
+                            released += len(d)
+                            inline_obj["data"] = ""
+    raw_contents = getattr(request, "contents", None)
+    if isinstance(raw_contents, list):
+        for block in raw_contents:
+            parts = (
+                block.get("parts")
+                if isinstance(block, dict)
+                else getattr(block, "parts", None)
+            )
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if isinstance(part, dict):
+                    for inline_key in ("inlineData", "inline_data"):
+                        inline_obj = part.get(inline_key)
+                        if isinstance(inline_obj, dict):
+                            d = inline_obj.get("data")
+                            if isinstance(d, str) and len(d) >= min_chars:
+                                released += len(d)
+                                inline_obj["data"] = ""
+                else:
+                    inline = getattr(part, "inlineData", None)
+                    d = getattr(inline, "data", None) if inline is not None else None
+                    if isinstance(d, str) and len(d) >= min_chars:
+                        released += len(d)
+                        try:
+                            inline.data = ""
+                        except Exception:
+                            pass
+    return released
+
+
+def _release_normalized_binary_inputs(
+    normalized: Optional[NormalizedGenerationRequest],
+) -> None:
+    """Drop decoded input bytes once generation finishes (before output encoding)."""
+    if normalized is None:
+        return
+    binary_bytes = (
+        sum(len(b) for b in normalized.images if isinstance(b, (bytes, bytearray)))
+        if normalized.images
+        else 0
+    ) + (
+        sum(
+            len(b)
+            for b in normalized.source_videos
+            if isinstance(b, (bytes, bytearray))
+        )
+        if normalized.source_videos
+        else 0
+    ) + (
+        len(normalized.video_bytes)
+        if isinstance(normalized.video_bytes, (bytes, bytearray))
+        else 0
+    )
+    normalized.images = None
+    normalized.source_videos = None
+    normalized.video_bytes = None
+    if binary_bytes >= LARGE_BINARY_PAYLOAD_TRIM_THRESHOLD_BYTES:
+        maybe_trim_process_memory()
+
+
 async def _run_with_idempotency(
     scope: str,
     raw_request: Optional[Request],
     executor,
     *,
     request_payload: Any = None,
+    request_payload_factory: Any = None,
+    on_payload_hashed: Any = None,
 ) -> JSONResponse:
     """Execute a JSON endpoint with SQLite-backed Idempotency-Key / X-Flow-Request-ID deduplication,
     payload-hash conflict detection (409 Conflict), and in-flight coalescing."""
     idem_key = _get_idempotency_key(raw_request)
     if not idem_key:
+        request_payload = None
+        request_payload_factory = None
+        if callable(on_payload_hashed):
+            try:
+                on_payload_hashed()
+            except Exception:
+                pass
+        on_payload_hashed = None
         resp = await executor()
         return resp
 
     cache_key = f"{scope}:{idem_key}"
-    request_hash = await _compute_idempotency_request_hash(
-        scope, request_payload, raw_request
+    payload_for_hash = (
+        request_payload_factory()
+        if (request_payload is None and callable(request_payload_factory))
+        else request_payload
     )
+    request_hash = await _compute_idempotency_request_hash(
+        scope, payload_for_hash, raw_request
+    )
+    payload_for_hash = None
+    request_payload = None
+    request_payload_factory = None
+    if callable(on_payload_hashed):
+        try:
+            on_payload_hashed()
+        except Exception:
+            pass
+    on_payload_hashed = None
     now = time.monotonic()
     _prune_idempotency_caches(now)
 
@@ -3224,7 +3421,12 @@ async def create_chat_completion(
 
         request_base_url = _get_request_base_url(raw_request)
 
+        def _release_chat_inputs() -> None:
+            _release_large_openai_request_media(request)
+            _release_raw_request_body(raw_request)
+
         if request.stream:
+            _release_chat_inputs()
             return await _build_tracked_sse_response(
                 _iterate_openai_stream(
                     normalized, request_base_url, raw_request=raw_request
@@ -3234,8 +3436,8 @@ async def create_chat_completion(
             )
 
         async def _execute_non_stream() -> JSONResponse:
-            payload = _parse_handler_result(
-                await _collect_non_stream_result(
+            try:
+                raw_result = await _collect_non_stream_result(
                     normalized.model,
                     normalized.prompt,
                     normalized.images,
@@ -3258,7 +3460,9 @@ async def create_chat_completion(
                     reference_audio_ids=normalized.reference_audio_ids,
                     raw_request=raw_request,
                 )
-            )
+            finally:
+                _release_normalized_binary_inputs(normalized)
+            payload = _parse_handler_result(raw_result)
             _expand_image_choices(payload, normalized)
             if isinstance(payload, dict) and "error" not in payload and payload.get("id"):
                 _record_generation_result_cache(str(payload["id"]), payload)
@@ -3268,7 +3472,8 @@ async def create_chat_completion(
             "chat",
             raw_request,
             _execute_non_stream,
-            request_payload=request.model_dump(exclude_none=True),
+            request_payload_factory=lambda: request.model_dump(exclude_none=True),
+            on_payload_hashed=_release_chat_inputs,
         )
 
     except HTTPException:
@@ -3311,33 +3516,39 @@ async def generate_content(
 
         request_base_url = _get_request_base_url(raw_request)
 
+        def _release_gemini_inputs() -> None:
+            _release_large_gemini_request_media(request)
+            _release_raw_request_body(raw_request)
+
         async def _execute_gemini() -> JSONResponse:
-            payload = _enrich_payload_with_direct_url(
-                _parse_handler_result(
-                    await _collect_non_stream_result(
-                        normalized.model,
-                        normalized.prompt,
-                        normalized.images,
-                        base_url_override=request_base_url,
-                        video_media_id=normalized.video_media_id,
-                        source_videos=normalized.source_videos,
-                        thinking_level=normalized.thinking_level,
-                        segment_edits=normalized.segment_edits,
-                        aspect_ratio_override=normalized.aspect_ratio_override,
-                        count=normalized.count,
-                        image_count=normalized.image_count,
-                        seed=normalized.seed,
-                        video_bytes=normalized.video_bytes,
-                        video_mime_type=normalized.video_mime_type,
-                        video_duration_seconds=normalized.video_duration_seconds,
-                        requested_model=normalized.requested_model,
-                        project_id_override=normalized.project_id,
-                        project_name_override=normalized.project_name,
-                        character_ids=normalized.character_ids,
-                        reference_audio_ids=normalized.reference_audio_ids,
-                        raw_request=raw_request,
-                    )
+            try:
+                raw_result = await _collect_non_stream_result(
+                    normalized.model,
+                    normalized.prompt,
+                    normalized.images,
+                    base_url_override=request_base_url,
+                    video_media_id=normalized.video_media_id,
+                    source_videos=normalized.source_videos,
+                    thinking_level=normalized.thinking_level,
+                    segment_edits=normalized.segment_edits,
+                    aspect_ratio_override=normalized.aspect_ratio_override,
+                    count=normalized.count,
+                    image_count=normalized.image_count,
+                    seed=normalized.seed,
+                    video_bytes=normalized.video_bytes,
+                    video_mime_type=normalized.video_mime_type,
+                    video_duration_seconds=normalized.video_duration_seconds,
+                    requested_model=normalized.requested_model,
+                    project_id_override=normalized.project_id,
+                    project_name_override=normalized.project_name,
+                    character_ids=normalized.character_ids,
+                    reference_audio_ids=normalized.reference_audio_ids,
+                    raw_request=raw_request,
                 )
+            finally:
+                _release_normalized_binary_inputs(normalized)
+            payload = _enrich_payload_with_direct_url(
+                _parse_handler_result(raw_result)
             )
             if "error" in payload:
                 return _build_gemini_error_response_from_handler(payload)
@@ -3351,10 +3562,11 @@ async def generate_content(
             "gemini_gen",
             raw_request,
             _execute_gemini,
-            request_payload={
+            request_payload_factory=lambda: {
                 "model": model,
                 **request.model_dump(exclude_none=True),
             },
+            on_payload_hashed=_release_gemini_inputs,
         )
 
     except HTTPException as exc:
@@ -3404,6 +3616,8 @@ async def stream_generate_content(
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
         request_base_url = _get_request_base_url(raw_request)
+        _release_large_gemini_request_media(request)
+        _release_raw_request_body(raw_request)
 
         return await _build_tracked_sse_response(
             _iterate_gemini_stream(
