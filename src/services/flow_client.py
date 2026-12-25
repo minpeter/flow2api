@@ -5417,6 +5417,31 @@ class _FlowClientBase(FlowFrontendMixin):
             - remote_browser 模式: browser_id 为远程 session_id
             - 其他模式: browser_id 为 None
         """
+        started_at = time.monotonic()
+        try:
+            return await self._get_recaptcha_token_impl(
+                project_id=project_id,
+                action=action,
+                token_id=token_id,
+                website_url=website_url,
+                method_override=method_override,
+            )
+        finally:
+            try:
+                from ..core.monitoring import record_recaptcha_duration
+
+                record_recaptcha_duration(action, time.monotonic() - started_at)
+            except Exception:
+                pass
+
+    async def _get_recaptcha_token_impl(
+        self,
+        project_id: str,
+        action: str = "IMAGE_GENERATION",
+        token_id: Optional[int] = None,
+        website_url: Optional[str] = None,
+        method_override: Optional[str] = None,
+    ) -> tuple[Optional[str], Optional[Union[int, str]]]:
         captcha_method = method_override or config.captcha_method
         previous = self._get_captcha_request_context()
         if previous.get("method") == "browser" and previous.get("owner") is asyncio.current_task():

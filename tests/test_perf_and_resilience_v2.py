@@ -1580,5 +1580,189 @@ class TestMonitoringInflightIncludesLoadBalancerPending(unittest.IsolatedAsyncio
         self.assertEqual(monitoring.VIDEO_INFLIGHT_TOTAL._value.get(), 0.0)
 
 
+class TestCentralizedRecaptchaAndVideoWafMetrics(unittest.IsolatedAsyncioTestCase):
+    async def test_get_recaptcha_token_records_duration_for_all_actions_without_double_counting(self):
+        from src.services.flow_client import FlowClient
+
+        client = FlowClient(proxy_manager=None)
+        with patch.object(
+            client,
+            "_get_recaptcha_token_impl",
+            new=AsyncMock(return_value=("rc-tok", "browser:0:lease-1")),
+        ), patch("src.core.monitoring.record_recaptcha_duration") as mock_rec:
+            for action in ("IMAGE_GENERATION", "UPLOAD_IMAGE", "VIDEO_GENERATION", "AUDIO_GENERATION"):
+                tok, bid = await client._get_recaptcha_token(
+                    "proj-1", action=action, token_id=1
+                )
+                self.assertEqual(tok, "rc-tok")
+                self.assertEqual(bid, "browser:0:lease-1")
+
+        self.assertEqual(mock_rec.call_count, 4)
+        recorded_actions = [c.args[0] for c in mock_rec.call_args_list]
+        self.assertEqual(
+            recorded_actions,
+            ["IMAGE_GENERATION", "UPLOAD_IMAGE", "VIDEO_GENERATION", "AUDIO_GENERATION"],
+        )
+        for c in mock_rec.call_args_list:
+            self.assertGreaterEqual(c.args[1], 0.0)
+
+        # Calling upsample_image must now record IMAGE_GENERATION duration once
+        with patch.object(
+            client,
+            "_get_recaptcha_token_impl",
+            new=AsyncMock(return_value=("rc-tok", None)),
+        ), patch.object(
+            client, "_frontend_cookie", new=AsyncMock(return_value="cookie=1")
+        ), patch.object(
+            client,
+            "_current_rpc",
+            new=AsyncMock(return_value={"media": [{"url": "https://example.com/2k.jpg"}]}),
+        ), patch.object(
+            client,
+            "_find_media_url",
+            return_value="https://example.com/2k.jpg",
+        ), patch("src.core.monitoring.record_recaptcha_duration") as mock_upsample_rec:
+            url = await client.upsample_image(
+                at="at-1",
+                project_id="proj-1",
+                media_id="media-1",
+                target_resolution="UPSAMPLE_IMAGE_RESOLUTION_2K",
+                token_id=1,
+                google_cookies="cookie=1",
+            )
+        self.assertEqual(url, "https://example.com/2k.jpg")
+        mock_upsample_rec.assert_called_once()
+        self.assertEqual(mock_upsample_rec.call_args.args[0], "IMAGE_GENERATION")
+
+        # Calling generate_image must record IMAGE_GENERATION exactly once (no double count)
+        with patch.object(
+            client,
+            "_get_recaptcha_token_impl",
+            new=AsyncMock(return_value=("rc-tok", None)),
+        ), patch.object(
+            client, "_frontend_cookie", new=AsyncMock(return_value="cookie=1")
+        ), patch.object(
+            client,
+            "_build_frontend_image_generation_argument",
+            return_value=["arg"],
+        ), patch.object(
+            client, "_current_rpc", new=AsyncMock(return_value={"ok": True})
+        ), patch.object(
+            client,
+            "_resolve_frontend_image_generation_response",
+            new=AsyncMock(return_value={"media": []}),
+        ), patch("src.core.monitoring.record_recaptcha_duration") as mock_gen_rec:
+            await client.generate_image(
+                at="at-1",
+                project_id="proj-1",
+                prompt="hello",
+                model_name="GEM_PIX_2",
+                aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+                token_id=1,
+                google_cookies="cookie=1",
+            )
+        mock_gen_rec.assert_called_once()
+        self.assertEqual(mock_gen_rec.call_args.args[0], "IMAGE_GENERATION")
+
+    async def test_video_generation_records_waf_retry_recovery_and_exhaustion(self):
+        from src.services.flow_client import FlowClient
+
+        client = FlowClient(proxy_manager=None)
+        waf_exc = RuntimeError("PUBLIC_ERROR_UNUSUAL_ACTIVITY")
+
+        # Case 1: WAF on attempt 1, recovers on attempt 2 -> recovered=True
+        with patch.object(
+            client, "_frontend_cookie", new=AsyncMock(return_value="cookie=1")
+        ), patch.object(
+            client, "_get_recaptcha_token", new=AsyncMock(return_value=("rc-tok", None))
+        ), patch.object(
+            client,
+            "_build_frontend_video_generation_argument",
+            return_value=("rpcId", ["arg"]),
+        ), patch.object(
+            client,
+            "_current_rpc",
+            new=AsyncMock(side_effect=[waf_exc, {"ok": True}]),
+        ), patch.object(
+            client,
+            "_normalize_frontend_video_submission",
+            return_value={"operations": [{"operation": {"name": "op-1"}}]},
+        ), patch.object(
+            client, "_handle_retryable_generation_error", new=AsyncMock(return_value=True)
+        ), patch("src.core.monitoring.record_waf_retry") as mock_waf:
+            res = await client._current_generate_video(
+                project_id="proj-v",
+                prompt="test",
+                model_key="veo_3_1_t2v_fast_ultra",
+                aspect_ratio="VIDEO_ASPECT_RATIO_LANDSCAPE",
+                mode="text",
+                token_id=1,
+                token_video_concurrency=1,
+                google_cookies="cookie=1",
+            )
+        self.assertIn("operations", res)
+        mock_waf.assert_called_once_with("video", recovered=True)
+
+        # Case 2: WAF exhausts retries -> recovered=False
+        with patch.object(
+            client, "_frontend_cookie", new=AsyncMock(return_value="cookie=1")
+        ), patch.object(
+            client, "_get_recaptcha_token", new=AsyncMock(return_value=("rc-tok", None))
+        ), patch.object(
+            client,
+            "_build_frontend_video_generation_argument",
+            return_value=("rpcId", ["arg"]),
+        ), patch.object(
+            client, "_current_rpc", new=AsyncMock(side_effect=waf_exc)
+        ), patch.object(
+            client, "_notify_browser_captcha_error", new=AsyncMock()
+        ), patch.object(
+            client, "_handle_retryable_generation_error", new=AsyncMock(return_value=True)
+        ), patch("src.core.monitoring.record_waf_retry") as mock_waf_fail:
+            with self.assertRaises(RuntimeError):
+                await client._current_generate_video(
+                    project_id="proj-v",
+                    prompt="test",
+                    model_key="veo_3_1_t2v_fast_ultra",
+                    aspect_ratio="VIDEO_ASPECT_RATIO_LANDSCAPE",
+                    mode="text",
+                    token_id=1,
+                    token_video_concurrency=1,
+                    google_cookies="cookie=1",
+                )
+        mock_waf_fail.assert_called_once_with("video", recovered=False)
+
+    async def test_image_generation_records_waf_retry_false_when_handler_stops_retrying(self):
+        from src.services.flow_client import FlowClient
+
+        client = FlowClient(proxy_manager=None)
+        waf_exc = RuntimeError("PUBLIC_ERROR_UNUSUAL_ACTIVITY")
+
+        with patch.object(
+            client, "_frontend_cookie", new=AsyncMock(return_value="cookie=1")
+        ), patch.object(
+            client, "_get_recaptcha_token", new=AsyncMock(return_value=("rc-tok", None))
+        ), patch.object(
+            client,
+            "_build_frontend_image_generation_argument",
+            return_value=["arg"],
+        ), patch.object(
+            client, "_current_rpc", new=AsyncMock(side_effect=waf_exc)
+        ), patch.object(
+            client, "_handle_retryable_generation_error", new=AsyncMock(return_value=False)
+        ), patch("src.core.monitoring.record_waf_retry") as mock_waf_img:
+            with self.assertRaises(RuntimeError):
+                await client.generate_image(
+                    at="at-1",
+                    project_id="proj-i",
+                    prompt="test",
+                    model_name="GEM_PIX_2",
+                    aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+                    token_id=1,
+                    google_cookies="cookie=1",
+                )
+        mock_waf_img.assert_called_once_with("image", recovered=False)
+
+
 if __name__ == "__main__":
     unittest.main()

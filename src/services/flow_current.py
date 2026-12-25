@@ -759,7 +759,6 @@ class CurrentFlowClientMixin:
         mime_type = self._detect_image_mime_type(image_bytes)
         extension = "png" if "png" in mime_type else "jpg"
         filename = f"flow2api_{uuid.uuid4().hex[:12]}.{extension}"
-        upload_captcha_started_at = time.time()
         recaptcha_token, browser_id = await self._get_recaptcha_token(
             normalized_project_id,
             action="UPLOAD_IMAGE",
@@ -768,12 +767,6 @@ class CurrentFlowClientMixin:
                 normalized_project_id
             ),
         )
-        try:
-            from ..core.monitoring import record_recaptcha_duration
-
-            record_recaptcha_duration("UPLOAD_IMAGE", time.time() - upload_captcha_started_at)
-        except Exception:
-            pass
         is_lease_ref = isinstance(browser_id, str) and ":lease-" in browser_id
         if not recaptcha_token:
             try:
@@ -1140,12 +1133,6 @@ class CurrentFlowClientMixin:
                 )
                 captcha_elapsed = time.time() - captcha_started_at
                 attempt["recaptcha_ms"] = int(captcha_elapsed * 1000)
-                try:
-                    from ..core.monitoring import record_recaptcha_duration
-
-                    record_recaptcha_duration("IMAGE_GENERATION", captcha_elapsed)
-                except Exception:
-                    pass
                 attempt["recaptcha_ok"] = bool(token)
                 if not token:
                     raise RuntimeError("Failed to obtain reCAPTCHA token")
@@ -1306,18 +1293,19 @@ class CurrentFlowClientMixin:
                 retry_handler = getattr(
                     self, "_handle_retryable_generation_error", None
                 )
+                should_retry = True
                 if retry_handler is not None:
-                    should_retry = await retry_handler(
-                        error,
-                        retry_attempt,
-                        max_retries,
-                        browser_id,
-                        project_id,
-                        "Personal image generation",
+                    should_retry = bool(
+                        await retry_handler(
+                            error,
+                            retry_attempt,
+                            max_retries,
+                            browser_id,
+                            project_id,
+                            "Personal image generation",
+                        )
                     )
-                    if not should_retry:
-                        raise
-                if retry_attempt >= max_retries - 1:
+                if not should_retry or retry_attempt >= max_retries - 1:
                     if any(
                         "unusual_activity" in str(prev.get("error") or "").lower()
                         for prev in trace["generation_attempts"]
@@ -2199,6 +2187,13 @@ class CurrentFlowClientMixin:
                     timeout=max(self._get_video_submit_timeout(), 90),
                 )
                 submission_succeeded = True
+                if unusual_activity_hits > 0:
+                    try:
+                        from ..core.monitoring import record_waf_retry
+
+                        record_waf_retry("video", recovered=True)
+                    except Exception:
+                        pass
                 return self._normalize_frontend_video_submission(
                     payload,
                     project_id=project_id,
@@ -2228,12 +2223,19 @@ class CurrentFlowClientMixin:
                 retry_handler = getattr(
                     self, "_handle_retryable_generation_error", None
                 )
-                if retry_handler is None:
-                    if retry_attempt >= max_retries - 1:
-                        raise
-                    continue
                 if "public_error_unusual_activity" in error_text:
                     unusual_activity_hits += 1
+                if retry_handler is None:
+                    if retry_attempt >= max_retries - 1:
+                        if unusual_activity_hits > 0:
+                            try:
+                                from ..core.monitoring import record_waf_retry
+
+                                record_waf_retry("video", recovered=False)
+                            except Exception:
+                                pass
+                        raise
+                    continue
                 if (
                     retry_attempt >= max_retries - 1
                     or unusual_activity_hits > UNUSUAL_ACTIVITY_SAME_TOKEN_RETRIES
@@ -2246,6 +2248,13 @@ class CurrentFlowClientMixin:
                         or str(error)[:120],
                         error_message=str(error),
                     )
+                    if unusual_activity_hits > 0:
+                        try:
+                            from ..core.monitoring import record_waf_retry
+
+                            record_waf_retry("video", recovered=False)
+                        except Exception:
+                            pass
                     raise
                 should_retry = await retry_handler(
                     error,
@@ -2256,6 +2265,13 @@ class CurrentFlowClientMixin:
                     "[VIDEO] ",
                 )
                 if not should_retry:
+                    if unusual_activity_hits > 0:
+                        try:
+                            from ..core.monitoring import record_waf_retry
+
+                            record_waf_retry("video", recovered=False)
+                        except Exception:
+                            pass
                     raise
             finally:
                 if isinstance(browser_id, str) and ":lease-" in browser_id:
