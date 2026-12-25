@@ -297,13 +297,14 @@ def _get_upload_concurrency() -> int:
         try:
             value = int(str(raw).strip())
         except ValueError:
-            return 4
+            return 6
         return max(1, min(8, value))
-    # Default 4 concurrent HTTP uploads per request. In browser warm-tab mode,
-    # flow_current.upload_image() releases the browser slot right after the ~0.8s
-    # reCAPTCHA solve (before the 10-15s curl_cffi HTTP upload) and _select_browser_id()
-    # waits on the token's own busy slot, pipelining warm-tab solves + parallel HTTP uploads.
-    return 4
+    # Default 6 concurrent HTTP uploads per request (covers 5-6 reference image batches
+    # in a single wave instead of stalling image #5 behind wave 1's 7-10s HTTP upload).
+    # In browser warm-tab mode, flow_current.upload_image() releases the browser slot
+    # right after the ~0.6s reCAPTCHA solve and _select_browser_id() serializes warm-tab
+    # solves on the token's own slot, pipelining reCAPTCHA + parallel HTTP uploads.
+    return 6
 
 
 def _should_fallback_from_native_2k(exc: Exception) -> bool:

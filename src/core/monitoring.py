@@ -590,6 +590,17 @@ async def update_main_runtime_metrics(
     total_today_errors = 0
     total_image_inflight = 0
     total_video_inflight = 0
+    lb_image_pending: dict[int, int] = {}
+    lb_video_pending: dict[int, int] = {}
+    if load_balancer is not None and hasattr(load_balancer, "get_pending_snapshot"):
+        try:
+            snap = load_balancer.get_pending_snapshot()
+            if hasattr(snap, "__await__"):
+                snap = await snap
+            if isinstance(snap, tuple) and len(snap) == 2:
+                lb_image_pending, lb_video_pending = snap
+        except Exception:
+            lb_image_pending, lb_video_pending = {}, {}
 
     for row in rows:
         token_id = str(row.get("id") or "")
@@ -635,13 +646,16 @@ async def update_main_runtime_metrics(
 
         image_inflight = 0
         video_inflight = 0
+        tid_int = int(token_id)
         if concurrency_manager is not None:
             image_inflight = int(
-                await concurrency_manager.get_image_inflight(int(token_id))
+                await concurrency_manager.get_image_inflight(tid_int)
             )
             video_inflight = int(
-                await concurrency_manager.get_video_inflight(int(token_id))
+                await concurrency_manager.get_video_inflight(tid_int)
             )
+        image_inflight += max(0, int(lb_image_pending.get(tid_int, 0)))
+        video_inflight += max(0, int(lb_video_pending.get(tid_int, 0)))
         total_image_inflight += image_inflight
         total_video_inflight += video_inflight
 

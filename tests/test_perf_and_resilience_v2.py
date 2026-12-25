@@ -522,13 +522,13 @@ class TestWarmTabContentionIdleReaperAndAtPrewarm(unittest.IsolatedAsyncioTestCa
             os.environ.pop("FLOW2API_UPLOAD_CONCURRENCY", None)
             with patch.object(gh.config, "_config", {"captcha": {"captcha_method": "browser"}}):
                 with patch.dict(os.environ, {"FLOW2API_BROWSER_WARM_TAB_ENABLED": "true"}):
-                    self.assertEqual(gh._get_upload_concurrency(), 4)
+                    self.assertEqual(gh._get_upload_concurrency(), 6)
                 with patch.dict(os.environ, {"FLOW2API_BROWSER_WARM_TAB_ENABLED": "false"}):
-                    self.assertEqual(gh._get_upload_concurrency(), 4)
+                    self.assertEqual(gh._get_upload_concurrency(), 6)
                 with patch.dict(os.environ, {"FLOW2API_UPLOAD_CONCURRENCY": "2"}):
                     self.assertEqual(gh._get_upload_concurrency(), 2)
             with patch.object(gh.config, "_config", {"captcha": {"captcha_method": "yescaptcha"}}):
-                self.assertEqual(gh._get_upload_concurrency(), 4)
+                self.assertEqual(gh._get_upload_concurrency(), 6)
 
         # Verify L1 project affinity returns the warmest cached project for the chosen token
         gh._UPLOADED_IMAGE_CACHE.clear()
@@ -1526,6 +1526,58 @@ class TestBrowserViewportCapping(unittest.TestCase):
         ):
             candidates = TokenBrowser._resolve_candidate_resolutions()
             self.assertEqual(candidates, [(900, 650)])
+
+
+class TestMonitoringInflightIncludesLoadBalancerPending(unittest.IsolatedAsyncioTestCase):
+    async def test_update_main_runtime_metrics_includes_load_balancer_pending(self):
+        from src.core import monitoring
+        from src.services.concurrency_manager import ConcurrencyManager
+        from src.services.load_balancer import LoadBalancer
+
+        cm = ConcurrencyManager()
+        lb = LoadBalancer(token_manager=MagicMock(), concurrency_manager=cm)
+        # Simulate track_pending=True (reserve=False) active requests plus 1 reserved slot
+        await lb._add_pending(1, True, False)
+        await lb._add_pending(1, True, False)
+        await lb._add_pending(2, False, True)
+        await cm.acquire_image(2)
+
+        fake_db = MagicMock()
+        fake_db.get_all_tokens_with_stats = AsyncMock(
+            return_value=[
+                {"id": 1, "is_active": True, "at": "at1", "credits": 100},
+                {"id": 2, "is_active": True, "at": "at2", "credits": 200},
+            ]
+        )
+        fake_db.get_dashboard_stats = AsyncMock(return_value={})
+        fake_db.get_quota_telemetry_summary = AsyncMock(return_value={})
+
+        await monitoring.update_main_runtime_metrics(
+            fake_db, concurrency_manager=cm, load_balancer=lb
+        )
+
+        self.assertEqual(monitoring.IMAGE_INFLIGHT_TOTAL._value.get(), 3.0)
+        self.assertEqual(monitoring.VIDEO_INFLIGHT_TOTAL._value.get(), 1.0)
+        self.assertEqual(
+            monitoring.TOKEN_IMAGE_INFLIGHT.labels(token_id="1")._value.get(), 2.0
+        )
+        self.assertEqual(
+            monitoring.TOKEN_IMAGE_INFLIGHT.labels(token_id="2")._value.get(), 1.0
+        )
+        self.assertEqual(
+            monitoring.TOKEN_VIDEO_INFLIGHT.labels(token_id="2")._value.get(), 1.0
+        )
+
+        # Release pending and confirm metrics return cleanly to reserved-only baseline
+        await lb.release_pending(1, for_image_generation=True)
+        await lb.release_pending(1, for_image_generation=True)
+        await lb.release_pending(2, for_video_generation=True)
+        await cm.release_image(2)
+        await monitoring.update_main_runtime_metrics(
+            fake_db, concurrency_manager=cm, load_balancer=lb
+        )
+        self.assertEqual(monitoring.IMAGE_INFLIGHT_TOTAL._value.get(), 0.0)
+        self.assertEqual(monitoring.VIDEO_INFLIGHT_TOTAL._value.get(), 0.0)
 
 
 if __name__ == "__main__":

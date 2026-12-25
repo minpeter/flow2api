@@ -974,6 +974,14 @@ class LoadBalancer:
                 return max(0, int(self._video_pending.get(token_id, 0)))
             return 0
 
+    async def get_pending_snapshot(self) -> tuple[dict[int, int], dict[int, int]]:
+        """Return a shallow snapshot of active per-token pending (image, video) counts."""
+        async with self._pending_lock:
+            return (
+                {int(k): max(0, int(v)) for k, v in self._image_pending.items() if int(v or 0) > 0},
+                {int(k): max(0, int(v)) for k, v in self._video_pending.items() if int(v or 0) > 0},
+            )
+
     async def _add_pending(
         self, token_id: int, for_image_generation: bool, for_video_generation: bool
     ):

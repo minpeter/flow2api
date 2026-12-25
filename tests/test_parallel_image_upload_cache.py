@@ -174,7 +174,43 @@ class ParallelImageUploadCacheTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"FLOW2API_UPLOAD_CONCURRENCY": "99"}):
             self.assertEqual(gh._get_upload_concurrency(), 8)
         with patch.dict(os.environ, {"FLOW2API_UPLOAD_CONCURRENCY": "invalid"}):
-            self.assertEqual(gh._get_upload_concurrency(), 4)
+            self.assertEqual(gh._get_upload_concurrency(), 6)
+
+    async def test_five_reference_images_upload_in_single_default_wave(self):
+        images = [f"five-wave-image-{i}".encode("utf-8") for i in range(5)]
+        active = 0
+        peak_active = 0
+        all_five_entered = asyncio.Event()
+
+        async def fake_upload(at, image_bytes, aspect_ratio, **kwargs):
+            nonlocal active, peak_active
+            active += 1
+            peak_active = max(peak_active, active)
+            if active == 5:
+                all_five_entered.set()
+            try:
+                await asyncio.wait_for(all_five_entered.wait(), timeout=2.0)
+                return f"mid-{image_bytes.decode('utf-8')}"
+            finally:
+                active -= 1
+
+        handler = _make_handler(db=self.db)
+        handler.flow_client.upload_image = AsyncMock(side_effect=fake_upload)
+        token = _make_token(1, "proj-five-wave")
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FLOW2API_UPLOAD_CONCURRENCY", None)
+            media_ids, hits, misses = await handler._upload_images_parallel(
+                token=token,
+                project_id="proj-five-wave",
+                images=images,
+                aspect_ratio="IMAGE_ASPECT_RATIO_SQUARE",
+            )
+
+        self.assertEqual(peak_active, 5)
+        self.assertEqual(hits, 0)
+        self.assertEqual(misses, 5)
+        self.assertEqual(media_ids, [f"mid-five-wave-image-{i}" for i in range(5)])
 
     async def test_l1_cache_hit_and_token_project_isolation(self):
         counter = 0
