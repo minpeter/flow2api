@@ -1764,5 +1764,108 @@ class TestCentralizedRecaptchaAndVideoWafMetrics(unittest.IsolatedAsyncioTestCas
         mock_waf_img.assert_called_once_with("image", recovered=False)
 
 
+class TestBrowserWarmTabRouteAndAboutGuard(unittest.IsolatedAsyncioTestCase):
+    async def test_prepare_flow_runtime_page_skips_route_interception_for_non_chat_actions(self):
+        tb = TokenBrowser(0, "/tmp/test-no-route-slot-0", db=None)
+        fake_page = SimpleNamespace(
+            url="https://flow.google.com/project/proj-1",
+            route=AsyncMock(),
+            goto=AsyncMock(),
+            evaluate=AsyncMock(return_value="complete"),
+            bring_to_front=AsyncMock(),
+            mouse=SimpleNamespace(move=AsyncMock(), wheel=AsyncMock()),
+        )
+        tb._wait_for_enterprise_ready = AsyncMock(return_value=True)
+        tb._capture_page_fingerprint = AsyncMock()
+
+        with patch("src.services.browser_captcha._resolve_flow_page_warmup_seconds", return_value=0.0):
+            ready = await tb._prepare_flow_runtime_page(
+                fake_page, "proj-1", "site-key", "IMAGE_GENERATION"
+            )
+
+        self.assertTrue(ready)
+        fake_page.route.assert_not_awaited()
+
+    async def test_prepare_flow_runtime_page_registers_scoped_streamchat_route_for_chat(self):
+        tb = TokenBrowser(0, "/tmp/test-chat-route-slot-0", db=None)
+        fake_page = SimpleNamespace(
+            url="https://flow.google.com/project/proj-1",
+            route=AsyncMock(),
+            goto=AsyncMock(),
+            evaluate=AsyncMock(return_value="complete"),
+            bring_to_front=AsyncMock(),
+            mouse=SimpleNamespace(move=AsyncMock(), wheel=AsyncMock()),
+        )
+        tb._wait_for_enterprise_ready = AsyncMock(return_value=True)
+        tb._capture_page_fingerprint = AsyncMock()
+
+        with patch("src.services.browser_captcha._resolve_flow_page_warmup_seconds", return_value=0.0):
+            ready = await tb._prepare_flow_runtime_page(
+                fake_page, "proj-1", "site-key", "CHAT_GENERATION"
+            )
+
+        self.assertTrue(ready)
+        fake_page.route.assert_awaited_once()
+        pattern, handler = fake_page.route.await_args.args
+        self.assertIsNotNone(
+            pattern.search("https://flow.google.com/_/AiSandboxAngularFrontend/data/StreamChat?foo=1")
+        )
+        self.assertIsNone(
+            pattern.search("https://flow.google.com/static/main.js")
+        )
+
+        # Verify POST StreamChat is captured & aborted
+        chat_route = SimpleNamespace(
+            request=SimpleNamespace(
+                method="POST",
+                url="https://flow.google.com/_/AiSandboxAngularFrontend/data/StreamChat",
+                post_data="f.req=payload",
+            ),
+            abort=AsyncMock(),
+            continue_=AsyncMock(),
+        )
+        await handler(chat_route)
+        self.assertEqual(tb._harvest_streamchat_post, "f.req=payload")
+        chat_route.abort.assert_awaited_once()
+        chat_route.continue_.assert_not_awaited()
+
+        # Verify errors in closed route are safely swallowed
+        closed_route = SimpleNamespace(
+            request=SimpleNamespace(
+                method="GET",
+                url="https://flow.google.com/_/AiSandboxAngularFrontend/data/StreamChat",
+                post_data=None,
+            ),
+            abort=AsyncMock(),
+            continue_=AsyncMock(side_effect=RuntimeError("Target closed")),
+        )
+        await handler(closed_route)
+
+    async def test_execute_captcha_returns_token_but_closes_about_marketing_page(self):
+        tb = TokenBrowser(1, "/tmp/test-about-solve-slot-1", db=None)
+        fake_page = SimpleNamespace(
+            url="https://flow.google.com/about",
+            is_closed=lambda: False,
+            add_init_script=AsyncMock(),
+            evaluate=AsyncMock(return_value={"ok": True, "token": "tok-about-123"}),
+            close=AsyncMock(),
+        )
+        fake_context = SimpleNamespace(new_page=AsyncMock(return_value=fake_page))
+        tb._apply_browser_environment_patch = AsyncMock()
+        tb._prepare_flow_runtime_page = AsyncMock(return_value=True)
+
+        token = await tb._execute_captcha(
+            fake_context,
+            "proj-1",
+            "site-key",
+            "IMAGE_GENERATION",
+            token_id=1,
+        )
+
+        self.assertEqual(token, "tok-about-123")
+        self.assertIsNone(tb._warm_page)
+        fake_page.close.assert_awaited_once()
+
+
 if __name__ == "__main__":
     unittest.main()

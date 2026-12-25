@@ -631,6 +631,16 @@ class TokenBrowser:
                     f"[BrowserCaptcha] Token-{self.token_id} closed warm tab (reason={reason})"
                 )
 
+    @staticmethod
+    def _is_about_marketing_page(page: Any, project_id: str) -> bool:
+        if not str(project_id or "").strip():
+            return False
+        final_url = getattr(page, "url", None)
+        if not isinstance(final_url, str) or not final_url:
+            return False
+        final_path = urlparse(final_url).path.rstrip("/")
+        return final_path == "/about" or final_path.startswith("/about/")
+
     def _is_warm_page_reusable(
         self,
         project_id: str,
@@ -1659,10 +1669,10 @@ class TokenBrowser:
     ) -> bool:
         """打开真实 Flow 页面并完成页面预热。
 
-        页面级注册 route：捕获页面自身发出的 StreamChat 请求（harvest
-        打码数据源，见 _execute_captcha），其余请求一律直通，不干预页面
-        原生加载行为。route 挂在 page 上，页面关闭后自动清理，不影响
-        共享 context。
+        仅在 CHAT_GENERATION 动作下注册页面级 StreamChat route（harvest
+        打码数据源，见 _execute_captcha）；图片/视频/上传及 Warm Tab 预热
+        不启用 CDP Fetch 拦截，避免页面资源和常驻 Warm Tab 后台请求经由
+        Playwright/Python 往返转发。
         """
         primary_host = (
             "https://www.recaptcha.net"
@@ -1675,33 +1685,36 @@ class TokenBrowser:
             else "https://www.recaptcha.net"
         )
 
-        async def _harvest_stream_route(route):
-            try:
-                request = route.request
-                if (
-                    self._harvest_streamchat_post is None
-                    and request.method == "POST"
-                    and "StreamChat" in request.url
-                ):
-                    self._harvest_streamchat_post = request.post_data or ""
-                    await route.abort()
-                    return
-                await route.continue_()
-            except Exception:
-                await route.continue_()
+        normalized_action = str(action or "").strip().upper()
+        if normalized_action == "CHAT_GENERATION":
+            async def _harvest_stream_route(route):
+                try:
+                    request = route.request
+                    if (
+                        self._harvest_streamchat_post is None
+                        and request.method == "POST"
+                        and "StreamChat" in request.url
+                    ):
+                        self._harvest_streamchat_post = request.post_data or ""
+                        await route.abort()
+                        return
+                    await route.continue_()
+                except Exception:
+                    try:
+                        await route.continue_()
+                    except Exception:
+                        pass
 
-        try:
-            await page.route(
-                # 注意：Playwright glob 中单个 * 不跨越路径分隔符，
-                # StreamChat 的路径有多层目录（/_/AiSandboxAngularFrontend/...），
-                # 必须用 ** 才能匹配 flow.google.com 下的全部子路径。
-                "https://flow.google.com/**", _harvest_stream_route
-            )
-        except Exception as route_error:
-            debug_logger.log_warning(
-                f"[BrowserCaptcha] Token-{self.token_id} harvest route 注册失败: "
-                f"{type(route_error).__name__}: {str(route_error)[:150]}"
-            )
+            try:
+                await page.route(
+                    re.compile(r"^https://flow\.google\.com/.*StreamChat"),
+                    _harvest_stream_route,
+                )
+            except Exception as route_error:
+                debug_logger.log_warning(
+                    f"[BrowserCaptcha] Token-{self.token_id} harvest route 注册失败: "
+                    f"{type(route_error).__name__}: {str(route_error)[:150]}"
+                )
 
         page_urls = [
             self._build_flow_project_url(project_id),
@@ -2681,13 +2694,20 @@ class TokenBrowser:
                         self._last_solve_action = normalized_action
                         self._last_solve_completed_at = now_mono
                         if warm_tab_active and self._get_warm_tab_max_solves() > 1:
-                            self._warm_page = page
-                            self._warm_page_project_id = str(project_id or "")
-                            self._warm_page_token_id = effective_token_id
-                            self._warm_page_created_at = now_mono
-                            self._warm_page_last_used_at = now_mono
-                            self._warm_page_solve_count = 1
-                            keep_page_warm = True
+                            if self._is_about_marketing_page(page, project_id):
+                                debug_logger.log_warning(
+                                    f"[BrowserCaptcha] Token-{self.token_id} 打码页面落入 /about 营销页 "
+                                    f"(token_id={effective_token_id}, project={str(project_id or '')[:16]}, "
+                                    f"url={str(getattr(page, 'url', '') or '')[:160]})，不保留为常驻 Warm Tab"
+                                )
+                            else:
+                                self._warm_page = page
+                                self._warm_page_project_id = str(project_id or "")
+                                self._warm_page_token_id = effective_token_id
+                                self._warm_page_created_at = now_mono
+                                self._warm_page_last_used_at = now_mono
+                                self._warm_page_solve_count = 1
+                                keep_page_warm = True
                         return token_str
                 reason = str(result.get("error") or "empty token")[:240] if isinstance(result, dict) else "invalid result"
                 debug_logger.log_warning(f"[BrowserCaptcha] reCAPTCHA execute 未返回有效 token: {reason}")
@@ -2762,16 +2782,14 @@ class TokenBrowser:
                 )
                 if not ready:
                     return False
-                final_url = getattr(page, "url", None)
-                if str(project_id or "").strip() and isinstance(final_url, str):
-                    final_path = urlparse(final_url).path.rstrip("/")
-                    if final_path == "/about" or final_path.startswith("/about/"):
-                        debug_logger.log_warning(
-                            f"[BrowserCaptcha] Token-{self.token_id} Warm Tab 预热落入 /about 营销页 "
-                            f"(token_id={effective_token_id}, project={str(project_id or '')[:16]}, "
-                            f"url={final_url[:160]})，不保留常驻以免空转 CPU"
-                        )
-                        return False
+                if self._is_about_marketing_page(page, project_id):
+                    final_url = str(getattr(page, "url", "") or "")
+                    debug_logger.log_warning(
+                        f"[BrowserCaptcha] Token-{self.token_id} Warm Tab 预热落入 /about 营销页 "
+                        f"(token_id={effective_token_id}, project={str(project_id or '')[:16]}, "
+                        f"url={final_url[:160]})，不保留常驻以免空转 CPU"
+                    )
+                    return False
                 now_mono = time.monotonic()
                 self._warm_page = page
                 self._warm_page_project_id = str(project_id or "")
