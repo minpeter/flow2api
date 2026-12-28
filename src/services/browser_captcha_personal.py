@@ -1478,8 +1478,8 @@ def _create_proxy_auth_extension(
     Returns the path to the extension directory."""
     ext_dir = tempfile.mkdtemp(prefix="nodriver_proxy_auth_")
 
-    scheme_map = {"http": "http", "https": "https", "socks5": "socks5"}
-    scheme = scheme_map.get(protocol, "http")
+    scheme_map = {"http": "http", "https": "https", "socks5": "socks5", "socks5h": "socks5"}
+    scheme = scheme_map.get(str(protocol or "").lower(), "http")
 
     manifest = {
         "version": "1.0.0",

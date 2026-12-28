@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from ..core.auth import verify_api_key_flexible
@@ -1054,6 +1054,91 @@ async def get_openai_video_content(
         "Accept-Ranges": "bytes",
     }
 
+    local_cache_path = (
+        _routes._resolve_local_tmp_cache_path(source_url)
+        if "/tmp/" in source_url
+        else None
+    )
+
+    if local_cache_path is not None:
+        total_size = await asyncio.to_thread(lambda: local_cache_path.stat().st_size)
+        if range_header:
+            parsed_range, is_valid = _parse_http_byte_range(range_header, total_size)
+            if not is_valid or parsed_range is None:
+                return Response(
+                    content=b"",
+                    status_code=416,
+                    media_type="video/mp4",
+                    headers={
+                        **base_headers,
+                        "Content-Range": f"bytes */{total_size}",
+                        "Content-Length": "0",
+                    },
+                )
+            start, end = parsed_range
+            slice_len = end - start + 1
+            range_headers = {
+                **base_headers,
+                "Content-Range": f"bytes {start}-{end}/{total_size}",
+                "Content-Length": str(slice_len),
+            }
+            if is_head:
+                return Response(
+                    content=b"",
+                    status_code=206,
+                    media_type="video/mp4",
+                    headers=range_headers,
+                )
+
+            async def _stream_local_range():
+                remaining = slice_len
+                chunk_size = 65536
+                with open(local_cache_path, "rb") as fh:
+                    fh.seek(start)
+                    while remaining > 0:
+                        chunk = await asyncio.to_thread(
+                            fh.read, min(chunk_size, remaining)
+                        )
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        yield chunk
+
+            return StreamingResponse(
+                _stream_local_range(),
+                status_code=206,
+                media_type="video/mp4",
+                headers=range_headers,
+            )
+
+        full_headers = {
+            **base_headers,
+            "Content-Length": str(total_size),
+        }
+        if is_head:
+            return Response(
+                content=b"",
+                status_code=200,
+                media_type="video/mp4",
+                headers=full_headers,
+            )
+
+        async def _stream_local_full():
+            chunk_size = 65536
+            with open(local_cache_path, "rb") as fh:
+                while True:
+                    chunk = await asyncio.to_thread(fh.read, chunk_size)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        return StreamingResponse(
+            _stream_local_full(),
+            status_code=200,
+            media_type="video/mp4",
+            headers=full_headers,
+        )
+
     video_bytes = (
         await _routes._read_local_tmp_cache_bytes(source_url)
         if "/tmp/" in source_url
@@ -1241,20 +1326,76 @@ async def get_openai_video_content(
         last_exc: Optional[Exception] = None
         first_failure_reason: Optional[str] = None
         resp = None
+        stream_iter = None
+        first_stream_chunk: Optional[bytes] = None
+        owned_stream_session: Optional[_routes.AsyncSession] = None
+        req_headers = {"Range": range_header} if range_header else None
+
         for attempt in range(max_attempts):
             fresh_session: Optional[_routes.AsyncSession] = None
+            keep_fresh_session = False
             try:
                 if attempt == 0:
                     session = _routes._get_shared_media_session()
                 else:
                     fresh_session = _routes._create_media_session()
                     session = fresh_session
+                req_kwargs: Dict[str, Any] = {"timeout": 60, "stream": True}
+                if req_headers:
+                    req_kwargs["headers"] = req_headers
                 resp = await _routes._request_validated_remote_media(
-                    session, source_url, method="GET", timeout=60
+                    session, source_url, method="GET", **req_kwargs
                 )
                 status_code = int(getattr(resp, "status_code", 0) or 0)
+                has_stream_iter = callable(getattr(resp, "aiter_content", None))
+
+                if status_code == 416 and range_header:
+                    cr_val = _routes._get_header_case_insensitive(
+                        getattr(resp, "headers", None), "content-range"
+                    )
+                    await _routes._close_http_response_quietly(resp)
+                    out_416_headers = {**base_headers, "Content-Length": "0"}
+                    if cr_val:
+                        out_416_headers["Content-Range"] = cr_val
+                    return Response(
+                        content=b"",
+                        status_code=416,
+                        media_type="video/mp4",
+                        headers=out_416_headers,
+                    )
+
+                if has_stream_iter and status_code in {200, 206}:
+                    candidate_iter = resp.aiter_content()
+                    peek_chunk = b""
+                    async for chunk in candidate_iter:
+                        if chunk:
+                            peek_chunk = bytes(chunk)
+                            break
+                    is_empty_ok = not peek_chunk
+                    if is_empty_ok and attempt < len(_VIDEO_CONTENT_RETRY_DELAYS):
+                        if first_failure_reason is None:
+                            first_failure_reason = f"HTTP {status_code} empty_body"
+                        await _routes._close_http_response_quietly(resp)
+                        if attempt == 0:
+                            await _routes.close_http_sessions()
+                        await asyncio.sleep(_VIDEO_CONTENT_RETRY_DELAYS[attempt])
+                        continue
+                    last_exc = None
+                    if not is_empty_ok:
+                        stream_iter = candidate_iter
+                        first_stream_chunk = peek_chunk
+                        owned_stream_session = fresh_session
+                        keep_fresh_session = True
+                        if attempt > 0:
+                            debug_logger.log_ops(
+                                f"[VIDEO_CONTENT] GET {video_id} recovered on attempt {attempt + 1}/{max_attempts} "
+                                f"(host={safe_host}, first_failure={first_failure_reason or 'unknown'})",
+                                level="info",
+                            )
+                    break
+
                 body_bytes = getattr(resp, "content", b"") or b""
-                is_empty_ok = status_code == 200 and not body_bytes
+                is_empty_ok = status_code in {200, 206} and not body_bytes
                 if (
                     status_code in _TRANSIENT_VIDEO_CONTENT_STATUS_CODES or is_empty_ok
                 ) and attempt < len(_VIDEO_CONTENT_RETRY_DELAYS):
@@ -1268,7 +1409,7 @@ async def get_openai_video_content(
                     await asyncio.sleep(_VIDEO_CONTENT_RETRY_DELAYS[attempt])
                     continue
                 last_exc = None
-                if attempt > 0 and status_code == 200 and body_bytes:
+                if attempt > 0 and status_code in {200, 206} and body_bytes:
                     debug_logger.log_ops(
                         f"[VIDEO_CONTENT] GET {video_id} recovered on attempt {attempt + 1}/{max_attempts} "
                         f"(host={safe_host}, first_failure={first_failure_reason or 'unknown'})",
@@ -1287,7 +1428,7 @@ async def get_openai_video_content(
                 if attempt < len(_VIDEO_CONTENT_RETRY_DELAYS):
                     await asyncio.sleep(_VIDEO_CONTENT_RETRY_DELAYS[attempt])
             finally:
-                if fresh_session is not None:
+                if fresh_session is not None and not keep_fresh_session:
                     try:
                         await fresh_session.close()
                     except Exception:
@@ -1303,8 +1444,159 @@ async def get_openai_video_content(
                 status_code=502,
                 detail=f"Failed to fetch video content: {safe_reason}",
             )
+
         final_status = int(getattr(resp, "status_code", 0) or 0)
+        resp_headers = getattr(resp, "headers", None)
+
+        if stream_iter is not None and first_stream_chunk is not None:
+            out_headers = dict(base_headers)
+            upstream_cl = _routes._get_header_case_insensitive(
+                resp_headers, "content-length"
+            )
+            upstream_cr = _routes._get_header_case_insensitive(
+                resp_headers, "content-range"
+            )
+
+            if final_status == 206:
+                if upstream_cr:
+                    out_headers["Content-Range"] = upstream_cr
+                if upstream_cl:
+                    out_headers["Content-Length"] = upstream_cl
+
+                async def _stream_remote_206():
+                    try:
+                        yield first_stream_chunk
+                        async for chunk in stream_iter:
+                            if chunk:
+                                yield bytes(chunk)
+                    finally:
+                        await _routes._close_http_response_quietly(resp)
+                        if owned_stream_session is not None:
+                            try:
+                                await owned_stream_session.close()
+                            except Exception:
+                                pass
+
+                return StreamingResponse(
+                    _stream_remote_206(),
+                    status_code=206,
+                    media_type="video/mp4",
+                    headers=out_headers,
+                )
+
+            if final_status == 200 and range_header and upstream_cl is not None:
+                try:
+                    total_remote = int(upstream_cl)
+                except ValueError:
+                    total_remote = -1
+                if total_remote >= 0:
+                    parsed_range, is_valid = _parse_http_byte_range(
+                        range_header, total_remote
+                    )
+                    if not is_valid or parsed_range is None:
+                        await _routes._close_http_response_quietly(resp)
+                        if owned_stream_session is not None:
+                            try:
+                                await owned_stream_session.close()
+                            except Exception:
+                                pass
+                        return Response(
+                            content=b"",
+                            status_code=416,
+                            media_type="video/mp4",
+                            headers={
+                                **base_headers,
+                                "Content-Range": f"bytes */{total_remote}",
+                                "Content-Length": "0",
+                            },
+                        )
+                    start, end = parsed_range
+                    out_headers["Content-Range"] = (
+                        f"bytes {start}-{end}/{total_remote}"
+                    )
+                    out_headers["Content-Length"] = str(end - start + 1)
+
+                    async def _stream_remote_sliced():
+                        pos = 0
+                        try:
+                            chunks_src = [first_stream_chunk]
+                            for chunk in chunks_src:
+                                c_start = pos
+                                c_end = pos + len(chunk) - 1
+                                pos += len(chunk)
+                                if c_end >= start and c_start <= end:
+                                    s_idx = max(0, start - c_start)
+                                    e_idx = min(len(chunk), end - c_start + 1)
+                                    yield chunk[s_idx:e_idx]
+                            if pos <= end:
+                                async for chunk in stream_iter:
+                                    if not chunk:
+                                        continue
+                                    raw = bytes(chunk)
+                                    c_start = pos
+                                    c_end = pos + len(raw) - 1
+                                    pos += len(raw)
+                                    if c_end >= start and c_start <= end:
+                                        s_idx = max(0, start - c_start)
+                                        e_idx = min(len(raw), end - c_start + 1)
+                                        yield raw[s_idx:e_idx]
+                                    if pos > end:
+                                        break
+                        finally:
+                            await _routes._close_http_response_quietly(resp)
+                            if owned_stream_session is not None:
+                                try:
+                                    await owned_stream_session.close()
+                                except Exception:
+                                    pass
+
+                    return StreamingResponse(
+                        _stream_remote_sliced(),
+                        status_code=206,
+                        media_type="video/mp4",
+                        headers=out_headers,
+                    )
+
+            if upstream_cl:
+                out_headers["Content-Length"] = upstream_cl
+
+            async def _stream_remote_200():
+                try:
+                    yield first_stream_chunk
+                    async for chunk in stream_iter:
+                        if chunk:
+                            yield bytes(chunk)
+                finally:
+                    await _routes._close_http_response_quietly(resp)
+                    if owned_stream_session is not None:
+                        try:
+                            await owned_stream_session.close()
+                        except Exception:
+                            pass
+
+            return StreamingResponse(
+                _stream_remote_200(),
+                status_code=200,
+                media_type="video/mp4",
+                headers=out_headers,
+            )
+
         final_content = getattr(resp, "content", b"") or b""
+        if final_status == 206 and final_content:
+            out_headers = dict(base_headers)
+            upstream_cr = _routes._get_header_case_insensitive(
+                resp_headers, "content-range"
+            )
+            if upstream_cr:
+                out_headers["Content-Range"] = upstream_cr
+            out_headers["Content-Length"] = str(len(final_content))
+            await _routes._close_http_response_quietly(resp)
+            return Response(
+                content=bytes(final_content),
+                status_code=206,
+                media_type="video/mp4",
+                headers=out_headers,
+            )
         if final_status != 200 or not final_content:
             await _routes._close_http_response_quietly(resp)
             debug_logger.log_ops(

@@ -35,6 +35,7 @@ try:
 except Exception:  # pragma: no cover - defensive fallback
     _CurlOpt = None
 from curl_cffi.requests import AsyncSession
+_REAL_ASYNC_SESSION_CLS = AsyncSession
 from pydantic import BaseModel
 from fastapi import (
     APIRouter,
@@ -597,8 +598,11 @@ def _decode_data_url(
 
 def _is_disallowed_remote_ip(ip_str: str) -> bool:
     ip = ipaddress.ip_address(ip_str)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     return (
-        ip.is_private
+        (not ip.is_global)
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -607,7 +611,7 @@ def _is_disallowed_remote_ip(ip_str: str) -> bool:
     )
 
 
-async def _validate_remote_media_url(url: str) -> None:
+async def _validate_remote_media_url(url: str) -> List[str]:
     parsed = urlparse(str(url or "").strip())
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise HTTPException(
@@ -621,12 +625,13 @@ async def _validate_remote_media_url(url: str) -> None:
             detail="Refusing to fetch media from local/private host",
         )
     try:
+        ip = ipaddress.ip_address(host)
         if _is_disallowed_remote_ip(host):
             raise HTTPException(
                 status_code=400,
                 detail="Refusing to fetch media from private or loopback IP",
             )
-        return
+        return [str(ip)]
     except ValueError:
         pass
 
@@ -647,6 +652,8 @@ async def _validate_remote_media_url(url: str) -> None:
             status_code=400,
             detail=f"Failed to resolve media host '{host}'",
         )
+    resolved_ips: List[str] = []
+    seen_ips: set[str] = set()
     for info in addrinfos:
         resolved_ip = info[4][0]
         if _is_disallowed_remote_ip(resolved_ip):
@@ -654,13 +661,37 @@ async def _validate_remote_media_url(url: str) -> None:
                 status_code=400,
                 detail="Refusing to fetch media from private or loopback network",
             )
+        if resolved_ip not in seen_ips:
+            seen_ips.add(resolved_ip)
+            resolved_ips.append(resolved_ip)
+    return resolved_ips
 
 
-async def _read_local_tmp_cache_bytes(
-    url: str,
-    *,
-    max_bytes: Optional[int] = None,
-) -> Optional[bytes]:
+def _build_curl_resolve_entries(
+    url: str, pinned_ips: Optional[List[str]]
+) -> List[str]:
+    """Build libcurl CURLOPT_RESOLVE host:port:ip entries to prevent DNS rebinding."""
+    if not pinned_ips:
+        return []
+    parsed = urlparse(str(url or "").strip())
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return []
+    try:
+        ipaddress.ip_address(host)
+        return []
+    except ValueError:
+        pass
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    formatted_ips = ",".join(
+        f"[{ip}]" if ":" in str(ip) else str(ip) for ip in pinned_ips if ip
+    )
+    if not formatted_ips:
+        return []
+    return [f"{host}:{port}:{formatted_ips}"]
+
+
+def _resolve_local_tmp_cache_path(url: str) -> Optional[Path]:
     file_cache = getattr(generation_handler, "file_cache", None)
     if not file_cache or "/tmp/" not in str(url or ""):
         return None
@@ -685,6 +716,17 @@ async def _read_local_tmp_cache_bytes(
     if not resolved.is_relative_to(cache_root):
         raise HTTPException(status_code=400, detail="Invalid cached media path")
     if not resolved.exists() or not resolved.is_file():
+        return None
+    return resolved
+
+
+async def _read_local_tmp_cache_bytes(
+    url: str,
+    *,
+    max_bytes: Optional[int] = None,
+) -> Optional[bytes]:
+    resolved = _resolve_local_tmp_cache_path(url)
+    if resolved is None:
         return None
     if max_bytes is not None and resolved.stat().st_size > max_bytes:
         raise HTTPException(
@@ -743,11 +785,23 @@ async def _close_http_response_quietly(resp: Any) -> None:
                 await res
         except Exception:
             pass
-        return
-    close = getattr(resp, "close", None)
-    if callable(close):
+    else:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            try:
+                res = close()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                pass
+    owned_session = getattr(resp, "_flow2api_owned_session", None)
+    if owned_session is not None:
         try:
-            res = close()
+            setattr(resp, "_flow2api_owned_session", None)
+        except Exception:
+            pass
+        try:
+            res = owned_session.close()
             if inspect.isawaitable(res):
                 await res
         except Exception:
@@ -779,34 +833,83 @@ async def _request_validated_remote_media(
     max_redirects: int = _MAX_REMOTE_MEDIA_REDIRECTS,
     **request_kwargs: Any,
 ) -> Any:
-    """Fetch a remote media URL with redirects disabled and SSRF validation on every hop."""
+    """Fetch a remote media URL with redirects disabled, SSRF validation, and DNS pinning on every hop."""
     current_url = str(url or "").strip()
     req_kwargs = dict(request_kwargs)
     req_kwargs["allow_redirects"] = False
     req_method = str(method or "GET").upper()
     hop_limit = max(0, int(max_redirects))
+    is_streaming = bool(req_kwargs.get("stream"))
+    has_proxy = bool(req_kwargs.get("proxy") or req_kwargs.get("proxies"))
 
     for hop in range(hop_limit + 1):
-        await _validate_remote_media_url(current_url)
-        if req_method == "HEAD":
-            head_fn = getattr(session, "head", None)
-            if callable(head_fn):
-                resp = await head_fn(current_url, **req_kwargs)
+        pinned_ips = await _validate_remote_media_url(current_url)
+        pinned_session: Optional[AsyncSession] = None
+        active_session = session
+        if (
+            _CurlOpt is not None
+            and isinstance(session, _REAL_ASYNC_SESSION_CLS)
+            and isinstance(AsyncSession, type)
+            and isinstance(pinned_ips, (list, tuple))
+            and pinned_ips
+            and not has_proxy
+        ):
+            resolve_entries = _build_curl_resolve_entries(
+                current_url, list(pinned_ips)
+            )
+            if resolve_entries:
+                pinned_session = _REAL_ASYNC_SESSION_CLS(
+                    curl_options={_CurlOpt.RESOLVE: resolve_entries}
+                )
+                active_session = pinned_session
+
+        try:
+            if req_method == "HEAD":
+                head_fn = getattr(active_session, "head", None)
+                if callable(head_fn):
+                    resp = await head_fn(current_url, **req_kwargs)
+                else:
+                    resp = await active_session.request(
+                        "HEAD", current_url, **req_kwargs
+                    )
+            elif req_method == "GET":
+                resp = await active_session.get(current_url, **req_kwargs)
             else:
-                resp = await session.request("HEAD", current_url, **req_kwargs)
-        elif req_method == "GET":
-            resp = await session.get(current_url, **req_kwargs)
-        else:
-            resp = await session.request(req_method, current_url, **req_kwargs)
+                resp = await active_session.request(
+                    req_method, current_url, **req_kwargs
+                )
+        except Exception:
+            if pinned_session is not None:
+                try:
+                    await pinned_session.close()
+                except Exception:
+                    pass
+            raise
 
         status_code = int(getattr(resp, "status_code", 0) or 0)
         if status_code not in _REDIRECT_STATUS_CODES:
+            if pinned_session is not None:
+                if is_streaming:
+                    try:
+                        setattr(resp, "_flow2api_owned_session", pinned_session)
+                    except Exception:
+                        await pinned_session.close()
+                else:
+                    try:
+                        await pinned_session.close()
+                    except Exception:
+                        pass
             return resp
 
         location = _get_header_case_insensitive(
             getattr(resp, "headers", None), "location"
         )
         await _close_http_response_quietly(resp)
+        if pinned_session is not None:
+            try:
+                await pinned_session.close()
+            except Exception:
+                pass
         if not location:
             raise HTTPException(
                 status_code=502,
@@ -1443,10 +1546,21 @@ def _extract_source_videos_from_gemini_contents(
         data = part.inlineData
         if not data or not data.mimeType.lower().startswith("video/"):
             continue
+        raw_data = str(data.data or "").strip()
+        if not raw_data:
+            raise HTTPException(status_code=400, detail="源视频不能为空。")
         try:
-            video = base64.b64decode(data.data, validate=True)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="源视频的 Base64 编码无效。") from exc
+            video = _decode_base64_payload(
+                raw_data,
+                max_bytes=MAX_VIDEO_UPLOAD_BYTES,
+                label="source video",
+            )
+        except HTTPException as exc:
+            if exc.status_code == 413:
+                raise
+            raise HTTPException(
+                status_code=400, detail="源视频的 Base64 编码无效。"
+            ) from exc
         if not video:
             raise HTTPException(status_code=400, detail="源视频不能为空。")
         videos.append(video)

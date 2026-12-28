@@ -47,8 +47,11 @@ ENV/
 # Project specific
 data/*.db
 data/*.db-journal
+data/*.db-wal
+data/*.db-shm
 tmp/*
 logs/*
+logs.txt
 *.log
 
 # Docker
