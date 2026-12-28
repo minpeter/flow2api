@@ -345,7 +345,6 @@ const MODEL_CATEGORIES = {
   "Gemini 3.1 Flash 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.1-flash-image") },
   "Nano Banana 2 Lite 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.1-flash-lite-image") },
   "Gemini 3.0 Pro 图片": { filter: m => normalizeModelId(m).startsWith("gemini-3.0-pro-image") },
-  "Flow 工具": { filter: m => classifyModel(m) === "tool" },
   "Veo 3.1 文生视频 (T2V)": { filter: m => classifyModel(m) === "t2v" },
   "Veo 3.1 / Omni 图生视频 (I2V/FL)": { filter: m => classifyModel(m) === "i2v" },
   "Veo 3.1 多图视频 (R2V)": { filter: m => classifyModel(m) === "r2v" },
@@ -363,15 +362,14 @@ const FALLBACK_MODELS = {
   "gemini-flow-svg": "Flow Layered SVG",
   "gemini-flow-layers": "Flow Image to Layers",
   "gemini-flow-segments": "Flow Object Segmentation",
+  "gemini-tts": "Gemini TTS (Speech Synthesis)",
   "omni-1.2-flash": "Video generation - Omni 1.2 Flash (3-15s, 720p/360p, optional 0-5 reference images)",
   "omni-1.2-flash-i2v": "Video generation - Omni 1.2 Flash I2V (first frame)",
   "omni-1.2-flash-fl": "Video generation - Omni 1.2 Flash First/Last frame (3-10s)",
   "omni-1.2-flash-edit": "Video edit - Omni 1.2 Flash Video Edit (0-5 reference images)",
   "omni-1.2-flash-extend": "Video extend - Omni 1.2 Flash Extend (3-10s, 720p/360p)",
   "veo-3.1-lite": "Video generation - Veo 3.1 Lite (T2V / I2V / R2V)",
-  "veo-3.1-lite-8s-landscape": "Video generation - Veo 3.1 Lite T2V 8s landscape",
-  "veo-3.1-lite-i2v-4s-landscape": "Video generation - Veo 3.1 Lite I2V 4s landscape",
-  "veo-3.1-lite-r2v-8s-landscape": "Video generation - Veo 3.1 Lite R2V 8s landscape",
+  "veo-3.1-lite-relaxed": "Video generation - Veo 3.1 Lite Relaxed (0 credits)",
 };
 
 let ALL_MODELS = {};

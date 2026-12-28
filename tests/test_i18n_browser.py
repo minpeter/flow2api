@@ -283,7 +283,7 @@ def test_embedded_tester_language_preserves_request_and_results(browser_page):
     search = page.locator("#testModelSearch")
     expect = playwright_api.expect
     expect(page.locator("#testSelectedModelDesc")).to_have_text("Nano Banana 3")
-    expect(status).to_have_text("Idle")
+    expect(status).to_have_text("Waiting")
     search.fill("no-match")
     expect(page.locator("#testModelList")).to_have_text("No matching models")
     language.select_option("zh-CN")
@@ -353,7 +353,7 @@ def test_log_status_colors_do_not_depend_on_language(browser_page):
     for language in ["en", "zh-CN", "en"]:
         page.locator("[data-language-select]").select_option(language)
         for index, classes in enumerate(expected):
-            badge = rows.nth(index).locator("td").nth(2).locator("span").first
+            badge = rows.nth(index).locator("td").nth(3).locator("span").first
             for css_class in classes.split():
                 playwright_api.expect(badge).to_have_class(
                     re.compile(r"\b" + css_class + r"\b")
@@ -526,16 +526,16 @@ def test_historical_log_messages_localize_without_changing_raw_payloads(browser_
         + diagnostic
     )
     assert (
-        rows.first.locator("td").nth(5).locator("div").get_attribute("title")
+        rows.first.locator("td").nth(6).locator("div").get_attribute("title")
         == expected
     )
-    assert rows.nth(1).locator("td").nth(5).locator("div").get_attribute("title") == (
+    assert rows.nth(1).locator("td").nth(6).locator("div").get_attribute("title") == (
         "This model requires the Ult tier, but no Ult account is available: " + model
     )
     playwright_api.expect(rows.nth(2).locator("td").first).to_have_text(
         "custom_operation"
     )
-    playwright_api.expect(rows.nth(2).locator("td").nth(5)).to_have_text("保存")
+    playwright_api.expect(rows.nth(2).locator("td").nth(6)).to_have_text("保存")
     assert page.evaluate("window.allLogs[0].error_summary") == nested_error
     assert rows.first.locator("td").first.get_attribute("title") == "generate_video"
     rows.first.locator("button").click()
@@ -775,7 +775,7 @@ def test_extend_requires_source_and_sends_backend_compatible_reference(browser_p
     playwright_api.expect(source).to_be_hidden()
     assert source.input_value() == ""
     playwright_api.expect(page.locator("#imageUploadGroup")).to_be_visible()
-    playwright_api.expect(page.locator("#imageLimit")).to_have_text("(0-3 images)")
+    playwright_api.expect(page.locator("#imageLimit")).to_have_text("(0-5 images)")
     image = base64.b64decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jNekAAAAASUVORK5CYII="
     )

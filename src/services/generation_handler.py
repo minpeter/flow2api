@@ -55,7 +55,7 @@ from ..core.quota_models import (
 from .file_cache import FileCache
 from .egress_failover import is_proxy_transport_error, PROXY_TRANSPORT_ERROR_MARKERS
 from .flow_client import TRANSPORT_FAULT_MARKERS
-from .flow_current import ImageResultError
+from .flow_current import ImageResultError, is_content_policy_error
 from .flow_entities import extract_character_and_audio_refs
 from .generation_queue import (
     GenerationDrainingError,
@@ -314,6 +314,8 @@ def _should_fallback_from_native_2k(exc: Exception) -> bool:
         exc, "submission_uncertain", False
     ):
         return False
+    if is_content_policy_error(exc):
+        return False
     if is_fatal_session_auth_error(exc):
         return False
     msg = str(exc or "").lower()
@@ -379,6 +381,8 @@ def _is_stale_uploaded_media_error(exc: Exception) -> bool:
     if getattr(exc, "outcome_unknown", False) or getattr(
         exc, "submission_uncertain", False
     ):
+        return False
+    if is_content_policy_error(exc):
         return False
     if is_fatal_session_auth_error(exc):
         return False
@@ -4391,19 +4395,19 @@ class GenerationHandler:
                     debug_logger.log_warning(
                         f"[GENERATION] 生成未成功，不扣次数: {error_msg}"
                     )
-                    is_content_policy_error = (
+                    policy_refused = (
                         generation_result.get("error_code") == "content_policy_violation"
-                        or self._is_content_policy_error(error_msg)
+                        or is_content_policy_error(error_msg)
                     )
                     logged_status_code = (
                         400
-                        if is_content_policy_error
+                        if policy_refused
                         else int(generation_result.get("status_code") or 500)
                     )
                     failure_error_code = generation_result.get("error_code") or (
                         "content_policy_violation"
-                        if is_content_policy_error
-                        else None
+                        if policy_refused
+                        else "generation_failed"
                     )
                     self._maybe_handle_deprecated_model_key_error(
                         error_msg, model, model_config, images
@@ -4419,7 +4423,7 @@ class GenerationHandler:
                                 )
                         should_count = (
                             generation_result.get("count_token_error", True)
-                            and not is_content_policy_error
+                            and not policy_refused
                             and self._should_count_token_error(raw_error_msg)
                         )
                         if should_count:
@@ -4520,6 +4524,7 @@ class GenerationHandler:
             except Exception as e:
                 error_msg = f"生成失败: {str(e)}"
                 debug_logger.log_error(f"[GENERATION] 生成失败: {error_msg}")
+                policy_refused = is_content_policy_error(e)
                 is_quota_error = self._is_quota_exhausted_error(e)
                 is_soft_throttle = self._is_soft_throttle_error(e)
                 is_risk_error = self._is_unusual_activity_error(e)
@@ -4539,6 +4544,7 @@ class GenerationHandler:
                 )
                 if (
                     token
+                    and not policy_refused
                     and (is_quota_error or is_soft_throttle or is_risk_error)
                     # 提交结果不确定时换号可能导致重复生成
                     and not getattr(e, "submission_uncertain", False)
@@ -4858,11 +4864,10 @@ class GenerationHandler:
                         or is_terminal_auth_error
                     )
                 )
-                is_content_policy_error = self._is_content_policy_error(e)
                 if not is_submission_uncertain and is_quota_error:
                     final_status_code = 429
                     final_retry_after = 30
-                elif not is_submission_uncertain and is_content_policy_error:
+                elif not is_submission_uncertain and policy_refused:
                     final_status_code = 400
                     final_retry_after = None
                 elif not is_submission_uncertain and is_captcha_err:
@@ -4874,6 +4879,11 @@ class GenerationHandler:
                 else:
                     final_status_code = 500
                     final_retry_after = None
+                final_error_code = (
+                    "content_policy_violation"
+                    if (not is_submission_uncertain and policy_refused)
+                    else "generation_failed"
+                )
                 duration = time.time() - start_time
                 record_generation_result(generation_type or "unknown", "failed", duration)
                 perf_trace["status"] = "failed"
@@ -4916,11 +4926,7 @@ class GenerationHandler:
                     error_msg,
                     status_code=final_status_code,
                     retry_after=final_retry_after,
-                    error_code=(
-                        "content_policy_violation"
-                        if (not is_submission_uncertain and is_content_policy_error)
-                        else None
-                    ),
+                    error_code=final_error_code,
                 )
             finally:
                 release_token_id = token.id if token is not None else selected_token_id
@@ -5061,22 +5067,7 @@ class GenerationHandler:
     @staticmethod
     def _is_content_policy_error(error: Any) -> bool:
         """内容安全/政策拒绝错误：属于客户端输入拒绝(400)，不计入 token 错误也不应报 500。"""
-        text = str(error or "").lower()
-        if not text:
-            return False
-        return any(
-            marker in text
-            for marker in (
-                "public_error_unsafe_generation",
-                "public_error_prominent_people_filter_failed",
-                "public_error_minor_detected",
-                "public_error_child_safety",
-                "public_error_sexual_content",
-                "public_error_violence",
-                "public_error_hate_speech",
-                "content_policy_violation",
-            )
-        )
+        return is_content_policy_error(error)
 
     @staticmethod
     def _is_credit_exhausted_error(error: Exception) -> bool:
@@ -5870,7 +5861,7 @@ class GenerationHandler:
             return False
         if self._is_captcha_queue_timeout_error(error):
             return False
-        if self._is_content_policy_error(error):
+        if is_content_policy_error(error):
             return False
 
         error_text = str(error or "").strip().lower()
@@ -8654,8 +8645,8 @@ class GenerationHandler:
                     )
                     
                     is_content_policy = (
-                        self._is_content_policy_error(error_code)
-                        or self._is_content_policy_error(error_message)
+                        is_content_policy_error(error_code)
+                        or is_content_policy_error(error_message)
                     )
                     if is_content_policy:
                         friendly_error = f"视频生成失败: {error_message}"

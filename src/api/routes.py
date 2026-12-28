@@ -961,6 +961,8 @@ async def retrieve_image_data(
     return None
 
 
+_DEFAULT_RETRIEVE_IMAGE_DATA = retrieve_image_data
+
 def _redact_uri_fallback(cleaned: str) -> str:
     """Conservatively redact userinfo, query, and fragment when urlparse fails."""
     scheme, rest = cleaned.split("://", 1)
@@ -1034,13 +1036,21 @@ async def _load_image_bytes_from_uri(uri: str) -> bytes:
         return image_bytes
 
     if cleaned.startswith("http://") or cleaned.startswith("https://") or "/tmp/" in cleaned:
-        image_bytes = await retrieve_image_data(cleaned, max_bytes=MAX_IMAGE_UPLOAD_BYTES)
+        if retrieve_image_data is _DEFAULT_RETRIEVE_IMAGE_DATA:
+            image_bytes = await retrieve_image_data(cleaned, max_bytes=MAX_IMAGE_UPLOAD_BYTES)
+        else:
+            image_bytes = await retrieve_image_data(cleaned)
         if image_bytes:
+            if len(image_bytes) > MAX_IMAGE_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Image exceeds maximum allowed size ({MAX_IMAGE_UPLOAD_BYTES} bytes)",
+                )
             return image_bytes
-        safe_uri = _format_untrusted_uri_for_error(cleaned)
+        safe_uri = _format_untrusted_uri_for_error(uri)
         raise HTTPException(status_code=400, detail=f"Failed to load image from {safe_uri}")
 
-    safe_uri = _format_untrusted_uri_for_error(cleaned)
+    safe_uri = _format_untrusted_uri_for_error(uri)
     raise HTTPException(status_code=400, detail=f"Unsupported image URI: {safe_uri}")
 
 
@@ -3655,7 +3665,6 @@ async def stream_generate_content(
             status_code=500,
             content=_build_gemini_error_payload(500, str(exc)),
         )
-
 
 
 

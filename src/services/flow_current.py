@@ -54,6 +54,24 @@ def _safe_updated_flow_cookies(owner, original) -> str:
         return str(original or "").strip()
 
 
+def is_content_policy_error(error: Any) -> bool:
+    """Content/safety policy refusal from Flow — client-side 400, not a token fault."""
+    text = str(error or "").lower()
+    return any(
+        marker in text
+        for marker in (
+            "public_error_unsafe_generation",
+            "public_error_prominent_people_filter_failed",
+            "public_error_minor_detected",
+            "public_error_child_safety",
+            "public_error_sexual_content",
+            "public_error_violence",
+            "public_error_hate_speech",
+            "content_policy_violation",
+        )
+    )
+
+
 class ImageResultError(RuntimeError):
     """Post-acceptance result parse/resolve error: upstream already accepted submission."""
 
@@ -838,10 +856,9 @@ class CurrentFlowClientMixin:
             )
             if not media_id:
                 raise RuntimeError("Flow frontend upload response missing mediaId")
-            if token_id is not None:
-                await self.record_media_origin(
-                    media_id, token_id, normalized_project_id, source="upload"
-                )
+            await self.record_media_origin(
+                media_id, token_id, normalized_project_id, "upload"
+            )
             return media_id
         except Exception as upload_err:
             report_target = orig_browser_id if is_lease_ref else upload_slot_id
@@ -1237,6 +1254,12 @@ class CurrentFlowClientMixin:
                     ):
                         raise
                     raise ImageResultError(str(resolve_err)) from resolve_err
+                # Flow returns at most four images per generation.
+                for item in result.get("media", []):
+                    if isinstance(item, dict):
+                        await self.record_media_origin(
+                            item.get("name"), token_id, project_id, "generate"
+                        )
                 attempt["success"] = True
                 attempt["duration_ms"] = int((time.time() - started_at) * 1000)
                 trace["generation_attempts"].append(attempt)
@@ -1276,6 +1299,8 @@ class CurrentFlowClientMixin:
                     setattr(error, "_upstream_trace", trace)
                 except Exception:
                     pass
+                if is_content_policy_error(error):
+                    raise
                 if submission_accepted:
                     if isinstance(error, ImageResultError):
                         raise
@@ -1559,33 +1584,8 @@ class CurrentFlowClientMixin:
                 self._frontend_project_context(project_id, token),
             ]
 
-            if resolution == 3:
-                payload = await self._current_rpc(
-                    rpc_id="LcEY2c",
-                    argument=argument,
-                    google_cookies=google_cookies,
-                    token_id=token_id,
-                    project_id=project_id,
-                    timeout=timeout,
-                )
-                upsample_succeeded = True
-                direct = self._find_media_url(payload) or self._find_encoded_media(payload)
-                if direct:
-                    return direct
-                op_id = self._find_uuid_value(
-                    payload, excluded={project_id, normalized_media}
-                )
-                return await self._poll_async_image_media(
-                    project_id=project_id,
-                    media_id=normalized_media,
-                    operation_id=op_id or normalized_media,
-                    timeout=timeout,
-                    token_id=token_id,
-                    google_cookies=google_cookies,
-                )
-
             payload = await self._current_rpc(
-                rpc_id="SPrCad",
+                rpc_id="LcEY2c" if resolution == 3 else "SPrCad",
                 argument=argument,
                 google_cookies=google_cookies,
                 token_id=token_id,
@@ -1594,10 +1594,28 @@ class CurrentFlowClientMixin:
             )
             upsample_succeeded = True
             result = self._find_media_url(payload) or self._find_encoded_media(payload)
-            if not result:
-                raise RuntimeError(
-                    "Flow frontend image upsample (SPrCad) returned no image URL or encoded payload"
+            if resolution == 3 and not result:
+                op_id = self._find_uuid_value(
+                    payload, excluded={project_id, normalized_media}
                 )
+                result = await self._poll_async_image_media(
+                    project_id=project_id,
+                    media_id=normalized_media,
+                    operation_id=op_id or normalized_media,
+                    timeout=timeout,
+                    token_id=token_id,
+                    google_cookies=google_cookies,
+                )
+            if not result:
+                rpc_name = "LcEY2c" if resolution == 3 else "SPrCad"
+                raise RuntimeError(
+                    f"Flow frontend image upsample ({rpc_name}) returned no image URL or encoded payload"
+                )
+
+            # LcEY2c may return only an operation UUID. It is not a media ID.
+            new_id = self._upsampled_media_id(payload, result, resolution)
+            if new_id and new_id not in (normalized_media, project_id):
+                await self.record_media_origin(new_id, token_id, project_id, "upsample")
             return result
         except Exception as upsample_err:
             err_text = str(upsample_err)
@@ -1635,6 +1653,21 @@ class CurrentFlowClientMixin:
                 else:
                     await self._notify_browser_captcha_request_finished(browser_id)
 
+    @classmethod
+    def _upsampled_media_id(cls, payload: Any, result: str, resolution: int) -> str:
+        match = re.search(r"/image/([0-9a-f-]{36})(?:[./?#=]|$)", result, re.I)
+        if match and cls._is_uuid(match.group(1)):
+            return match.group(1)
+        if isinstance(payload, dict):
+            return cls._normalize_media_name(payload.get("mediaId") or "")
+        if resolution != 3 and isinstance(payload, list) and payload:
+            first = payload[0]
+            if isinstance(first, list) and first:
+                first = first[0]
+            if cls._is_uuid(first):
+                return first
+        return ""
+
     def _ensure_media_origin_cache(self) -> None:
         if not hasattr(self, "_media_origin_lru"):
             self._media_origin_lru: OrderedDict[str, dict] = OrderedDict()
@@ -1670,7 +1703,7 @@ class CurrentFlowClientMixin:
                 )
             except Exception as exc:
                 debug_logger.log_warning(
-                    f"[MEDIA_ORIGIN] save failed for {cleaned}: {exc}"
+                    f"[MEDIA_ORIGIN] {source} save failed: {type(exc).__name__}"
                 )
 
     async def lookup_media_origin(self, media_id: Optional[str]) -> Optional[dict]:
@@ -1685,18 +1718,13 @@ class CurrentFlowClientMixin:
             return dict(cached)
         db = getattr(self, "db", None)
         if db is not None and hasattr(db, "get_media_origin"):
-            try:
-                row = await db.get_media_origin(cleaned)
-                if row:
-                    self._media_origin_lru[cleaned] = dict(row)
-                    self._media_origin_lru.move_to_end(cleaned)
-                    while len(self._media_origin_lru) > 2048:
-                        self._media_origin_lru.popitem(last=False)
-                    return dict(row)
-            except Exception as exc:
-                debug_logger.log_warning(
-                    f"[MEDIA_ORIGIN] lookup failed for {cleaned}: {exc}"
-                )
+            row = await db.get_media_origin(cleaned)
+            if row:
+                self._media_origin_lru[cleaned] = dict(row)
+                self._media_origin_lru.move_to_end(cleaned)
+                while len(self._media_origin_lru) > 2048:
+                    self._media_origin_lru.popitem(last=False)
+                return dict(row)
         return None
 
     async def crop_image(
@@ -1766,7 +1794,7 @@ class CurrentFlowClientMixin:
             ).strip()
         except Exception as exc:
             debug_logger.log_warning(
-                f"[FLOW_CURRENT] sAVZzc as29s lookup failed for {new_media_id}: {exc}"
+                f"[FLOW_CURRENT] sAVZzc as29s lookup failed: {type(exc).__name__}"
             )
         if token_id is not None:
             await self.record_media_origin(

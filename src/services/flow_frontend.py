@@ -1567,7 +1567,7 @@ class FlowFrontendMixin:
                         if self._is_frontend_auth_error(exc):
                             raise
                         debug_logger.log_warning(
-                            f"[FLOW_FRONTEND] b7qELb as29s get_media failed for layer={layer.get('index')} id={cand_id}: {exc}"
+                            f"[FLOW_FRONTEND] Failed to resolve layer {layer['index']}: {type(exc).__name__}"
                         )
                         continue
                 image_url = self._extract_resolved_image_url(resolved)

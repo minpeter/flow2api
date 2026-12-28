@@ -113,7 +113,8 @@ class TestPR228SvgAppletAndExport(unittest.TestCase):
                 result = {
                     "svg": svg,
                     "layers": [
-                        {"index": 0, "name": "fg.png", "mimeType": "image/png", "url": "https://flow.example/fg.png"}
+                        {"index": 0, "name": "bg.png", "mimeType": "image/png", "url": "https://flow.example/bg.png"},
+                        {"index": 1, "name": "fg.png", "mimeType": "image/png", "url": "https://flow.example/fg.png"},
                     ],
                 }
                 out = await postprocess_svg_result(
@@ -131,6 +132,7 @@ class TestPR228SvgAppletAndExport(unittest.TestCase):
                 with zipfile.ZipFile(Path(tmp) / zip_name, "r") as zf:
                     names = set(zf.namelist())
                     self.assertIn("output.svg", names)
+                    self.assertIn("bg.png", names)
                     self.assertIn("fg.png", names)
 
         asyncio.run(_run())
@@ -229,9 +231,18 @@ class TestPR229DecomposeLayersAndRetry(unittest.IsolatedAsyncioTestCase):
             ),
         )
         with patch.object(routes, "_ensure_generation_handler", return_value=handler):
-            res = await routes.flow_decompose_image_layers(
-                routes.FlowMediaToolRequest(mediaId="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
-                api_key="k",
+            res = await routes._execute_flow_image_tool_with_retry(
+                operation="flow_decompose_layers",
+                model_for_tier="gemini-flow-layers",
+                media_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                require_media=True,
+                execute_fn=lambda h, tok, proj, mid, _img: h.flow_client.decompose_image_layers(
+                    tok.at,
+                    proj,
+                    mid,
+                    token_id=tok.id,
+                    google_cookies=getattr(tok, "google_cookies", None),
+                ),
             )
         self.assertEqual(selected, [1, 2])
         self.assertEqual(res["frontendRpc"], "b7qELb+as29s")
