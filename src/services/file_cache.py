@@ -3,7 +3,10 @@
 import os
 import asyncio
 import base64
+import binascii
 import hashlib
+import ipaddress
+import tempfile
 import time
 import uuid
 import mimetypes
@@ -14,6 +17,12 @@ from urllib.parse import urlparse, unquote_to_bytes
 from curl_cffi.requests import AsyncSession
 from ..core.config import config
 from ..core.logger import debug_logger
+
+_MAX_BASE64_IMAGE_BYTES = 25 * 1024 * 1024
+_MAX_BASE64_VIDEO_BYTES = 250 * 1024 * 1024
+_B64_STREAM_CHAR_CHUNK = 65536
+_WHITESPACE_TRANS = bytes.maketrans(b"", b"")
+_ASCII_WS_BYTES = b" \t\r\n\v\f"
 
 
 class FileCache:
@@ -198,12 +207,99 @@ class FileCache:
         return headers
 
     def _write_cached_content(self, file_path: Path, content: bytes):
-        """先写临时文件，再原子替换，避免并发读到半截文件。"""
-        temp_path = file_path.with_suffix(f"{file_path.suffix}.part")
+        """先写唯一临时文件，再原子替换，避免并发写入同路径 .part 互相踩踏。"""
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{file_path.name}.part.",
+            dir=str(file_path.parent),
+        )
+        temp_path = Path(temp_name)
         try:
-            with open(temp_path, "wb") as f:
+            with os.fdopen(fd, "wb") as f:
                 f.write(content)
-            temp_path.replace(file_path)
+            os.replace(temp_path, file_path)
+        finally:
+            if temp_path.exists():
+                try:
+                    temp_path.unlink()
+                except Exception:
+                    pass
+
+    def _decode_base64_to_file_sync(
+        self,
+        base64_data: str,
+        file_path: Path,
+        *,
+        max_bytes: int,
+    ) -> int:
+        """Stream-decode base64 in 64 KiB windows with strict_mode=True and a hard byte cap."""
+        raw_str = str(base64_data or "")
+        if not raw_str.strip():
+            raise ValueError("Empty base64 payload")
+
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{file_path.name}.part.",
+            dir=str(file_path.parent),
+        )
+        temp_path = Path(temp_name)
+        total_written = 0
+        carry = b""
+        seen_padding = False
+        try:
+            with os.fdopen(fd, "wb") as f:
+                for offset in range(0, len(raw_str), _B64_STREAM_CHAR_CHUNK):
+                    piece = raw_str[offset : offset + _B64_STREAM_CHAR_CHUNK]
+                    try:
+                        piece_bytes = piece.encode("ascii")
+                    except UnicodeEncodeError as exc:
+                        raise ValueError("Invalid non-ASCII character in base64 payload") from exc
+                    cleaned = piece_bytes.translate(_WHITESPACE_TRANS, _ASCII_WS_BYTES)
+                    if not cleaned:
+                        continue
+                    if seen_padding:
+                        raise ValueError("Trailing data after base64 padding")
+                    buf = carry + cleaned
+                    rem = len(buf) % 4
+                    full_len = len(buf) - rem
+                    if full_len > 0:
+                        block = buf[:full_len]
+                        if b"=" in block:
+                            pad_idx = block.find(b"=")
+                            # Padding is only valid in the final quantum
+                            if pad_idx < full_len - 2 or any(b != 61 for b in block[pad_idx:]):
+                                raise ValueError("Invalid base64 padding")
+                            seen_padding = True
+                        try:
+                            decoded = binascii.a2b_base64(block, strict_mode=True)
+                        except binascii.Error as exc:
+                            raise ValueError(f"Invalid base64 payload: {exc}") from exc
+                        total_written += len(decoded)
+                        if total_written > max_bytes:
+                            raise ValueError(
+                                f"Base64 payload exceeds maximum allowed size of {max_bytes} bytes"
+                            )
+                        f.write(decoded)
+                    carry = buf[full_len:]
+
+                if carry:
+                    if seen_padding or len(carry) % 4 != 0:
+                        raise ValueError("Invalid base64 length or trailing characters")
+                    try:
+                        decoded = binascii.a2b_base64(carry, strict_mode=True)
+                    except binascii.Error as exc:
+                        raise ValueError(f"Invalid base64 payload: {exc}") from exc
+                    total_written += len(decoded)
+                    if total_written > max_bytes:
+                        raise ValueError(
+                            f"Base64 payload exceeds maximum allowed size of {max_bytes} bytes"
+                        )
+                    f.write(decoded)
+
+            if total_written <= 0:
+                raise ValueError("Decoded base64 payload is empty")
+            os.replace(temp_path, file_path)
+            return total_written
         finally:
             if temp_path.exists():
                 try:
@@ -487,19 +583,49 @@ class FileCache:
                         raise ValueError("Invalid data URI for caching")
                     header_part = raw_data_uri[5:comma_idx].lower()
                     payload_part = raw_data_uri[comma_idx + 1 :]
+                    max_cap = (
+                        _MAX_BASE64_VIDEO_BYTES
+                        if media_type == "video"
+                        else _MAX_BASE64_IMAGE_BYTES
+                    )
                     if ";base64" in header_part:
-                        content_bytes = base64.b64decode(payload_part)
+                        written_len = await asyncio.to_thread(
+                            self._decode_base64_to_file_sync,
+                            payload_part,
+                            file_path,
+                            max_bytes=max_cap,
+                        )
                     else:
                         content_bytes = unquote_to_bytes(payload_part)
-                    if not content_bytes:
-                        raise ValueError("Empty data URI payload")
-                    await asyncio.to_thread(
-                        self._write_cached_content, file_path, content_bytes
-                    )
+                        if not content_bytes:
+                            raise ValueError("Empty data URI payload")
+                        if len(content_bytes) > max_cap:
+                            raise ValueError(
+                                f"Data URI payload exceeds maximum allowed size of {max_cap} bytes"
+                            )
+                        await asyncio.to_thread(
+                            self._write_cached_content, file_path, content_bytes
+                        )
+                        written_len = len(content_bytes)
                     debug_logger.log_info(
-                        f"File cached (data URI): {filename} ({len(content_bytes)} bytes)"
+                        f"File cached (data URI): {filename} ({written_len} bytes)"
                     )
                     return filename
+
+                # Validate remote URL against SSRF / private / CGNAT ranges before any egress
+                from fastapi import HTTPException
+                from ..api.routes import (
+                    _close_http_response_quietly,
+                    _request_validated_remote_media,
+                    _validate_remote_media_url,
+                )
+
+                pinned_ips = await _validate_remote_media_url(url)
+                max_download_bytes = (
+                    _MAX_BASE64_VIDEO_BYTES
+                    if media_type == "video"
+                    else _MAX_BASE64_IMAGE_BYTES
+                )
 
                 # Download file
                 debug_logger.log_info(f"Downloading file from: {url}")
@@ -510,35 +636,49 @@ class FileCache:
                 )
                 headers = self._build_download_headers(media_type, fingerprint=fingerprint)
 
-                # Try method 1: pooled curl_cffi AsyncSession
+                # Try method 1: pooled curl_cffi AsyncSession with SSRF-validated redirects & DNS pinning
                 try:
                     session = self._get_http_session()
-                    response = await session.get(
+                    response = await _request_validated_remote_media(
+                        session,
                         url,
+                        method="GET",
                         timeout=60,
                         proxy=proxy_url,
                         headers=headers,
                         impersonate="chrome",
                         verify=True,
                     )
-
-                    if response.status_code == 200 and response.content:
-                        content_bytes = response.content
-                        await asyncio.to_thread(
-                            self._write_cached_content, file_path, content_bytes
+                    try:
+                        if response.status_code == 200 and response.content:
+                            content_bytes = response.content
+                            if len(content_bytes) > max_download_bytes:
+                                raise HTTPException(
+                                    status_code=413,
+                                    detail=(
+                                        f"Remote media exceeds maximum allowed size of "
+                                        f"{max_download_bytes} bytes"
+                                    ),
+                                )
+                            await asyncio.to_thread(
+                                self._write_cached_content, file_path, content_bytes
+                            )
+                            debug_logger.log_info(
+                                f"File cached (curl_cffi): {filename} ({len(content_bytes)} bytes)"
+                            )
+                            return filename
+                        debug_logger.log_warning(
+                            f"curl_cffi failed with HTTP {response.status_code}, trying wget..."
                         )
-                        debug_logger.log_info(
-                            f"File cached (curl_cffi): {filename} ({len(content_bytes)} bytes)"
-                        )
-                        return filename
-                    debug_logger.log_warning(
-                        f"curl_cffi failed with HTTP {response.status_code}, trying wget..."
-                    )
+                    finally:
+                        await _close_http_response_quietly(response)
 
+                except HTTPException:
+                    raise
                 except Exception as e:
                     debug_logger.log_warning(f"curl_cffi failed: {str(e)}, trying wget...")
 
-                # Try method 2: wget command (thread-offloaded, atomic temp file)
+                # Try method 2: wget command (thread-offloaded, atomic temp file, no unvalidated redirects)
                 tmp_part_path = file_path.with_name(
                     f".{file_path.name}.part.{os.getpid()}.{uuid.uuid4().hex[:8]}"
                 )
@@ -548,6 +688,7 @@ class FileCache:
                     wget_cmd = [
                         "wget",
                         "-q",
+                        "--max-redirect=0",
                         "-O",
                         str(tmp_part_path),
                         "--timeout=60",
@@ -584,6 +725,15 @@ class FileCache:
 
                     if result.returncode == 0 and tmp_part_path.exists():
                         file_size = tmp_part_path.stat().st_size
+                        if file_size > max_download_bytes:
+                            tmp_part_path.unlink(missing_ok=True)
+                            raise HTTPException(
+                                status_code=413,
+                                detail=(
+                                    f"Remote media exceeds maximum allowed size of "
+                                    f"{max_download_bytes} bytes"
+                                ),
+                            )
                         if file_size > 0:
                             os.replace(tmp_part_path, file_path)
                             debug_logger.log_info(
@@ -601,6 +751,9 @@ class FileCache:
                     )
                     debug_logger.log_warning(f"wget failed: {error_msg}, trying curl...")
 
+                except HTTPException:
+                    tmp_part_path.unlink(missing_ok=True)
+                    raise
                 except FileNotFoundError:
                     tmp_part_path.unlink(missing_ok=True)
                     debug_logger.log_warning("wget not found, trying curl...")
@@ -608,7 +761,7 @@ class FileCache:
                     tmp_part_path.unlink(missing_ok=True)
                     debug_logger.log_warning(f"wget failed: {str(e)}, trying curl...")
 
-                # Try method 3: system curl command (thread-offloaded, atomic temp file)
+                # Try method 3: system curl command (no blind -L redirects, pinned DNS when direct)
                 tmp_curl_path = file_path.with_name(
                     f".{file_path.name}.part.{os.getpid()}.{uuid.uuid4().hex[:8]}"
                 )
@@ -617,12 +770,14 @@ class FileCache:
 
                     curl_cmd = [
                         "curl",
-                        "-L",
                         "-s",
+                        "-f",
                         "-o",
                         str(tmp_curl_path),
                         "--max-time",
                         "60",
+                        "--max-filesize",
+                        str(max_download_bytes),
                         "-H",
                         f"Accept: {headers.get('Accept', '*/*')}",
                         "-H",
@@ -647,6 +802,20 @@ class FileCache:
                         )
                     if proxy_url:
                         curl_cmd.extend(["-x", proxy_url])
+                    elif pinned_ips:
+                        parsed_url = urlparse(url)
+                        host = (parsed_url.hostname or "").strip().lower()
+                        port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
+                        try:
+                            ipaddress.ip_address(host)
+                            is_ip_literal = True
+                        except ValueError:
+                            is_ip_literal = False
+                        if host and not is_ip_literal:
+                            formatted_ips = ",".join(
+                                f"[{ip}]" if ":" in ip else ip for ip in pinned_ips
+                            )
+                            curl_cmd.extend(["--resolve", f"{host}:{port}:{formatted_ips}"])
 
                     curl_cmd.append(url)
                     result = await asyncio.to_thread(
@@ -655,6 +824,15 @@ class FileCache:
 
                     if result.returncode == 0 and tmp_curl_path.exists():
                         file_size = tmp_curl_path.stat().st_size
+                        if file_size > max_download_bytes:
+                            tmp_curl_path.unlink(missing_ok=True)
+                            raise HTTPException(
+                                status_code=413,
+                                detail=(
+                                    f"Remote media exceeds maximum allowed size of "
+                                    f"{max_download_bytes} bytes"
+                                ),
+                            )
                         if file_size > 0:
                             os.replace(tmp_curl_path, file_path)
                             debug_logger.log_info(
@@ -672,6 +850,9 @@ class FileCache:
                     )
                     raise Exception(f"curl command failed: {error_msg}")
 
+                except HTTPException:
+                    tmp_curl_path.unlink(missing_ok=True)
+                    raise
                 except FileNotFoundError as e:
                     tmp_curl_path.unlink(missing_ok=True)
                     normalized_error = self._normalize_cache_error(e)
@@ -707,7 +888,6 @@ class FileCache:
         Returns:
             Local cache filename
         """
-        import base64 as _b64
         import uuid as _uuid
 
         unique_id = hashlib.md5(f"{_uuid.uuid4()}{time.time()}".encode()).hexdigest()
@@ -715,12 +895,12 @@ class FileCache:
         file_path = self.cache_dir / filename
 
         try:
-            def _decode_and_write() -> int:
-                video_data = _b64.b64decode(base64_data)
-                self._write_cached_content(file_path, video_data)
-                return len(video_data)
-
-            written_len = await asyncio.to_thread(_decode_and_write)
+            written_len = await asyncio.to_thread(
+                self._decode_base64_to_file_sync,
+                base64_data,
+                file_path,
+                max_bytes=_MAX_BASE64_VIDEO_BYTES,
+            )
             debug_logger.log_info(
                 f"Base64 video cached: {filename} ({written_len} bytes)"
             )
@@ -744,7 +924,6 @@ class FileCache:
         Returns:
             Local cache filename
         """
-        import base64
         import uuid
 
         # Generate unique filename
@@ -754,12 +933,12 @@ class FileCache:
         file_path = self.cache_dir / filename
 
         try:
-            def _decode_and_write() -> int:
-                image_data = base64.b64decode(base64_data)
-                self._write_cached_content(file_path, image_data)
-                return len(image_data)
-
-            written_len = await asyncio.to_thread(_decode_and_write)
+            written_len = await asyncio.to_thread(
+                self._decode_base64_to_file_sync,
+                base64_data,
+                file_path,
+                max_bytes=_MAX_BASE64_IMAGE_BYTES,
+            )
             debug_logger.log_info(
                 f"Base64 image cached: {filename} ({written_len} bytes)"
             )

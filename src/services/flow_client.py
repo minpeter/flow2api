@@ -5844,24 +5844,16 @@ class _FlowClientBase(FlowFrontendMixin):
                     resolved_proxy_url = str(
                         await self.proxy_manager.get_request_proxy_url() or ""
                     ).strip()
-                    if resolved_proxy_url:
-                        if resolved_proxy_url.startswith("socks5://"):
-                            # curl_cffi 对 SOCKS5 使用 proxy 参数
-                            proxy = resolved_proxy_url
-                        else:
-                            # HTTP/HTTPS 代理使用 proxies 字典
-                            proxies = {
-                                "http": resolved_proxy_url,
-                                "https": resolved_proxy_url,
-                            }
                 except Exception as e:
                     debug_logger.log_warning(
                         f"[reCAPTCHA {method}] Failed to get proxy: {e}"
                     )
-            elif resolved_proxy_url:
-                if resolved_proxy_url.startswith("socks5://"):
+            if resolved_proxy_url:
+                if resolved_proxy_url.lower().startswith(("socks5://", "socks5h://")):
+                    # curl_cffi 对 SOCKS5 / SOCKS5H 使用 proxy 参数
                     proxy = resolved_proxy_url
                 else:
+                    # HTTP/HTTPS 代理使用 proxies 字典
                     proxies = {"http": resolved_proxy_url, "https": resolved_proxy_url}
 
             effective_user_agent = str(

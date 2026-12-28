@@ -14,6 +14,63 @@ _PROXY_CREDENTIAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SENSITIVE_HEADER_NAMES = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-goog-api-key",
+        "x-auth-token",
+        "x-csrf-token",
+        "x-xsrf-token",
+    }
+)
+
+_SENSITIVE_BODY_KEYS = frozenset(
+    {
+        "st",
+        "at",
+        "access_token",
+        "accesstoken",
+        "refresh_token",
+        "refreshtoken",
+        "session_token",
+        "sessiontoken",
+        "id_token",
+        "idtoken",
+        "token",
+        "api_key",
+        "apikey",
+        "client_key",
+        "clientkey",
+        "password",
+        "passwd",
+        "secret",
+        "cookie",
+        "cookies",
+        "set_cookie",
+        "set-cookie",
+        "authorization",
+        "proxy_authorization",
+        "recaptcha_token",
+        "recaptchatoken",
+        "grecaptcharesponse",
+        "g_recaptcha_response",
+    }
+)
+
+_INLINE_BEARER_RE = re.compile(
+    r"(?i)\b(Bearer|Basic|Token)\s+([A-Za-z0-9._~+/=-]{8,})"
+)
+_INLINE_GOOGLE_TOKEN_RE = re.compile(
+    r"\b(ya29\.[A-Za-z0-9._-]{12,}|AIza[0-9A-Za-z_-]{20,})"
+)
+_INLINE_COOKIE_SECRET_RE = re.compile(
+    r"((?:__Secure-[A-Za-z0-9._-]+|__Host-[A-Za-z0-9._-]+|SAPISID|SID|HSID|SSID|APISID|NID|OSID|SIDCC)=)([^;\s,\"']+)"
+)
+
 
 def redact_proxy_url(text: Optional[str]) -> str:
     """Mask embedded user:pass credentials in proxy/HTTP URLs."""
@@ -56,10 +113,128 @@ class DebugLogger:
         self.logger.propagate = False
 
     def _mask_token(self, token: str) -> str:
-        """Mask token for logging (show first 6 and last 6 characters)"""
-        if not config.debug_mask_token or len(token) <= 12:
-            return token
-        return f"{token[:6]}...{token[-6:]}"
+        """Mask token for logging (show first 6 and last 6 characters, or *** if short)."""
+        raw = str(token or "")
+        if not config.debug_mask_token:
+            return raw
+        if len(raw) <= 12:
+            return "***" if raw else ""
+        return f"{raw[:6]}...{raw[-6:]}"
+
+    def _mask_cookie_pairs(self, cookie_value: str, *, is_set_cookie: bool = False) -> str:
+        """Mask all cookie values while preserving cookie names (and Set-Cookie attributes)."""
+        if not config.debug_mask_token:
+            return str(cookie_value)
+        raw = str(cookie_value or "")
+        parts = raw.split(";")
+        masked_parts = []
+        set_cookie_attrs = {
+            "path",
+            "domain",
+            "expires",
+            "max-age",
+            "samesite",
+            "secure",
+            "httponly",
+            "priority",
+            "partitioned",
+        }
+        for idx, part in enumerate(parts):
+            stripped = part.strip()
+            if not stripped:
+                continue
+            if "=" in stripped:
+                name, val = stripped.split("=", 1)
+                name_clean = name.strip()
+                if is_set_cookie and idx > 0 and name_clean.lower() in set_cookie_attrs:
+                    masked_parts.append(stripped)
+                else:
+                    masked_parts.append(f"{name_clean}={self._mask_token(val.strip())}")
+            else:
+                masked_parts.append(stripped)
+        return "; ".join(masked_parts)
+
+    def _redact_text_secrets(self, text: str) -> str:
+        """Redact proxy credentials, bearer/Google tokens, and sensitive cookie values in text."""
+        safe = redact_proxy_url(text)
+        if not config.debug_mask_token:
+            return safe
+        safe = _INLINE_BEARER_RE.sub(
+            lambda m: f"{m.group(1)} {self._mask_token(m.group(2))}",
+            safe,
+        )
+        safe = _INLINE_GOOGLE_TOKEN_RE.sub(
+            lambda m: self._mask_token(m.group(1)),
+            safe,
+        )
+        safe = _INLINE_COOKIE_SECRET_RE.sub(
+            lambda m: f"{m.group(1)}{self._mask_token(m.group(2))}",
+            safe,
+        )
+        return safe
+
+    def _sanitize_headers(self, headers: Optional[Dict[str, Any]]) -> Dict[str, str]:
+        """Return a redacted copy of request or response headers."""
+        if not headers:
+            return {}
+        masked_headers: Dict[str, str] = {}
+        for key, raw_value in headers.items():
+            key_str = str(key)
+            key_lower = key_str.strip().lower()
+            val_str = str(raw_value)
+            if key_lower in ("authorization", "proxy-authorization"):
+                parts = val_str.split(None, 1)
+                if len(parts) == 2:
+                    masked_headers[key_str] = f"{parts[0]} {self._mask_token(parts[1])}"
+                else:
+                    masked_headers[key_str] = self._mask_token(val_str)
+            elif key_lower == "cookie":
+                masked_headers[key_str] = self._mask_cookie_pairs(val_str, is_set_cookie=False)
+            elif key_lower == "set-cookie":
+                masked_headers[key_str] = self._mask_cookie_pairs(val_str, is_set_cookie=True)
+            elif key_lower in _SENSITIVE_HEADER_NAMES:
+                masked_headers[key_str] = self._mask_token(val_str)
+            else:
+                masked_headers[key_str] = self._redact_text_secrets(val_str)
+        return masked_headers
+
+    def _sanitize_payload(self, data: Any, max_length: int = 200) -> Any:
+        """Recursively redact sensitive keys/secrets and truncate large binary/base64 fields."""
+        if isinstance(data, dict):
+            result = {}
+            for key, value in data.items():
+                key_lower = str(key).strip().lower()
+                if key_lower in _SENSITIVE_BODY_KEYS:
+                    if isinstance(value, str):
+                        if key_lower in ("cookie", "cookies"):
+                            result[key] = self._mask_cookie_pairs(value, is_set_cookie=False)
+                        elif key_lower in ("set_cookie", "set-cookie"):
+                            result[key] = self._mask_cookie_pairs(value, is_set_cookie=True)
+                        else:
+                            result[key] = self._mask_token(value)
+                    elif isinstance(value, (dict, list)):
+                        result[key] = self._sanitize_payload(value, max_length)
+                    else:
+                        result[key] = "***" if config.debug_mask_token else value
+                elif (
+                    key in ("encodedImage", "base64", "imageData", "data")
+                    and isinstance(value, str)
+                    and len(value) > max_length
+                ):
+                    result[key] = (
+                        f"{value[:100]}... (truncated, total {len(value)} chars)"
+                    )
+                else:
+                    result[key] = self._sanitize_payload(value, max_length)
+            return result
+        if isinstance(data, list):
+            return [self._sanitize_payload(item, max_length) for item in data]
+        if isinstance(data, str):
+            safe_str = self._redact_text_secrets(data)
+            if len(safe_str) > 10000:
+                return f"{safe_str[:100]}... (truncated, total {len(safe_str)} chars)"
+            return safe_str
+        return data
 
     def _format_timestamp(self) -> str:
         """Format current timestamp"""
@@ -126,29 +301,7 @@ class DebugLogger:
 
             # Headers
             self.logger.info("\n📋 Headers:")
-            masked_headers = dict(headers)
-            if "Authorization" in masked_headers or "authorization" in masked_headers:
-                auth_key = (
-                    "Authorization"
-                    if "Authorization" in masked_headers
-                    else "authorization"
-                )
-                auth_value = masked_headers[auth_key]
-                if auth_value.startswith("Bearer "):
-                    token = auth_value[7:]
-                    masked_headers[auth_key] = f"Bearer {self._mask_token(token)}"
-
-            # Mask Cookie header (ST token)
-            if "Cookie" in masked_headers:
-                cookie_value = masked_headers["Cookie"]
-                if "__Secure-next-auth.session-token=" in cookie_value:
-                    parts = cookie_value.split("=", 1)
-                    if len(parts) == 2:
-                        st_token = parts[1].split(";")[0]
-                        masked_headers["Cookie"] = (
-                            f"__Secure-next-auth.session-token={self._mask_token(st_token)}"
-                        )
-
+            masked_headers = self._sanitize_headers(headers)
             for key, value in masked_headers.items():
                 self.logger.info(f"  {key}: {value}")
 
@@ -156,10 +309,18 @@ class DebugLogger:
             if body is not None:
                 self.logger.info("\n📦 Request Body:")
                 if isinstance(body, (dict, list)):
-                    body_str = json.dumps(body, indent=2, ensure_ascii=False)
+                    safe_body = self._sanitize_payload(body)
+                    body_str = json.dumps(safe_body, indent=2, ensure_ascii=False)
                     self.logger.info(body_str)
+                elif isinstance(body, str):
+                    try:
+                        parsed = json.loads(body)
+                        safe_body = self._sanitize_payload(parsed)
+                        self.logger.info(json.dumps(safe_body, indent=2, ensure_ascii=False))
+                    except Exception:
+                        self.logger.info(self._redact_text_secrets(body))
                 else:
-                    self.logger.info(str(body))
+                    self.logger.info(self._redact_text_secrets(str(body)))
 
             # Files
             if files:
@@ -212,32 +373,30 @@ class DebugLogger:
 
             # Headers
             self.logger.info("\n📋 Response Headers:")
-            for key, value in headers.items():
+            for key, value in self._sanitize_headers(headers).items():
                 self.logger.info(f"  {key}: {value}")
 
             # Body
             self.logger.info("\n📦 Response Body:")
             if isinstance(body, (dict, list)):
-                # 对大字段进行截断处理
-                body_to_log = self._truncate_large_fields(body)
+                body_to_log = self._sanitize_payload(body)
                 body_str = json.dumps(body_to_log, indent=2, ensure_ascii=False)
                 self.logger.info(body_str)
             elif isinstance(body, str):
                 # Try to parse as JSON
                 try:
                     parsed = json.loads(body)
-                    # 对大字段进行截断处理
-                    parsed = self._truncate_large_fields(parsed)
+                    parsed = self._sanitize_payload(parsed)
                     body_str = json.dumps(parsed, indent=2, ensure_ascii=False)
                     self.logger.info(body_str)
-                except:
-                    # Not JSON, log as text (limit length)
-                    if len(body) > 2000:
-                        self.logger.info(f"{body[:2000]}... (truncated)")
+                except Exception:
+                    safe_text = self._redact_text_secrets(body)
+                    if len(safe_text) > 2000:
+                        self.logger.info(f"{safe_text[:2000]}... (truncated)")
                     else:
-                        self.logger.info(body)
+                        self.logger.info(safe_text)
             else:
-                self.logger.info(str(body))
+                self.logger.info(self._redact_text_secrets(str(body)))
 
             self._write_separator()
             self.logger.info("")  # Empty line
@@ -264,21 +423,22 @@ class DebugLogger:
             if status_code:
                 self.logger.info(f"Status Code: {status_code}")
 
-            self.logger.info(f"Error Message: {redact_proxy_url(error_message)}")
+            self.logger.info(f"Error Message: {self._redact_text_secrets(error_message)}")
 
             if response_text:
                 self.logger.info("\n📦 Error Response:")
                 # Try to parse as JSON
                 try:
                     parsed = json.loads(response_text)
+                    parsed = self._sanitize_payload(parsed)
                     body_str = json.dumps(parsed, indent=2, ensure_ascii=False)
                     self.logger.info(body_str)
-                except:
-                    # Not JSON, log as text
-                    if len(response_text) > 2000:
-                        self.logger.info(f"{response_text[:2000]}... (truncated)")
+                except Exception:
+                    safe_resp = self._redact_text_secrets(response_text)
+                    if len(safe_resp) > 2000:
+                        self.logger.info(f"{safe_resp[:2000]}... (truncated)")
                     else:
-                        self.logger.info(response_text)
+                        self.logger.info(safe_resp)
 
             self._write_separator()
             self.logger.info("")  # Empty line
