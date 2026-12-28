@@ -1444,10 +1444,10 @@ class TokenManager:
             return False
 
     async def _refresh_at(self, token_id: int) -> bool:
-        """Coalesce concurrent AT refresh calls for the same token."""
+        """Coalesce concurrent AT refresh calls for the same token without single-caller cancellation poisoning."""
         existing_task = self._refresh_futures.get(token_id)
-        if existing_task:
-            return await existing_task
+        if existing_task is not None and not existing_task.done():
+            return await asyncio.shield(existing_task)
 
         async def runner() -> bool:
             try:
@@ -1458,8 +1458,18 @@ class TokenManager:
                     self._refresh_futures.pop(token_id, None)
 
         task = asyncio.create_task(runner())
+
+        def _consume_refresh_exception(done_task: asyncio.Task) -> None:
+            if done_task.cancelled():
+                return
+            try:
+                done_task.exception()
+            except Exception:
+                pass
+
+        task.add_done_callback(_consume_refresh_exception)
         self._refresh_futures[token_id] = task
-        return await task
+        return await asyncio.shield(task)
 
     async def _do_refresh_at(
         self, token_id: int, st: str, token: Optional[Token] = None

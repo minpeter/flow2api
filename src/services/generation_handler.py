@@ -3949,9 +3949,14 @@ class GenerationHandler:
             selected_token_id = None
             selected_token_ref = None
             probe_lease: Dict[str, Any] = {}
+            credit_lease: Dict[str, Any] = {}
             is_quota_probe = False
             generation_result = self._create_generation_result()
             pending_token_state = {"active": False}
+            supports_credit_lease = bool(
+                self.load_balancer
+                and hasattr(self.load_balancer, "release_credit_reservation")
+            )
             try:
                 if token_attempt > 0 and hasattr(
                     self.flow_client, "clear_request_fingerprint"
@@ -3986,6 +3991,8 @@ class GenerationHandler:
                         select_kwargs["preferred_tiebreak_token_id"] = (
                             preferred_tiebreak_token_id
                         )
+                    if supports_credit_lease:
+                        select_kwargs["credit_lease_out"] = credit_lease
                     token = await self.load_balancer.select_token(**select_kwargs)
                 else:
                     video_preferred_tiebreak_id = (
@@ -4013,6 +4020,8 @@ class GenerationHandler:
                         video_select_kwargs["preferred_tiebreak_token_id"] = (
                             video_preferred_tiebreak_id
                         )
+                    if supports_credit_lease:
+                        video_select_kwargs["credit_lease_out"] = credit_lease
                     token = await self.load_balancer.select_token(**video_select_kwargs)
                 perf_trace["token_select_ms"] = int(
                     (time.time() - token_select_started_at) * 1000
@@ -4947,6 +4956,18 @@ class GenerationHandler:
                         pass
                     finally:
                         pending_token_state["active"] = False
+
+                if (
+                    credit_lease.get("lease_id") is not None
+                    and self.load_balancer
+                    and hasattr(self.load_balancer, "release_credit_reservation")
+                ):
+                    try:
+                        self.load_balancer.release_credit_reservation(
+                            credit_lease.pop("lease_id", None)
+                        )
+                    except Exception:
+                        pass
 
                 if (
                     probe_lease.get("lease_token") is not None

@@ -86,26 +86,28 @@ async function connectWS() {
         url.searchParams.set("client_label", settings.clientLabel);
     }
 
-    ws = new WebSocket(url.toString());
+    const currentWs = new WebSocket(url.toString());
+    ws = currentWs;
 
-    ws.onopen = () => {
+    currentWs.onopen = () => {
+        if (ws !== currentWs) return;
         console.log("[Flow2API] Background connected to WebSocket", url.toString());
-        ws.send(JSON.stringify({
+        currentWs.send(JSON.stringify({
             type: "register",
             route_key: settings.routeKey,
             client_label: settings.clientLabel
         }));
         if (heartbeatInterval) clearInterval(heartbeatInterval);
         heartbeatInterval = setInterval(() => {
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: "ping" }));
+            if (ws === currentWs && currentWs.readyState === WebSocket.OPEN) {
+                currentWs.send(JSON.stringify({ type: "ping" }));
             }
         }, 20000);
     };
 
     let tokenQueue = Promise.resolve();
 
-    ws.onmessage = async (event) => {
+    currentWs.onmessage = async (event) => {
         let data;
         try {
             data = JSON.parse(event.data);
@@ -118,27 +120,46 @@ async function connectWS() {
             return;
         }
 
+        if (data.type === "pong") {
+            return;
+        }
+
         if (data.type === "get_token") {
-            tokenQueue = tokenQueue.then(() => handleGetToken(data)).catch(err => {
+            tokenQueue = tokenQueue.then(() => handleGetToken(data, currentWs)).catch(err => {
                 console.error("[Flow2API] Queue Error:", err);
             });
         }
     };
 
-    ws.onclose = () => {
+    currentWs.onclose = () => {
         console.log("[Flow2API] WebSocket Closed. Reconnecting in 2s...");
-        ws = null;
-        if (heartbeatInterval) clearInterval(heartbeatInterval);
-        if (reconnectTimeout) clearTimeout(reconnectTimeout);
-        reconnectTimeout = setTimeout(connectWS, 2000);
+        if (ws === currentWs) {
+            ws = null;
+            if (heartbeatInterval) clearInterval(heartbeatInterval);
+            heartbeatInterval = null;
+            if (reconnectTimeout) clearTimeout(reconnectTimeout);
+            reconnectTimeout = setTimeout(connectWS, 2000);
+        }
     };
 
-    ws.onerror = (e) => {
+    currentWs.onerror = (e) => {
         console.log("[Flow2API] WebSocket Error", e);
     };
 }
 
-async function handleGetToken(data) {
+function sendIfOpen(targetWs, payload) {
+    if (targetWs && targetWs.readyState === WebSocket.OPEN) {
+        try {
+            targetWs.send(JSON.stringify(payload));
+            return true;
+        } catch (e) {
+            console.warn("[Flow2API] Failed to send WS payload:", e);
+        }
+    }
+    return false;
+}
+
+async function handleGetToken(data, targetWs) {
     let newTabId = null;
     try {
         console.log("[Flow2API] Auto-opening fresh Google Labs tab to avoid token expiry...");
@@ -200,24 +221,24 @@ async function handleGetToken(data) {
         }
 
         if (successResponse) {
-            ws.send(JSON.stringify({
+            sendIfOpen(targetWs, {
                 req_id: data.req_id,
                 status: successResponse.status,
                 token: successResponse.token
-            }));
+            });
         } else {
-            ws.send(JSON.stringify({
+            sendIfOpen(targetWs, {
                 req_id: data.req_id,
                 status: "error",
                 error: "Extension script failed: " + lastErrorMsg
-            }));
+            });
         }
     } catch (err) {
-        ws.send(JSON.stringify({
+        sendIfOpen(targetWs, {
             req_id: data.req_id,
             status: "error",
             error: err.message
-        }));
+        });
     } finally {
         if (newTabId) {
             try {
