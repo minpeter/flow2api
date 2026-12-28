@@ -169,6 +169,21 @@ def _make_nullable_wire_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
         out["type"] = [t, "null"]
     elif isinstance(t, list) and "null" not in t:
         out["type"] = [*t, "null"]
+    elif t is None:
+        for comp in ("anyOf", "oneOf"):
+            branches = out.get(comp)
+            if isinstance(branches, list):
+                has_null = any(
+                    isinstance(b, dict)
+                    and (
+                        b.get("type") == "null"
+                        or (isinstance(b.get("type"), list) and "null" in b.get("type"))
+                    )
+                    for b in branches
+                )
+                if not has_null:
+                    out[comp] = [*branches, {"type": "null"}]
+                break
     if "enum" in out and isinstance(out["enum"], list) and None not in out["enum"]:
         out["enum"] = [*out["enum"], None]
     return out
@@ -225,14 +240,19 @@ def compile_input_schema_for_target(
         raise ValueError(f"Unknown target profile: {target_id}")
     profile = TARGET_PROFILES[target_id]
     diagnostics: List[Dict[str, Any]] = []
-    decode_rules: List[Dict[str, str]] = []
+    decode_rules: List[Dict[str, Any]] = []
     unsupported = False
     lossy = False
     reversible = False
 
-    def _compile_node(node: Dict[str, Any], pointer: str) -> Dict[str, Any]:
+    def _compile_node(
+        node: Dict[str, Any],
+        pointer: str,
+        path_steps: Optional[List[Dict[str, str]]] = None,
+    ) -> Dict[str, Any]:
         nonlocal unsupported, lossy, reversible
         out = copy.deepcopy(node)
+        steps = list(path_steps or [])
 
         for kw in sorted(profile["unsupported_keywords"]):
             if kw in out:
@@ -318,7 +338,8 @@ def compile_input_schema_for_target(
             compiled_props: Dict[str, Any] = {}
             for prop_name in sorted(props):
                 prop_ptr = f"{pointer}/{_escape_json_pointer(prop_name)}"
-                prop_schema = _compile_node(props[prop_name], prop_ptr)
+                prop_steps = [*steps, {"kind": "key", "name": prop_name}]
+                prop_schema = _compile_node(props[prop_name], prop_ptr, prop_steps)
                 if profile["all_properties_required"] and prop_name not in req_set:
                     if _is_nullable_schema(prop_schema):
                         lossy = True
@@ -337,7 +358,11 @@ def compile_input_schema_for_target(
                     else:
                         prop_schema = _make_nullable_wire_schema(prop_schema)
                         decode_rules.append(
-                            {"path": prop_ptr, "op": "null-sentinel-to-missing"}
+                            {
+                                "path": prop_ptr,
+                                "steps": prop_steps,
+                                "op": "null-sentinel-to-missing",
+                            }
                         )
                         reversible = True
                         diagnostics.append(
@@ -361,7 +386,24 @@ def compile_input_schema_for_target(
 
         if node_type == "array" or "items" in out:
             if isinstance(out.get("items"), dict):
-                out["items"] = _compile_node(out["items"], f"{pointer}/*")
+                out["items"] = _compile_node(
+                    out["items"],
+                    f"{pointer}/*",
+                    [*steps, {"kind": "array_item"}],
+                )
+
+        for comp in ("anyOf", "oneOf", "allOf"):
+            branches = out.get(comp)
+            if isinstance(branches, list):
+                compiled_branches: List[Any] = []
+                for idx, branch in enumerate(branches):
+                    if isinstance(branch, dict):
+                        compiled_branches.append(
+                            _compile_node(branch, f"{pointer}/{comp}/{idx}", steps)
+                        )
+                    else:
+                        compiled_branches.append(branch)
+                out[comp] = compiled_branches
 
         return out
 
@@ -444,6 +486,10 @@ def decode_wire_arguments(
     for rule in decoder.get("rules") or []:
         if rule.get("op") != "null-sentinel-to-missing":
             continue
+        steps = rule.get("steps")
+        if isinstance(steps, list) and steps:
+            _apply_null_sentinel_steps(out, steps)
+            continue
         pointer = str(rule.get("path") or "")
         if not pointer.startswith("/"):
             continue
@@ -453,6 +499,28 @@ def decode_wire_arguments(
         ]
         _apply_null_sentinel_rule(out, segments)
     return out
+
+
+def _apply_null_sentinel_steps(node: Any, steps: List[Dict[str, str]]) -> None:
+    if not steps:
+        return
+    head, *tail = steps
+    kind = head.get("kind")
+    if kind == "array_item":
+        if isinstance(node, list):
+            for item in node:
+                _apply_null_sentinel_steps(item, tail)
+        return
+    if kind != "key":
+        return
+    key_name = head.get("name", "")
+    if not isinstance(node, dict) or key_name not in node:
+        return
+    if not tail:
+        if node[key_name] is None:
+            del node[key_name]
+        return
+    _apply_null_sentinel_steps(node[key_name], tail)
 
 
 def _apply_null_sentinel_rule(node: Any, segments: List[str]) -> None:

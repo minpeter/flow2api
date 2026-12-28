@@ -358,7 +358,7 @@ class Database:
                 self._pool_db_stat = current_stat
 
     async def checkpoint_wal(self, mode: str = "TRUNCATE") -> bool:
-        """Run a SQLite WAL checkpoint (TRUNCATE/PASSIVE/RESTART) to bound WAL growth."""
+        """Run a SQLite WAL checkpoint (TRUNCATE/PASSIVE/RESTART) and verify busy==0."""
         if self._is_memory_db():
             return False
         normalized_mode = str(mode or "TRUNCATE").strip().upper()
@@ -366,7 +366,18 @@ class Database:
             normalized_mode = "TRUNCATE"
         try:
             async with self._connect(write=True) as db:
-                await db.execute(f"PRAGMA wal_checkpoint({normalized_mode})")
+                cursor = await db.execute(f"PRAGMA wal_checkpoint({normalized_mode})")
+                row = await cursor.fetchone()
+                await cursor.close()
+            if not row or len(row) < 3:
+                return False
+            busy, log_frames, checkpointed_frames = int(row[0]), int(row[1]), int(row[2])
+            if busy != 0:
+                debug_logger.log_warning(
+                    f"[DB] PRAGMA wal_checkpoint({normalized_mode}) blocked "
+                    f"(busy={busy}, log={log_frames}, checkpointed={checkpointed_frames})"
+                )
+                return False
             return True
         except Exception:
             return False

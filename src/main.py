@@ -486,6 +486,11 @@ async def lifespan(app: FastAPI):
                 f"force-killed leftover browser PIDs={killed}",
                 flush=True,
             )
+    await _shutdown_step(
+        "load_balancer.drain_db_tasks",
+        load_balancer.drain_db_tasks(timeout=5.0),
+        timeout=6.0,
+    )
     await _shutdown_step("db.close", db.close(), timeout=15.0)
     print("File cache cleanup task stopped", flush=True)
     print("429 auto-unban task stopped", flush=True)

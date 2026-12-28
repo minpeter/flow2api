@@ -161,6 +161,11 @@ class LoadBalancer:
         self._window_usage_events: Dict[tuple[int, str], Deque[tuple[float, int]]] = {}
         # Throttle on-demand post-reset credit refreshes per token_id
         self._post_reset_refresh_mono: Dict[int, float] = {}
+        # Track background DB sync tasks with strong refs so GC never drops them mid-flight
+        self._pending_db_tasks: set[asyncio.Task] = set()
+        # In-memory per-token credit escrow to eliminate concurrent overcommit without SQLite write convoys
+        self._held_credits: Dict[int, int] = {}
+        self._credit_leases: Dict[str, tuple[int, int]] = {}
 
     @staticmethod
     def _scope(for_image_generation: bool, for_video_generation: bool) -> Optional[str]:
@@ -177,15 +182,18 @@ class LoadBalancer:
     def _get_db(self):
         return getattr(self.token_manager, "db", None)
 
-    @staticmethod
-    def _schedule_db_task(coro) -> None:
+    def _schedule_db_task(self, coro) -> None:
         if not asyncio.iscoroutine(coro):
             return
         try:
             loop = asyncio.get_running_loop()
             task = loop.create_task(coro)
+            self._pending_db_tasks.add(task)
 
             def _swallow_exc(done_task: asyncio.Task) -> None:
+                self._pending_db_tasks.discard(done_task)
+                if done_task.cancelled():
+                    return
                 try:
                     exc = done_task.exception()
                     if exc is not None:
@@ -198,6 +206,72 @@ class LoadBalancer:
             task.add_done_callback(_swallow_exc)
         except RuntimeError:
             coro.close()
+
+    async def drain_db_tasks(self, timeout: float = 5.0) -> int:
+        """Await pending background DB sync tasks on shutdown (bounded timeout)."""
+        pending = [t for t in list(self._pending_db_tasks) if not t.done()]
+        if not pending:
+            return 0
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*pending, return_exceptions=True),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            for t in pending:
+                if not t.done():
+                    t.cancel()
+        return len(pending)
+
+    # ------------------------------------------------------------------
+    # In-memory per-token credit escrow
+    # ------------------------------------------------------------------
+    def get_held_credits(self, token_id: Optional[int]) -> int:
+        if token_id is None:
+            return 0
+        return max(0, int(self._held_credits.get(int(token_id), 0)))
+
+    def reserve_credits(
+        self,
+        token_id: int,
+        amount: int,
+        *,
+        balance: Optional[int],
+        reserve_floor: int = DEFAULT_CREDIT_RESERVE_FLOOR,
+    ) -> Optional[str]:
+        """Atomically hold credits in memory for an in-flight generation.
+
+        Returns a lease_id when reserved, or None if effective available balance
+        (balance - held_credits) cannot satisfy amount + reserve_floor.
+        """
+        req_amount = int(amount or 0)
+        if req_amount <= 0 or balance is None or isinstance(balance, bool):
+            return None
+        tid = int(token_id)
+        held = self._held_credits.get(tid, 0)
+        available = int(balance) - held
+        needed = req_amount + max(0, int(reserve_floor))
+        if available < needed:
+            return None
+        lease_id = uuid.uuid4().hex
+        self._held_credits[tid] = held + req_amount
+        self._credit_leases[lease_id] = (tid, req_amount)
+        return lease_id
+
+    def release_credit_reservation(self, lease_id: Optional[str]) -> int:
+        """Idempotently release an in-memory credit hold."""
+        if not lease_id:
+            return 0
+        entry = self._credit_leases.pop(str(lease_id), None)
+        if entry is None:
+            return 0
+        tid, amount = entry
+        remaining = self._held_credits.get(tid, 0) - amount
+        if remaining <= 0:
+            self._held_credits.pop(tid, None)
+        else:
+            self._held_credits[tid] = remaining
+        return amount
 
     # ------------------------------------------------------------------
     # Persistence & telemetry snapshots
@@ -1179,16 +1253,21 @@ class LoadBalancer:
         except Exception:
             return True, "", required_credits, False
 
+        held = self.get_held_credits(getattr(token, "id", None))
+        effective_credits = credits - held
         needed = required_credits + max(0, int(reserve_floor))
-        if credits < needed:
+        if effective_credits < needed:
+            held_suffix = f", held={held}" if held > 0 else ""
             return (
                 False,
-                f"剩余积分不足 ({credits} < {needed})",
+                f"剩余积分不足 ({effective_credits} < {needed}{held_suffix})",
                 required_credits,
                 True,
             )
 
-        is_low_credit = low_credit_threshold > 0 and credits < low_credit_threshold
+        is_low_credit = (
+            low_credit_threshold > 0 and effective_credits < low_credit_threshold
+        )
         return True, "", required_credits, is_low_credit
 
     async def _maybe_refresh_post_reset_credits(self, token: Token) -> Token:
@@ -1320,15 +1399,20 @@ class LoadBalancer:
         allow_quota_probe: bool = False,
         required_token_id: Optional[int] = None,
         probe_lease_out: Optional[Dict[str, Any]] = None,
+        credit_lease_out: Optional[Dict[str, Any]] = None,
     ) -> Optional[Token]:
         """Select a token using load-, health-, tier-, LRU-, and quota-window-aware balancing.
 
         When required_token_id is set, only the account owning the selected project is considered.
         When probe_lease_out is provided, it is populated with ``{"qkey", "qkeys", "lease_token"}``
         if and only if this call claimed a quota recovery probe lease.
+        When credit_lease_out is provided, it is populated with ``{"lease_id", "token_id", "amount"}``
+        when in-memory credit escrow holds credits for a paid model.
         """
         if probe_lease_out is not None:
             probe_lease_out.clear()
+        if credit_lease_out is not None:
+            credit_lease_out.clear()
 
         debug_logger.log_info(
             f"[LOAD_BALANCER] 开始选择Token (图片生成={for_image_generation}, "
@@ -1582,9 +1666,17 @@ class LoadBalancer:
                     for item in available_tokens
                     if item["cooldown_rank"] == min_cooldown_rank
                 ] or available_tokens
-                round_robin_candidates = [
-                    item for item in rank_candidates if not item["low_credits"]
+                min_overkill = min(
+                    item["tier_overkill"] for item in rank_candidates
+                )
+                tier_candidates = [
+                    item
+                    for item in rank_candidates
+                    if item["tier_overkill"] == min_overkill
                 ] or rank_candidates
+                round_robin_candidates = [
+                    item for item in tier_candidates if not item["low_credits"]
+                ] or tier_candidates
                 first_candidate = await self._select_round_robin(
                     round_robin_candidates, scenario
                 )
@@ -1720,6 +1812,7 @@ class LoadBalancer:
                     )
                     claimed_probe_keys.append(qkey)
 
+            claimed_credit_lease_id: Optional[str] = None
             try:
                 token = await self.token_manager.ensure_valid_token(token)
                 if not token:
@@ -1731,9 +1824,34 @@ class LoadBalancer:
                     )
                     continue
 
+                req_credits = int(item.get("required_credits") or 0)
+                if (
+                    credit_lease_out is not None
+                    and req_credits > 0
+                    and _env_bool("FLOW2API_CREDIT_ROUTING_ENABLED", True)
+                    and isinstance(getattr(token, "credits", None), int)
+                    and not isinstance(getattr(token, "credits", None), bool)
+                ):
+                    claimed_credit_lease_id = self.reserve_credits(
+                        token.id,
+                        req_credits,
+                        balance=int(token.credits),
+                        reserve_floor=credit_reserve_floor,
+                    )
+                    if claimed_credit_lease_id is None:
+                        self._release_claimed_probe_keys(
+                            claimed_probe_keys, claimed_lease_token
+                        )
+                        debug_logger.log_info(
+                            f"[LOAD_BALANCER] 跳过 Token {token.id}: 并发积分预占不足"
+                        )
+                        continue
+
                 if reserve and not await self._reserve_slot(
                     token.id, for_image_generation, for_video_generation
                 ):
+                    self.release_credit_reservation(claimed_credit_lease_id)
+                    claimed_credit_lease_id = None
                     self._release_claimed_probe_keys(
                         claimed_probe_keys, claimed_lease_token
                     )
@@ -1747,10 +1865,16 @@ class LoadBalancer:
                         token.id, for_image_generation, for_video_generation
                     )
             except BaseException:
+                self.release_credit_reservation(claimed_credit_lease_id)
                 self._release_claimed_probe_keys(
                     claimed_probe_keys, claimed_lease_token
                 )
                 raise
+
+            if credit_lease_out is not None and claimed_credit_lease_id is not None:
+                credit_lease_out["lease_id"] = claimed_credit_lease_id
+                credit_lease_out["token_id"] = token.id
+                credit_lease_out["amount"] = int(item.get("required_credits") or 0)
 
             now_selected = time.monotonic()
             self._last_used_mono[token.id] = now_selected

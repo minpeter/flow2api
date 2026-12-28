@@ -77,6 +77,8 @@ def _extract_usage_variable_tier_costs(usage: Any) -> Dict[int, Dict[int, int]]:
 
     Variable-duration models (e.g. macaron_cookie_edit, video upsamplers) store 0 in slot [4]
     and carry per-(tier_id, duration_s, resolution_id) credit costs inside slot [25][0].
+    When slot [23] (default resolution) is absent and multiple resolution rows disagree in price
+    for the same (tier_id, duration_s), fail closed instead of letting row order swing pricing.
     """
     var_costs: Dict[int, Dict[int, int]] = {}
     if not isinstance(usage, list) or len(usage) <= 25:
@@ -85,6 +87,7 @@ def _extract_usage_variable_tier_costs(usage: Any) -> Dict[int, Dict[int, int]]:
     if not isinstance(slot25, list) or not slot25 or not isinstance(slot25[0], list):
         return var_costs
     target_res_id = _extract_usage_default_resolution_id(usage)
+    candidates_by_key: Dict[Tuple[int, int], Dict[Optional[int], int]] = {}
     for row in slot25[0]:
         if not isinstance(row, list) or len(row) < 2:
             continue
@@ -101,9 +104,11 @@ def _extract_usage_variable_tier_costs(usage: Any) -> Dict[int, Dict[int, int]]:
             or duration_s < 1
         ):
             continue
-        if target_res_id is not None:
-            if len(dims) < 3 or dims[2] != target_res_id:
-                continue
+        res_id: Optional[int] = None
+        if len(dims) >= 3 and isinstance(dims[2], int) and not isinstance(dims[2], bool):
+            res_id = int(dims[2])
+        if target_res_id is not None and res_id != target_res_id:
+            continue
         if (
             isinstance(price, list)
             and len(price) >= 2
@@ -111,37 +116,63 @@ def _extract_usage_variable_tier_costs(usage: Any) -> Dict[int, Dict[int, int]]:
             and not isinstance(price[1], bool)
             and price[1] >= 0
         ):
-            var_costs.setdefault(int(tier_id), {})[int(duration_s)] = int(price[1])
+            candidates_by_key.setdefault((int(tier_id), int(duration_s)), {})[res_id] = int(
+                price[1]
+            )
+
+    usage_key = usage[0].strip() if usage and isinstance(usage[0], str) else "<unknown>"
+    for (tier_id, duration_s), res_prices in candidates_by_key.items():
+        unique_prices = set(res_prices.values())
+        if len(unique_prices) == 1:
+            var_costs.setdefault(tier_id, {})[duration_s] = next(iter(unique_prices))
+        elif len(unique_prices) > 1:
+            debug_logger.log_warning(
+                f"[MODEL_CATALOG_SYNC] Ambiguous multi-resolution pricing without slot[23] "
+                f"for {usage_key} tier={tier_id} duration={duration_s}s: {res_prices}; failing closed"
+            )
     return var_costs
+
+
+def _has_slot25_pricing_rows(usage: Any) -> bool:
+    return (
+        isinstance(usage, list)
+        and len(usage) > 25
+        and isinstance(usage[25], list)
+        and bool(usage[25])
+        and isinstance(usage[25][0], list)
+        and bool(usage[25][0])
+    )
 
 
 def _extract_usage_tier_costs(usage: Any) -> Dict[int, int]:
     """Extract {tier_id: credit_cost} from an HTrJv usage entry's slot [4] and slot [25]."""
     costs: Dict[int, int] = {}
-    if not isinstance(usage, list) or len(usage) <= 4 or not isinstance(usage[4], list):
+    if not isinstance(usage, list):
         return costs
-    for entry in usage[4]:
-        if not isinstance(entry, list) or len(entry) < 2:
-            continue
-        tier_id = entry[0]
-        if not isinstance(tier_id, int) or isinstance(tier_id, bool):
-            continue
-        val = entry[1]
-        if (
-            isinstance(val, list)
-            and val
-            and isinstance(val[0], list)
-            and len(val[0]) >= 2
-            and isinstance(val[0][1], (int, float))
-            and not isinstance(val[0][1], bool)
-            and val[0][1] >= 0
-        ):
-            costs[tier_id] = int(val[0][1])
+    if len(usage) > 4 and isinstance(usage[4], list):
+        for entry in usage[4]:
+            if not isinstance(entry, list) or len(entry) < 2:
+                continue
+            tier_id = entry[0]
+            if not isinstance(tier_id, int) or isinstance(tier_id, bool):
+                continue
+            val = entry[1]
+            if (
+                isinstance(val, list)
+                and val
+                and isinstance(val[0], list)
+                and len(val[0]) >= 2
+                and isinstance(val[0][1], (int, float))
+                and not isinstance(val[0][1], bool)
+                and val[0][1] >= 0
+            ):
+                costs[tier_id] = int(val[0][1])
 
     # Variable-duration models (e.g. macaron_cookie_edit*) report 0 in slot [4]
     # and carry real per-duration pricing in slot [25]. Use the standard 8s entry
     # (or nearest duration to 8s) as the representative routing cost when slot [4] is 0/absent.
     var_costs = _extract_usage_variable_tier_costs(usage)
+    has_slot25 = _has_slot25_pricing_rows(usage)
     for tier_id, dur_map in var_costs.items():
         if not dur_map:
             continue
@@ -149,6 +180,13 @@ def _extract_usage_tier_costs(usage: Any) -> Dict[int, int]:
         default_var_cost = int(dur_map[ref_dur])
         if tier_id not in costs or (costs[tier_id] == 0 and default_var_cost > 0):
             costs[tier_id] = default_var_cost
+
+    # Fail closed: if slot [25] declares variable pricing rows, do not let a slot [4]
+    # zero placeholder poison paid tiers whose slot [25] pricing could not be resolved unambiguously.
+    if has_slot25:
+        for tier_id in list(costs.keys()):
+            if costs[tier_id] == 0 and tier_id not in var_costs:
+                costs.pop(tier_id, None)
     return costs
 
 

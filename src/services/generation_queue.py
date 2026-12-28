@@ -418,6 +418,8 @@ class GenerationQueueManager:
         self._drain_total_rejected: int = 0
 
     def _maybe_expire_drain(self) -> None:
+        if str(self._drain_reason or "").strip().lower() == "shutdown":
+            return
         if (
             self._draining
             and self._drain_max_duration > 0

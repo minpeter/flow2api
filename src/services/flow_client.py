@@ -2968,16 +2968,19 @@ class _FlowClientBase(FlowFrontendMixin):
         if not raw_text:
             return events
 
-        for block in raw_text.split("\n\n"):
+        normalized = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+        for block in normalized.split("\n\n"):
             block = block.strip()
             if not block:
                 continue
 
-            data_lines = [
-                line[5:].strip()
-                for line in block.splitlines()
-                if line.startswith("data:")
-            ]
+            data_lines = []
+            for line in block.split("\n"):
+                if line.startswith("data:"):
+                    value = line[5:]
+                    if value.startswith(" "):
+                        value = value[1:]
+                    data_lines.append(value)
             if not data_lines:
                 continue
 
